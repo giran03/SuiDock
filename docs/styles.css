@@ -173,6 +173,7 @@ code { font: 500 0.92em var(--mono); background: var(--surface-2); border: 1px s
 }
 .play-stage .win::before { content: ""; position: absolute; left: 14px; top: 14px; width: 48px; height: 10px; background: radial-gradient(circle 5px at 5px 5px, #ff5f57 98%, transparent) 0 0/19px 10px no-repeat, radial-gradient(circle 5px at 5px 5px, #febc2e 98%, transparent) 19px 0/19px 10px no-repeat, radial-gradient(circle 5px at 5px 5px, #28c840 98%, transparent) 38px 0/10px 10px no-repeat; }
 .play-stage .win i { display: block; height: 9px; border-radius: 5px; background: rgb(255 255 255 / 0.1); margin-bottom: 12px; }
+.play-stage:has(.dock.top) .play-note { top: auto; bottom: 14px; }
 .play-note { position: absolute; left: 16px; top: 14px; z-index: 3; font-size: 12px; color: rgb(255 255 255 / 0.7); background: rgb(0 0 0 / 0.35); padding: 4px 10px; border-radius: 999px; backdrop-filter: blur(8px); }
 
 .dock {
@@ -196,19 +197,26 @@ code { font: 500 0.92em var(--mono); background: var(--surface-2); border: 1px s
 .dock.style-midnight { --cb: rgb(12 20 42 / 0.88); --cbr: rgb(98 185 255 / 0.32); --ci: #e8f2ff; --sh: 0; }
 .dock.style-black { --cb: rgb(0 0 0 / 0.88); --cbr: rgb(255 255 255 / 0.1); --ci: #f2f2f4; --sh: 0; }
 .dock.style-white { --cb: rgb(250 250 252 / 0.92); --cbr: rgb(0 0 0 / 0.08); --ci: #14161a; --sh: 0.2; }
-/* Shapes */
-.dock.shape-docked, .dock.shape-flat { bottom: 0; gap: 0; padding: 0; }
+/* Shapes: Docked and Flat sit on the screen edge as separate capsules (left, centre, right).
+   Docked joins each capsule to the edge with concave shoulders of radius --fl; Flat has square
+   corners at the edge. */
+.dock.shape-docked, .dock.shape-flat { --fl: 10px; --r: 18px; bottom: 0; justify-content: space-between; padding: 0 var(--fl); }
+.dock.shape-flat { padding: 0 8px; }
 .dock.shape-docked.top, .dock.shape-flat.top { top: 0; }
-.dock.shape-docked .cap, .dock.shape-flat .cap { flex: 1; justify-content: center; }
-.dock.shape-docked .cap:first-child { justify-content: flex-start; }
-.dock.shape-docked .cap:last-child { justify-content: flex-end; }
-.dock.shape-docked .cap { border-radius: 0; border-left: 0; border-right: 0; }
-.dock.shape-docked .cap:first-child { border-radius: 0 22px 0 0; }
-.dock.shape-docked .cap:last-child { border-radius: 22px 0 0 0; }
-.dock.shape-docked.top .cap:first-child { border-radius: 0 0 22px 0; }
-.dock.shape-docked.top .cap:last-child { border-radius: 0 0 0 22px; }
-.dock.shape-flat .cap { border-radius: 0; border-left: 0; border-right: 0; box-shadow: none; }
-.dock.shape-docked .cap:nth-child(2) { border-radius: 0; }
+.dock.shape-docked .cap, .dock.shape-flat .cap { border-radius: var(--r) var(--r) 0 0; border-bottom: 0; box-shadow: 0 -6px 24px rgb(0 0 0 / 0.25); }
+.dock.shape-docked.top .cap, .dock.shape-flat.top .cap { border-radius: 0 0 var(--r) var(--r); border-bottom: 1px solid var(--cbr); border-top: 0; box-shadow: 0 6px 24px rgb(0 0 0 / 0.25); }
+.dock.shape-docked .cap::after {
+  content: ""; position: absolute; bottom: 0; left: calc(-1 * var(--fl) - 1px); right: calc(-1 * var(--fl) - 1px); height: var(--fl); pointer-events: none;
+  background:
+    radial-gradient(circle at 0 0, transparent calc(var(--fl) - 0.5px), var(--cbr) var(--fl), var(--cb) calc(var(--fl) + 1px)) left bottom / var(--fl) var(--fl) no-repeat,
+    radial-gradient(circle at 100% 0, transparent calc(var(--fl) - 0.5px), var(--cbr) var(--fl), var(--cb) calc(var(--fl) + 1px)) right bottom / var(--fl) var(--fl) no-repeat;
+}
+.dock.shape-docked.top .cap::after {
+  bottom: auto; top: 0;
+  background:
+    radial-gradient(circle at 0 100%, transparent calc(var(--fl) - 0.5px), var(--cbr) var(--fl), var(--cb) calc(var(--fl) + 1px)) left top / var(--fl) var(--fl) no-repeat,
+    radial-gradient(circle at 100% 100%, transparent calc(var(--fl) - 0.5px), var(--cbr) var(--fl), var(--cb) calc(var(--fl) + 1px)) right top / var(--fl) var(--fl) no-repeat;
+}
 
 .tile {
   position: relative; width: var(--tile); height: var(--tile); border-radius: 28%; display: grid; place-items: center; color: #fff; border: 0; cursor: pointer; padding: 0;
