@@ -18,9 +18,14 @@
 
 </div>
 
----
+<p align="center">
+  <img src="assets/media/suidock-showcase.gif" alt="Animated SuiDock showcase: the glass dock, its widgets, the Command Bar, dock styles and the music pulse" width="100%">
+</p>
 
-SuiDock swaps the Windows taskbar for a dock of widgets on glass capsules that bend and refract your wallpaper. It's a small native app, with **no browser engine and no account**, and your data stays on your PC.
+<p align="center">
+  SuiDock swaps the Windows taskbar for a dock of widgets on glass capsules that bend and refract your wallpaper.<br>
+  It's a small native app, with <b>no browser engine and no account</b>, and your data stays on your PC.
+</p>
 
 ## ✨ Features
 
