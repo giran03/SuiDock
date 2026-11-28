@@ -2286,7 +2286,7 @@ impl Customize {
                 b.row_disabled(
                     ROW_H,
                     "Live capture",
-                    Some("Auto runs live capture only when floating, auto-hidden, or over panels"),
+                    Some("Auto captures when the dock reserves no space, and over panels"),
                     Ctl::Seg(vec!["Off", "Auto", "Always"], pos(&LIVE_MODES, &live_mode)),
                     Some(Id::LiveMode),
                     glass_reason,

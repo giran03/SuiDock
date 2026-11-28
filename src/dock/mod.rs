@@ -1002,7 +1002,7 @@ impl Dock {
         let live_on = match cfg.effective_live_mode() {
             crate::config::LiveMode::Off => false,
             crate::config::LiveMode::Always => true,
-            crate::config::LiveMode::Auto => cfg.mode != DockMode::Reserved || cfg.minimal,
+            crate::config::LiveMode::Auto => !cfg.reserves(),
         };
         let want = !gpu.warp
             && live_on

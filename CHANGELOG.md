@@ -1,6 +1,11 @@
 # Changelog
 
-## 0.1.0 (in development)
+## 0.1.1 (in development)
+
+### Fixed
+- With Overlay windows on, Live capture set to Auto now runs, so the dock's glass can refract the windows behind it.
+
+## 0.1.0 (2026-11-28)
 
 ### Added
 - SuiDock has its own icon, Sui the water drop resting on a dock. It shows on the app and installer, in the Customize window's taskbar button, and inside Customize.
