@@ -27,9 +27,10 @@ const IDLE_BEFORE_INSTALL_S: u32 = 10 * 60;
 /// Customize > Updates: 0 off, 1 notify, 2 install automatically.
 pub const MODE_LABELS: [&str; 3] = ["Off", "Notify me", "Automatic"];
 pub const MODE_OFF: usize = 0;
+pub const MODE_NOTIFY: usize = 1;
 pub const MODE_AUTO: usize = 2;
 
-static MODE: AtomicUsize = AtomicUsize::new(MODE_AUTO);
+static MODE: AtomicUsize = AtomicUsize::new(MODE_NOTIFY);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static PREPARED: Mutex<Option<Download>> = Mutex::new(None);
 

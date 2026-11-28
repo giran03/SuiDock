@@ -79,10 +79,10 @@ function Invoke-Build {
     New-Item -ItemType Directory -Force -Path $runDir | Out-Null
     if (-not (Copy-Build)) {
         Write-Step 'Could not replace the old copy (still locked); starting the previous build again.' Red
-        if (Test-Path -LiteralPath $runExe) { Start-Process -FilePath $runExe }
+        if (Test-Path -LiteralPath $runExe) { Start-Process -FilePath $runExe -ArgumentList '--dev' }
         return
     }
-    Start-Process -FilePath $runExe
+    Start-Process -FilePath $runExe -ArgumentList '--dev'
     Write-Step 'Running the new build. Waiting for changes (Ctrl+C to stop).' Green
 }
 

@@ -49,6 +49,7 @@ pub enum Tab {
     Advanced,
     Updates,
     About,
+    Dev,
 }
 
 const HOVERS: [HoverEffect; 6] = [HoverEffect::None, HoverEffect::Magnify, HoverEffect::Lift, HoverEffect::Wave, HoverEffect::Jelly, HoverEffect::Tilt];
@@ -147,7 +148,7 @@ fn list_row_at(list: Rect, offset: f32, n: usize, p: Pt) -> Option<usize> {
     (inside && i >= 0.0 && (i as usize) < n).then_some(i as usize)
 }
 
-const TABS: [(Tab, &str, &str, &str); 12] = [
+const TABS: [(Tab, &str, &str, &str); 13] = [
     (Tab::General, "General", "settings", "Startup, background tracking, settings file and quitting."),
     (Tab::Dock, "Dock", "desktop_windows", "Position, behavior, monitors and profiles."),
     (Tab::Appearance, "Appearance", "palette", "Style, theme, text, shape and size."),
@@ -160,6 +161,7 @@ const TABS: [(Tab, &str, &str, &str); 12] = [
     (Tab::Advanced, "Advanced", "terminal", "Renderer, crash protection, folders, recovery and diagnostics."),
     (Tab::Updates, "Updates", "download", "Check for updates, install mode and release notes."),
     (Tab::About, "About", "info", "Version, developer info and keyboard shortcuts."),
+    (Tab::Dev, "Dev", "bolt", "Developer triggers, update previews and live diagnostics."),
 ];
 
 pub(crate) const STYLES: [(Style, &str); 4] = [
@@ -263,6 +265,9 @@ fn open_with(tab: Tab, modal: Option<Kind>) {
         scroll: ui::Scroll::default(),
         segs: RefCell::default(),
         seg_frame: None,
+        styles_visible: std::cell::Cell::new(false),
+        style_hover: [0.0; 4],
+        style_epoch: Instant::now(),
         diag: Rc::new(RefCell::new(String::new())),
         widget_cat: 0,
         query: ui::TextField::new(false),
@@ -288,6 +293,8 @@ fn open_with(tab: Tab, modal: Option<Kind>) {
         picker_hsv: None,
         picker_dirty: false,
         update_status: app::with(|a| a.update.clone()).unwrap_or_default(),
+        update_modal: None,
+        update_notified_ver: None,
         win_transparent: crate::sys::transparency_enabled(),
         win_motion: crate::sys::animations_enabled(),
         notes_cache: RefCell::new(None),
@@ -511,6 +518,15 @@ enum Id {
     UpdateDownload,
     UpdateInstall,
     UpdateInstallReady,
+    DevSimUpdateAvail,
+    DevSimUpdateReady,
+    DevSimUpdateFail,
+    DevResetUpdate,
+    DevTrace,
+    DevResyncWindows,
+    DevReloadCfg,
+    DevLogSnapshot,
+    DevRestart,
     Quit,
     BarHotkey,
     BarPlace,
@@ -987,6 +1003,9 @@ enum Hit {
     WidgetSettings(Kind),
     ModalClose,
     ModalBackdrop,
+    UpdateModalInstall,
+    UpdateModalUpdates,
+    UpdateModalClose,
     Seg(Id, usize),
     Toggle(Id),
     Slider(Id),
@@ -1284,6 +1303,43 @@ enum SegKey {
     Zone(Kind),
 }
 
+fn parse_note_lines(md: &str, max_w: f32, env: &Env) -> Vec<CachedNote> {
+    let mut out = Vec::new();
+    for block in crate::changelog::parse(md) {
+        match block {
+            crate::changelog::Block::Heading(h) => {
+                out.push(CachedNote { text: h, heading: true, bullet: false });
+            }
+            crate::changelog::Block::Bullet(txt) => {
+                let lines = crate::changelog::wrap(&txt, (max_w - 16.0).max(40.0), |s| env.measure(s, Font::Text, ui::BODY - 0.5, 400));
+                for (idx, line) in lines.into_iter().enumerate() {
+                    out.push(CachedNote { text: line, heading: false, bullet: idx == 0 });
+                }
+            }
+            crate::changelog::Block::Text(txt) => {
+                let lines = crate::changelog::wrap(&txt, max_w.max(40.0), |s| env.measure(s, Font::Text, ui::BODY - 0.5, 400));
+                for line in lines {
+                    out.push(CachedNote { text: line, heading: false, bullet: false });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn draw_note_line(cv: &Canvas, nr: Rect, text: &str, heading: bool, bullet: bool, env: &Env) {
+    let t = env.t;
+    if heading {
+        cv.text(text, Rect::new(nr.x + 16.0, nr.y, nr.w - 32.0, nr.h), ui::BODY, 600, t.text, Align::Leading);
+    } else if bullet {
+        cv.fill_circle(nr.x + 22.0, nr.cy(), 2.2, t.accent);
+        cv.text(text, Rect::new(nr.x + 32.0, nr.y, nr.w - 48.0, nr.h), ui::BODY - 0.5, 400, t.text2, Align::Leading);
+    } else {
+        let x = if text.is_empty() { nr.x + 16.0 } else { nr.x + 32.0 };
+        cv.text(text, Rect::new(x, nr.y, nr.right() - x - 16.0, nr.h), ui::BODY - 0.5, 400, t.text2, Align::Leading);
+    }
+}
+
 #[derive(Clone)]
 struct CachedNote {
     text: String,
@@ -1306,6 +1362,9 @@ pub struct Customize {
     segs: RefCell<Vec<(SegKey, ui::SegAnim)>>,
     /// Time of the last animation frame while a highlight is moving.
     seg_frame: Option<Instant>,
+    styles_visible: std::cell::Cell<bool>,
+    style_hover: [f32; 4],
+    style_epoch: Instant,
     diag: Rc<RefCell<String>>,
     widget_cat: usize,
     query: ui::TextField,
@@ -1342,6 +1401,8 @@ pub struct Customize {
     picker_dirty: bool,
     /// Latest auto-updater status mirrored from `App::update`.
     update_status: crate::update::Status,
+    update_modal: Option<crate::update::Release>,
+    update_notified_ver: Option<String>,
     /// Cached Windows transparency & animation flags (refreshed on setting/display changes).
     win_transparent: bool,
     win_motion: bool,
@@ -1785,7 +1846,8 @@ impl Customize {
 
     fn visible_tabs(cfg: &Config) -> impl Iterator<Item = (Tab, &'static str, &'static str, &'static str)> {
         let pulse = cfg.effects.music_pulse;
-        TABS.iter().copied().filter(move |(t, ..)| *t != Tab::Pulse || pulse)
+        let dev = crate::dev_mode();
+        TABS.iter().copied().filter(move |(t, ..)| (*t != Tab::Pulse || pulse) && (*t != Tab::Dev || dev))
     }
 
     fn tab_rects(r: Rect, cfg: &Config) -> impl Iterator<Item = (Tab, Rect)> {
@@ -1944,7 +2006,9 @@ impl Customize {
                 Tab::Advanced,
                 Tab::About,
             ];
-            for tab in tabs {
+            let dev_tabs = [Tab::Dev];
+            let extra = if crate::dev_mode() { &dev_tabs[..] } else { &[] };
+            for tab in tabs.into_iter().chain(extra.iter().copied()) {
                 if tab == Tab::Pulse && !cfg.effects.music_pulse {
                     continue;
                 }
@@ -2595,6 +2659,105 @@ impl Customize {
                 }
                 b.end();
             }
+            Tab::Dev => {
+                let build_kind = if cfg!(debug_assertions) { "Debug" } else { "Release (--dev)" };
+                let thumbs = crate::shell::folders::thumb_cache_len();
+                let docks = 1 + env.multi as usize;
+                b.section("Update & Modal Previews", Some("download"));
+                b.card();
+                b.row(
+                    ROW_H,
+                    "Preview update available",
+                    Some("Post a simulated release and open the Update Available modal immediately"),
+                    Ctl::Button { label: "Trigger modal", icon: "notifications", danger: false },
+                    Some(Id::DevSimUpdateAvail),
+                );
+                b.row(
+                    ROW_H,
+                    "Preview update ready",
+                    Some("Simulate a downloaded and SHA-256 verified update on the Updates tab"),
+                    Ctl::Button { label: "Simulate ready", icon: "download", danger: false },
+                    Some(Id::DevSimUpdateReady),
+                );
+                b.row(
+                    ROW_H,
+                    "Preview update failed",
+                    Some("Simulate an install error state to verify retry and messaging"),
+                    Ctl::Button { label: "Simulate error", icon: "restart_alt", danger: true },
+                    Some(Id::DevSimUpdateFail),
+                );
+                b.row(
+                    ROW_H,
+                    "Reset update state",
+                    Some("Return update status back to Idle"),
+                    Ctl::Button { label: "Reset", icon: "close", danger: false },
+                    Some(Id::DevResetUpdate),
+                );
+                b.end();
+
+                b.section("Live Iteration & Triggers", Some("bolt"));
+                b.card();
+                b.row(
+                    ROW_H,
+                    "Force window resync",
+                    Some("Re-enumerate open windows and refresh dock widgets immediately"),
+                    Ctl::Button { label: "Resync now", icon: "restart_alt", danger: false },
+                    Some(Id::DevResyncWindows),
+                );
+                b.row(
+                    ROW_H,
+                    "Reload config from disk",
+                    Some("Re-read settings.json and apply it without restarting"),
+                    Ctl::Button { label: "Reload JSON", icon: "folder_open", danger: false },
+                    Some(Id::DevReloadCfg),
+                );
+                b.row(
+                    ROW_H,
+                    "Rebuild graphics device",
+                    Some("Recreate Direct3D / Direct2D / DirectComposition resources"),
+                    Ctl::Button { label: "Rebuild GPU", icon: "restart_alt", danger: false },
+                    Some(Id::AdvRebuildGpu),
+                );
+                b.row(
+                    ROW_H,
+                    "Clear thumbnail cache",
+                    Some("Drop cached file & media thumbnails so icons reload fresh"),
+                    Ctl::Button { label: "Clear cache", icon: "delete_sweep", danger: false },
+                    Some(Id::AdvClearThumbs),
+                );
+                b.row(
+                    ROW_H,
+                    "Restart SuiDock",
+                    Some("Relaunch this executable cleanly using --after handoff"),
+                    Ctl::Button { label: "Restart app", icon: "restart_alt", danger: true },
+                    Some(Id::DevRestart),
+                );
+                b.end();
+
+                b.section("Dev Diagnostics & Logging", Some("terminal"));
+                b.card();
+                b.row(
+                    ROW_H,
+                    "Verbose frame & startup trace",
+                    Some("Log per-frame and startup timings to suidock.log without restarting"),
+                    Ctl::Toggle(crate::trace()),
+                    Some(Id::DevTrace),
+                );
+                b.row(
+                    ROW_H,
+                    "Log runtime snapshot",
+                    Some("Write active config, renderer, style and dock count to suidock.log"),
+                    Ctl::Button { label: "Write snapshot", icon: "terminal", danger: false },
+                    Some(Id::DevLogSnapshot),
+                );
+                b.row(ROW_H, "Open log file", None, Ctl::Button { label: "Open suidock.log", icon: "open_in_new", danger: false }, Some(Id::AdvOpenLogFile));
+                b.row(ROW_H, "Open data folder", None, Ctl::Button { label: "Open folder", icon: "folder_open", danger: false }, Some(Id::AdvOpenDataDir));
+                b.row(36.0, "Build profile", None, Ctl::Detail(build_kind.into()), None);
+                b.row(36.0, "Process ID", None, Ctl::Detail(std::process::id().to_string()), None);
+                b.row(36.0, "Renderer / Monitors", None, Ctl::Detail(format!("{:?} · {}+ dock(s)", cfg.renderer, docks)), None);
+                b.row(36.0, "Cached thumbnails", None, Ctl::Detail(format!("{thumbs} / 256")), None);
+                b.end();
+            }
         }
     }
 
@@ -2878,6 +3041,27 @@ impl Customize {
                 Hit::OutputDismiss
             });
         }
+        if let Some(rel) = &self.update_modal {
+            let card = Self::update_modal_rect(r);
+            if Self::modal_close_rect(card).contains(p) {
+                return Some(Hit::UpdateModalClose);
+            }
+            if !card.contains(p) {
+                return Some(Hit::UpdateModalClose);
+            }
+            let (install_r, updates_r, later_r) = Self::update_modal_buttons(card);
+            if install_r.contains(p) {
+                return Some(Hit::UpdateModalInstall);
+            }
+            if updates_r.contains(p) {
+                return Some(Hit::UpdateModalUpdates);
+            }
+            if later_r.contains(p) {
+                return Some(Hit::UpdateModalClose);
+            }
+            let _ = rel;
+            return None;
+        }
         if let Some(k) = self.modal {
             let (card, b) = self.build_modal(k, r, env);
             if Self::modal_close_rect(card).contains(p) {
@@ -3105,6 +3289,29 @@ impl Customize {
                 sync_tray_modal_open(None);
                 self.dragging = None;
                 self.edit = None;
+                self.hover = None;
+                return Reply::Redraw;
+            }
+            Hit::UpdateModalClose => {
+                self.update_modal = None;
+                self.hover = None;
+                return Reply::Redraw;
+            }
+            Hit::UpdateModalUpdates => {
+                self.update_modal = None;
+                self.hover = None;
+                self.set_tab(Tab::Updates);
+                return Reply::Redraw;
+            }
+            Hit::UpdateModalInstall => {
+                if let Some(rel) = self.update_modal.take() {
+                    if rel.setup_url.is_empty() {
+                        // Simulated Dev tab preview: transition status locally without hitting GitHub.
+                        crate::events::post(Event::Update(crate::update::Status::Installed(rel.version)));
+                    } else {
+                        crate::update::install(rel);
+                    }
+                }
                 self.hover = None;
                 return Reply::Redraw;
             }
@@ -3368,6 +3575,10 @@ impl Customize {
                 }
                 return Reply::Redraw;
             }
+            Hit::Toggle(Id::DevTrace) => {
+                crate::set_trace(!crate::trace());
+                return Reply::Redraw;
+            }
             Hit::Toggle(id) => app::update_config(move |c| match id {
                 Id::Guard => c.guard = !c.guard,
                 Id::BgScreenTime => c.background_screen_time = !c.background_screen_time,
@@ -3480,6 +3691,81 @@ impl Customize {
                 }
                 return Reply::Redraw;
             }
+            Hit::Button(Id::DevSimUpdateAvail) => {
+                let rel = Self::sample_dev_release();
+                self.update_notified_ver = Some(rel.version.clone());
+                self.update_modal = Some(rel.clone());
+                self.update_status.receive(crate::update::Status::Available(rel.clone()));
+                crate::events::post(Event::Update(crate::update::Status::Available(rel)));
+                return Reply::Redraw;
+            }
+            Hit::Button(Id::DevSimUpdateReady) => {
+                let rel = Self::sample_dev_release();
+                let dl = crate::update::Download {
+                    release: rel,
+                    path: std::env::temp_dir().join("SuiDock-99.0.0-dev-Setup.exe"),
+                    sha256: "0".repeat(64),
+                };
+                self.update_status = crate::update::Status::Ready(dl.clone());
+                crate::events::post(Event::Update(crate::update::Status::Ready(dl)));
+                return Reply::Redraw;
+            }
+            Hit::Button(Id::DevSimUpdateFail) => {
+                let rel = Self::sample_dev_release();
+                let st = crate::update::Status::InstallFailed {
+                    release: rel,
+                    message: "Simulated install error (Dev preview)".into(),
+                };
+                self.update_status = st.clone();
+                crate::events::post(Event::Update(st));
+                return Reply::Redraw;
+            }
+            Hit::Button(Id::DevResetUpdate) => {
+                self.update_modal = None;
+                self.update_notified_ver = None;
+                self.update_status = crate::update::Status::Idle;
+                app::with(|a| a.update = crate::update::Status::Idle);
+                return Reply::Redraw;
+            }
+            Hit::Button(Id::DevResyncWindows) => {
+                app::defer(|| {
+                    app::sync_monitors();
+                    app::redraw();
+                });
+                return Reply::Redraw;
+            }
+            Hit::Button(Id::DevReloadCfg) => {
+                let loaded = crate::config::load();
+                app::update_config(move |c| *c = loaded);
+                return Reply::Redraw;
+            }
+            Hit::Button(Id::DevLogSnapshot) => {
+                let c = env.cfg;
+                crate::log(&format!(
+                    "dev snapshot: style={:?} renderer={:?} live_glass={} update_mode={} pins={} widgets=({},{},{})",
+                    c.style,
+                    c.renderer,
+                    c.live_glass,
+                    c.update_mode,
+                    c.pins.len(),
+                    c.left.len(),
+                    c.center.len(),
+                    c.right.len()
+                ));
+                return Reply::Redraw;
+            }
+            Hit::Button(Id::DevRestart) => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let pid = std::process::id().to_string();
+                    let mut args = vec!["--after".to_string(), pid];
+                    if crate::dev_mode() {
+                        args.push("--dev".to_string());
+                    }
+                    let _ = std::process::Command::new(exe).args(args).spawn();
+                    app::defer(|| unsafe { PostQuitMessage(0) });
+                }
+                return Reply::None;
+            }
             Hit::Button(Id::SwitchToGlass) => app::update_config(|c| c.style = Style::LiquidGlass),
             Hit::Button(Id::GlassReset) => {
                 self.last_glass_preset = None;
@@ -3535,6 +3821,9 @@ impl Customize {
             let (_, label, icon, _) = TABS.iter().find(|x| x.0 == tab).copied().unwrap_or(TABS[0]);
             cv.icon(icon, tr.x + 22.0, tr.cy(), 18.0, if on { t.accent } else { t.text2 }, on);
             cv.text(label, Rect::new(tr.x + 42.0, tr.y, tr.w - 48.0, tr.h), ui::BODY, if on { 600 } else { 500 }, if on { t.text } else { t.text2 }, Align::Leading);
+            if tab == Tab::Updates && matches!(self.update_status, crate::update::Status::Available(_) | crate::update::Status::Ready(_)) {
+                cv.fill_circle(tr.right() - 14.0, tr.cy(), 3.5, t.accent);
+            }
         }
 
         let (div_y, max_off, view_h, outlines) = self.page_outlines(r, env);
@@ -3838,39 +4127,131 @@ impl Customize {
     }
 
     fn draw_styles(&self, cv: &Canvas, r: Rect, sel: Option<usize>, env: &Env) {
+        self.styles_visible.set(true);
         let t = env.t;
+        let motion = crate::sys::animations_enabled();
+        let phase = if motion { self.style_epoch.elapsed().as_secs_f32() } else { 0.0 };
+        let app_colors = [t.accent, C::rgb(0x38bdf8), C::rgb(0xa78bfa), C::rgb(0x34d399)];
+
         for (i, tr) in style_tiles(r) {
             let (style, name) = STYLES[i];
             let on = sel == Some(i);
             let hovered = self.hover == Some(Hit::Style(i));
+            let boost = self.style_hover[i];
             cv.fill_rrect(tr, theme::RADIUS_MD, if hovered { t.surface3 } else { t.surface2 });
             if on {
                 cv.stroke_rrect(tr.inset(1.0, 1.0), theme::RADIUS_MD - 1.0, t.accent, 2.0);
             } else {
                 cv.stroke_rrect(tr.inset(0.5, 0.5), theme::RADIUS_MD, t.line, 1.0);
             }
-            // Preview: a stand-in wallpaper with a tiny dock in that style.
+
+            // Preview: a live miniature desktop wallpaper with drifting light orbs and a dock in that style.
             let pv = Rect::new(tr.x + 8.0, tr.y + 8.0, tr.w - 16.0, 48.0);
-            cv.fill_rrect(pv, 7.0, t.accent.lerp(C::rgb(0x1c2a44), if t.dark { 0.55 } else { 0.25 }));
-            cv.fill_circle(pv.x + pv.w * 0.72, pv.y + 14.0, 9.0, C::rgba(0xffffff, 0.22));
-            let g = theme::glass(style, t.dark);
-            let bar = Rect::new(pv.x + 6.0, pv.bottom() - 17.0, pv.w - 12.0, 12.0);
-            let (fill, rim) = if g.solid {
-                (g.tint, C::rgba(0xffffff, g.rim * 0.3))
+            cv.clip(pv);
+            let top_c = C::rgb(0x101c34);
+            let mid_c = t.accent.lerp(C::rgb(0x1b335c), if t.dark { 0.52 } else { 0.30 });
+            let bot_c = C::rgb(0x271d46);
+            if let Some(bg_ink) = cv.gradient_stops(
+                Pt { x: pv.x, y: pv.y },
+                Pt { x: pv.right(), y: pv.bottom() },
+                &[(0.0, top_c), (0.55, mid_c), (1.0, bot_c)],
+            ) {
+                cv.fill_rrect_ink(pv, 7.0, &bg_ink, 1.0);
             } else {
-                (C::rgba(0xffffff, 0.22), C::rgba(0xffffff, 0.7))
-            };
-            if g.capsules {
-                let w = (bar.w - 8.0) / 3.0;
-                for c in 0..3 {
-                    let cap = Rect::new(bar.x + c as f32 * (w + 4.0), bar.y, w, bar.h);
-                    cv.fill_rrect(cap, 6.0, fill);
-                    cv.stroke_rrect(cap.inset(0.5, 0.5), 6.0, rim, 1.0);
-                }
-            } else {
-                cv.fill_rrect(bar, 6.0, fill);
-                cv.stroke_rrect(bar.inset(0.5, 0.5), 6.0, rim, 1.0);
+                cv.fill_rrect(pv, 7.0, mid_c);
             }
+
+            // Drifting ambient orbs behind the dock so glass translucency is clearly visible.
+            let p = phase + i as f32 * 0.7;
+            let orb1_x = pv.x + pv.w * (0.28 + 0.14 * (p * 0.65).sin());
+            let orb1_y = pv.y + pv.h * (0.42 + 0.18 * (p * 0.85).cos());
+            let orb2_x = pv.x + pv.w * (0.72 + 0.14 * (p * 0.55 + 1.4).cos());
+            let orb2_y = pv.y + pv.h * (0.52 + 0.18 * (p * 0.75 + 0.9).sin());
+            cv.fill_circle(orb1_x, orb1_y, 13.0, t.accent.a(0.32));
+            cv.fill_circle(orb2_x, orb2_y, 11.0, C::rgb(0xf472b6).a(0.24));
+            cv.fill_circle(pv.cx() + 8.0 * (p * 0.4).sin(), pv.bottom() - 8.0, 14.0, C::rgb(0x38bdf8).a(0.20));
+
+            let g = theme::glass(style, t.dark);
+            let lift = boost * 1.6;
+            let bar = Rect::new(pv.x + 6.0, pv.bottom() - 18.0 - lift, pv.w - 12.0, 13.0);
+            let (fill, rim, is_light) = match style {
+                Style::LiquidGlass => (C::rgba(0xffffff, 0.22 + 0.08 * boost), C::rgba(0xffffff, 0.74), false),
+                Style::Midnight => (g.tint.a(0.76), C::rgba(0xffffff, 0.32 + 0.12 * boost), false),
+                Style::Black => (g.tint, C::rgba(0xffffff, 0.22 + 0.08 * boost), false),
+                Style::White => (g.tint, C::rgba(0x0f172a, 0.14), true),
+            };
+
+            // Sweeping diagonal sheen across the dock surface.
+            let sweep = ((phase * 0.35 + i as f32 * 0.22).fract()) * (bar.w + 48.0) - 24.0;
+            let sheen_alpha = if g.solid { 0.10 } else { 0.26 + 0.10 * boost };
+            let sheen = cv.gradient_stops(
+                Pt { x: bar.x + sweep - 18.0, y: bar.y },
+                Pt { x: bar.x + sweep + 18.0, y: bar.bottom() },
+                &[
+                    (0.0, C::rgba(0xffffff, 0.0)),
+                    (0.5, C::rgba(0xffffff, sheen_alpha)),
+                    (1.0, C::rgba(0xffffff, 0.0)),
+                ],
+            );
+
+            let draw_dock_piece = |cap: Rect| {
+                cv.fill_rrect(Rect::new(cap.x, cap.y + 1.5, cap.w, cap.h), 6.5, C::rgba(0x000000, 0.28));
+                cv.fill_rrect(cap, 6.5, fill);
+                if let Some(ref s) = sheen {
+                    cv.fill_rrect_ink(cap, 6.5, s, 1.0);
+                }
+                cv.stroke_rrect(cap.inset(0.5, 0.5), 6.0, rim, 1.0);
+            };
+
+            let center_rect = if g.capsules {
+                let gap = 3.5;
+                let usable = bar.w - gap * 2.0;
+                let lw = (usable * 0.18).round();
+                let rw = (usable * 0.26).round();
+                let cw = usable - lw - rw;
+                let left = Rect::new(bar.x, bar.y, lw, bar.h);
+                let center = Rect::new(left.right() + gap, bar.y, cw, bar.h);
+                let right = Rect::new(center.right() + gap, bar.y, rw, bar.h);
+                draw_dock_piece(left);
+                draw_dock_piece(center);
+                draw_dock_piece(right);
+
+                // Start dot on left capsule, tray dots on right capsule.
+                let dot_c = if is_light { C::rgba(0x0f172a, 0.55) } else { C::rgba(0xffffff, 0.72) };
+                cv.fill_circle(left.cx(), left.cy(), 2.2, t.accent);
+                cv.fill_circle(right.cx() - 4.0, right.cy(), 1.5, dot_c);
+                cv.fill_circle(right.cx() + 3.0, right.cy(), 1.5, dot_c);
+                center
+            } else {
+                draw_dock_piece(bar);
+                let dot_c = if is_light { C::rgba(0x0f172a, 0.45) } else { C::rgba(0xffffff, 0.55) };
+                cv.fill_circle(bar.x + 8.0, bar.cy(), 2.2, t.accent);
+                cv.fill_circle(bar.right() - 8.0, bar.cy(), 1.5, dot_c);
+                Rect::new(bar.x + 16.0, bar.y, bar.w - 32.0, bar.h)
+            };
+
+            // Miniature app icon tiles inside the center dock area, with a gentle hover wave.
+            let icon_s = 5.5;
+            let icon_gap = 2.5;
+            let total_w = app_colors.len() as f32 * icon_s + (app_colors.len() - 1) as f32 * icon_gap;
+            let mut ix = center_rect.cx() - total_w * 0.5;
+            for (k, &ac) in app_colors.iter().enumerate() {
+                let wave = if motion && boost > 0.01 {
+                    ((phase * 4.2 + k as f32 * 0.85).sin() * 0.5 + 0.5) * boost * 1.4
+                } else {
+                    0.0
+                };
+                let ir = Rect::new(ix, center_rect.cy() - icon_s * 0.5 - 0.5 - wave, icon_s, icon_s);
+                cv.fill_rrect(ir, 1.8, ac);
+                if k == 0 {
+                    cv.fill_circle(ir.cx(), center_rect.bottom() - 2.0, 1.0, if is_light { t.accent } else { C::rgb(0xffffff) });
+                }
+                ix += icon_s + icon_gap;
+            }
+
+            cv.unclip();
+            cv.stroke_rrect(pv.inset(0.5, 0.5), 7.0, C::rgba(0xffffff, 0.16), 1.0);
+
             let lr = Rect::new(tr.x + 4.0, pv.bottom() + 6.0, tr.w - 8.0, tr.bottom() - pv.bottom() - 12.0);
             cv.text(name, lr, ui::SMALL + 0.5, if on { 600 } else { 500 }, if on { t.accent } else { t.text2 }, Align::Center);
         }
@@ -4110,6 +4491,111 @@ impl Customize {
         Reply::Redraw
     }
 
+fn sample_dev_release() -> crate::update::Release {
+    crate::update::Release {
+        version: "99.0.0-dev".into(),
+        setup_url: String::new(),
+        setup_name: "SuiDock-99.0.0-dev-Setup.exe".into(),
+        sums_url: String::new(),
+        notes: "### What's new in v99.0.0-dev\n- Simulated update preview triggered from the Dev tab.\n- Drag-to-rearrange for unpinned application windows.\n- Animated Style preview cards and silent /UPDATE restart.".into(),
+    }
+}
+
+    fn update_modal_rect(r: Rect) -> Rect {
+        let w = (r.w - 80.0).clamp(320.0, 440.0);
+        let h = (r.h - 80.0).clamp(240.0, 310.0);
+        Rect::new(r.cx() - w * 0.5, r.cy() - h * 0.5, w, h)
+    }
+
+    fn update_modal_buttons(card: Rect) -> (Rect, Rect, Rect) {
+        let bh = 32.0;
+        let by = card.bottom() - bh - 18.0;
+        let install_w = 136.0;
+        let updates_w = 104.0;
+        let later_w = 72.0;
+        let install_r = Rect::new(card.right() - 20.0 - install_w, by, install_w, bh);
+        let updates_r = Rect::new(install_r.x - 8.0 - updates_w, by, updates_w, bh);
+        let later_r = Rect::new(updates_r.x - 8.0 - later_w, by, later_w, bh);
+        (install_r, updates_r, later_r)
+    }
+
+    fn draw_update_modal(&self, cv: &Canvas, r: Rect, rel: &crate::update::Release, env: &Env) {
+        let t = env.t;
+        cv.fill_rrect(r, theme::RADIUS, C::rgba(0x000000, if t.dark { 0.55 } else { 0.32 }));
+        let card = Self::update_modal_rect(r);
+        for i in 1..=3 {
+            let g = i as f32 * 4.0;
+            cv.fill_rrect(
+                Rect::new(card.x - g, card.y - g + 4.0, card.w + 2.0 * g, card.h + 2.0 * g),
+                theme::RADIUS + g,
+                C::rgba(0x000000, if t.dark { 0.14 } else { 0.06 }),
+            );
+        }
+        cv.fill_rrect(card, theme::RADIUS, t.surface_solid);
+        cv.stroke_rrect(card.inset(0.5, 0.5), theme::RADIUS, t.line_strong, 1.0);
+
+        let badge = Rect::new(card.x + 20.0, card.y + 18.0, 36.0, 36.0);
+        cv.fill_rrect(badge, theme::RADIUS_SM, t.accent_soft);
+        cv.icon("download", badge.cx(), badge.cy(), 20.0, t.accent, true);
+        let tx = badge.right() + 12.0;
+        let tw = (card.right() - 52.0 - tx).max(40.0);
+        cv.text("Update available", Rect::new(tx, card.y + 17.0, tw, 20.0), ui::BODY + 1.0, 600, t.text, Align::Leading);
+        cv.text(
+            &format!("SuiDock v{} is available (current v{})", rel.version, env!("CARGO_PKG_VERSION")),
+            Rect::new(tx, card.y + 38.0, tw, 18.0),
+            ui::SMALL,
+            400,
+            t.text3,
+            Align::Leading,
+        );
+        ui::icon_button(cv, Self::modal_close_rect(card), "close", false, self.hover == Some(Hit::UpdateModalClose), env);
+
+        let notes_box = Rect::new(card.x + 20.0, card.y + 68.0, card.w - 40.0, card.h - 134.0);
+        cv.fill_rrect(notes_box, theme::RADIUS_MD, t.surface2);
+        cv.stroke_rrect(notes_box.inset(0.5, 0.5), theme::RADIUS_MD, t.line, 1.0);
+        let notes_text = if rel.notes.trim().is_empty() {
+            "A new version of SuiDock is ready to download and install."
+        } else {
+            rel.notes.trim()
+        };
+        let parsed = parse_note_lines(notes_text, (notes_box.w - 32.0).max(80.0), env);
+        let content_area = notes_box.inset(0.0, 8.0);
+        cv.clip(content_area);
+        let mut ny = content_area.y;
+        for line in &parsed {
+            let lh = if line.heading { 22.0 } else { 20.0 };
+            if ny + lh > content_area.bottom() + 2.0 {
+                break;
+            }
+            if line.heading && ny > content_area.y {
+                ny += 2.0;
+            }
+            draw_note_line(cv, Rect::new(notes_box.x, ny, notes_box.w, lh), &line.text, line.heading, line.bullet, env);
+            ny += lh;
+        }
+        cv.unclip();
+
+        let (install_r, updates_r, later_r) = Self::update_modal_buttons(card);
+        let draw_btn = |br: Rect, label: &str, primary: bool, hovered: bool| {
+            let bg = if primary {
+                if hovered { t.accent.lerp(C::rgb(0xffffff), 0.15) } else { t.accent }
+            } else if hovered {
+                t.surface3
+            } else {
+                t.surface2
+            };
+            let fg = if primary { C::rgb(0xffffff) } else { t.text2 };
+            cv.fill_rrect(br, theme::RADIUS_SM, bg);
+            if !primary {
+                cv.stroke_rrect(br.inset(0.5, 0.5), theme::RADIUS_SM, t.line, 1.0);
+            }
+            cv.text(label, br, ui::SMALL, 600, fg, Align::Center);
+        };
+        draw_btn(later_r, "Later", false, self.hover == Some(Hit::UpdateModalClose));
+        draw_btn(updates_r, "Open Updates", false, self.hover == Some(Hit::UpdateModalUpdates));
+        draw_btn(install_r, "Install & restart", true, self.hover == Some(Hit::UpdateModalInstall));
+    }
+
     fn draw_modal(&self, cv: &mut Canvas, r: Rect, k: Kind, env: &Env) {
         let t = env.t;
         cv.fill_rrect(r, theme::RADIUS, C::rgba(0x000000, if t.dark { 0.55 } else { 0.32 }));
@@ -4202,6 +4688,7 @@ impl Panel for Customize {
     }
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
+        self.styles_visible.set(false);
         let t = env.t;
         self.draw_side(cv, r, env);
 
@@ -4284,15 +4771,7 @@ impl Panel for Customize {
                 Item::Styles { r: sr, sel } if sr.bottom() >= v.y && sr.y <= v.bottom() => self.draw_styles(cv, *sr, *sel, env),
                 Item::Hero { r: hr } if hr.bottom() >= v.y && hr.y <= v.bottom() => self.draw_hero(cv, *hr, env),
                 Item::NoteLine { r: nr, text, heading, bullet } if nr.bottom() >= v.y && nr.y <= v.bottom() => {
-                    if *heading {
-                        cv.text(text, Rect::new(nr.x + 16.0, nr.y, nr.w - 32.0, nr.h), ui::BODY, 600, t.text, Align::Leading);
-                    } else if *bullet {
-                        cv.fill_circle(nr.x + 22.0, nr.cy(), 2.2, t.accent);
-                        cv.text(text, Rect::new(nr.x + 32.0, nr.y, nr.w - 48.0, nr.h), ui::BODY - 0.5, 400, t.text2, Align::Leading);
-                    } else {
-                        let x = if text.is_empty() { nr.x + 16.0 } else { nr.x + 32.0 };
-                        cv.text(text, Rect::new(x, nr.y, nr.right() - x - 16.0, nr.h), ui::BODY - 0.5, 400, t.text2, Align::Leading);
-                    }
+                    draw_note_line(cv, *nr, text, *heading, *bullet, env);
                 }
                 _ => {}
             }
@@ -4319,6 +4798,9 @@ impl Panel for Customize {
 
         if let Some(k) = self.modal {
             self.draw_modal(cv, r, k, env);
+        }
+        if let Some(ref rel) = self.update_modal {
+            self.draw_update_modal(cv, r, rel, env);
         }
     }
 
@@ -4496,7 +4978,7 @@ impl Panel for Customize {
     }
 
     fn wheel(&mut self, delta: f32, _at: Pt, r: Rect, env: &Env) -> Reply {
-        if self.modal.is_some() {
+        if self.modal.is_some() || self.update_modal.is_some() {
             return Reply::None;
         }
         // While the list is open the wheel is its own; the page stays put under it.
@@ -4513,7 +4995,7 @@ impl Panel for Customize {
         Reply::redraw(moved)
     }
 
-    fn step(&mut self, _env: &Env) -> bool {
+    fn step(&mut self, env: &Env) -> bool {
         let scrolled = self.scroll.step();
         let now = Instant::now();
         let dt = self.seg_frame.map_or(1.0 / 60.0, |t| now.duration_since(t).as_secs_f32()).min(0.05);
@@ -4522,12 +5004,34 @@ impl Panel for Customize {
             moved |= a.step(dt);
             sliding |= a.animating();
         }
-        self.seg_frame = sliding.then_some(now);
-        scrolled || moved
+        let styles_active = self.styles_visible.get() && crate::sys::animations_enabled();
+        let sel = STYLES.iter().position(|s| s.0 == env.cfg.style);
+        let rate = (dt * 10.0).min(1.0);
+        for (i, v) in self.style_hover.iter_mut().enumerate() {
+            let target = if self.hover == Some(Hit::Style(i)) {
+                1.0
+            } else if sel == Some(i) {
+                0.55
+            } else {
+                0.0
+            };
+            let delta = (target - *v) * rate;
+            if delta.abs() > 0.001 {
+                *v += delta;
+                moved = true;
+            } else if (*v - target).abs() > 0.0001 {
+                *v = target;
+                moved = true;
+            }
+        }
+        self.seg_frame = (sliding || styles_active).then_some(now);
+        scrolled || moved || styles_active
     }
 
     fn animating(&self) -> bool {
-        self.scroll.animating() || self.segs.borrow().iter().any(|s| s.1.animating())
+        self.scroll.animating()
+            || self.segs.borrow().iter().any(|s| s.1.animating())
+            || (self.styles_visible.get() && crate::sys::animations_enabled())
     }
 
     fn key(&mut self, vk: u16, mods: Mods, env: &Env) -> Reply {
@@ -4547,6 +5051,10 @@ impl Panel for Customize {
         // Esc closes the list, not the window; paging would move the page from under it.
         if self.output_menu && (vk == VK_ESCAPE.0 || vk == VK_NEXT.0 || vk == VK_PRIOR.0) {
             self.output_menu = false;
+            return Reply::Redraw;
+        }
+        if vk == VK_ESCAPE.0 && self.update_modal.take().is_some() {
+            self.hover = None;
             return Reply::Redraw;
         }
         if vk == VK_ESCAPE.0 && self.modal.take().is_some() {
@@ -4671,7 +5179,15 @@ impl Panel for Customize {
             }
             Note::Event(Event::Update(st)) => {
                 self.update_status.receive(st.clone());
-                self.tab == Tab::Updates
+                let mut open_modal = false;
+                if let crate::update::Status::Available(rel) = st {
+                    if self.update_notified_ver.as_deref() != Some(rel.version.as_str()) {
+                        self.update_notified_ver = Some(rel.version.clone());
+                        self.update_modal = Some(rel.clone());
+                        open_modal = true;
+                    }
+                }
+                self.tab == Tab::Updates || self.tab == Tab::Dev || open_modal
             }
             Note::Event(Event::Data { data, .. }) => match data.downcast_ref::<OutMsg>() {
                 Some(OutMsg::List(list)) if *list != self.outputs => {
@@ -4697,6 +5213,9 @@ mod tests {
             scroll: ui::Scroll::default(),
             segs: RefCell::default(),
             seg_frame: None,
+            styles_visible: std::cell::Cell::new(false),
+            style_hover: [0.0; 4],
+            style_epoch: Instant::now(),
             diag: Rc::new(RefCell::new(String::new())),
             widget_cat: 0,
             query: ui::TextField::new(false),
@@ -4722,6 +5241,8 @@ mod tests {
             picker_hsv: None,
             picker_dirty: false,
             update_status: Default::default(),
+            update_modal: None,
+            update_notified_ver: None,
             win_transparent: true,
             win_motion: true,
             notes_cache: RefCell::new(None),
@@ -5194,5 +5715,21 @@ mod tests {
         reset_slider_config(&mut c, Id::FilesMaxItems(Kind::Downloads), Some(Kind::Downloads), None, None);
         files = c.opt(Kind::Downloads.id());
         assert_eq!(files.max_items, crate::widgets::files::Opts::default().max_items);
+    }
+
+    #[test]
+    fn dev_tab_visibility_and_update_modal() {
+        let cfg = Config::default();
+        let has_dev = Customize::visible_tabs(&cfg).any(|(t, ..)| t == Tab::Dev);
+        assert_eq!(has_dev, crate::dev_mode());
+
+        let mut c = test_customize();
+        c.tab = Tab::Dev;
+        let rel = Customize::sample_dev_release();
+        c.update_notified_ver = Some(rel.version.clone());
+        c.update_modal = Some(rel.clone());
+        c.update_status.receive(crate::update::Status::Available(rel));
+        assert!(c.update_modal.is_some());
+        assert!(matches!(c.update_status, crate::update::Status::Available(_)));
     }
 }

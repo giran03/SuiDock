@@ -24,10 +24,32 @@ use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, TranslateMessage, MSG};
 
-/// SUIDOCK_TRACE set: per-frame and start-up timings go to the log.
+/// SUIDOCK_TRACE set (or toggled from the Dev tab): per-frame and start-up timings go to the log.
 pub fn trace() -> bool {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        if std::env::var_os("SUIDOCK_TRACE").is_some() {
+            TRACE_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    TRACE_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static TRACE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_trace(on: bool) {
+    let _ = trace();
+    TRACE_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// True in debug builds, when `--dev` is passed, or when `SUIDOCK_DEV` is set.
+pub fn dev_mode() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SUIDOCK_TRACE").is_some())
+    *ON.get_or_init(|| {
+        cfg!(debug_assertions)
+            || std::env::var_os("SUIDOCK_DEV").is_some()
+            || std::env::args().any(|a| a == "--dev")
+    })
 }
 
 /// Appends a line to %APPDATA%\SuiDock\suidock.log (there is no console).

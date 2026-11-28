@@ -414,7 +414,7 @@ impl Default for Config {
             },
             pulse_presets: Vec::new(),
             guard: true,
-            update_mode: crate::update::MODE_AUTO,
+            update_mode: crate::update::MODE_NOTIFY,
             start_at_dock: true,
             clock_seconds: false,
             clock_24h: true,

@@ -300,25 +300,64 @@
   }), { rootMargin: "-45% 0px -50% 0px" });
   navLinks.forEach((a) => { const s = $(a.getAttribute("href")); if (s) secIO.observe(s); });
 
-  /* ---------- Direct .exe download from the latest release (falls back to the Releases page) ---------- */
-  (async () => {
+  /* ---------- Direct .exe download from the latest release ----------
+     Every [data-download-exe] link points at the installer of the latest GitHub release
+     (SuiDock-<version>-Setup.exe, the name the in-app updater expects). The answer is cached for
+     the session, a click made before the lookup finishes waits for it, and the Releases page is
+     used only when GitHub cannot be reached or a release has no installer. */
+  const RELEASES = "https://github.com/giran03/SuiDock/releases/latest";
+  const CACHE_KEY = "suidock-release-v1";
+  const dlLinks = $$("a[data-download-exe]");
+
+  function pickInstaller(rel) {
+    const assets = Array.isArray(rel.assets) ? rel.assets.filter((x) => x && x.browser_download_url) : [];
+    const version = String(rel.tag_name || "").replace(/^v/i, "");
+    const exact = `suidock-${version}-setup.exe`;
+    return assets.find((x) => (x.name || "").toLowerCase() === exact) ||
+      assets.find((x) => /setup\.exe$/i.test(x.name || "")) ||
+      assets.find((x) => /\.exe$/i.test(x.name || "")) || null;
+  }
+
+  function applyRelease(info) {
+    if (info.tag) $("#hero-version").textContent = info.tag;
+    if (!info.url) return;
+    dlLinks.forEach((link) => {
+      link.href = info.url;
+      link.removeAttribute("target");
+      link.setAttribute("download", info.name);
+      link.dataset.resolved = "1";
+      const label = link.getAttribute("data-download-label");
+      if (label && info.tag) link.lastChild.textContent = `${label} (${info.tag})`;
+    });
+  }
+
+  function readCache() {
     try {
-      const r = await fetch("https://api.github.com/repos/giran03/SuiDock/releases/latest", { headers: { Accept: "application/vnd.github+json" } });
-      if (!r.ok) return;
-      const rel = await r.json();
-      const assets = Array.isArray(rel.assets) ? rel.assets : [];
-      const exe = assets.find((a) => /setup\.exe$/i.test(a.name || "")) || assets.find((a) => /\.exe$/i.test(a.name || ""));
-      if (rel.tag_name) $("#hero-version").textContent = rel.tag_name;
-      if (!exe || !exe.browser_download_url) return;
-      $$("a[data-download-exe]").forEach((a) => {
-        a.href = exe.browser_download_url;
-        a.removeAttribute("target");
-        a.setAttribute("download", exe.name);
-        const label = a.getAttribute("data-download-label");
-        if (label && rel.tag_name) a.lastChild.textContent = `${label} (${rel.tag_name})`;
-      });
-    } catch {
-      /* keep the Releases page link */
-    }
-  })();
+      const c = JSON.parse(sessionStorage.getItem(CACHE_KEY) || "null");
+      return c && c.url && Date.now() - c.ts < 10 * 60 * 1000 ? c : null;
+    } catch { return null; }
+  }
+
+  async function lookUp() {
+    const r = await fetch("https://api.github.com/repos/giran03/SuiDock/releases/latest", { headers: { Accept: "application/vnd.github+json" } });
+    if (!r.ok) throw new Error("release lookup " + r.status);
+    const rel = await r.json();
+    const exe = pickInstaller(rel);
+    const info = { tag: rel.tag_name || "", url: exe ? exe.browser_download_url : "", name: exe ? exe.name : "", ts: Date.now() };
+    if (info.url) { try { sessionStorage.setItem(CACHE_KEY, JSON.stringify(info)); } catch { /* storage blocked */ } }
+    return info;
+  }
+
+  const cached = readCache();
+  if (cached) applyRelease(cached);
+  const pending = cached ? Promise.resolve(cached) : lookUp().then((info) => { applyRelease(info); return info; }).catch(() => null);
+
+  // A click before the lookup finishes waits for it (up to 4 s) instead of opening the Releases page.
+  dlLinks.forEach((link) => link.addEventListener("click", async (e) => {
+    if (link.dataset.resolved || e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return;
+    e.preventDefault();
+    const info = await Promise.race([pending, new Promise((res) => setTimeout(() => res(null), 4000))]);
+    if (info && info.url) window.location.assign(info.url);
+    else window.open(RELEASES, "_blank", "noopener");
+  }));
 })();
