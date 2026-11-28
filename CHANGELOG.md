@@ -1,0 +1,61 @@
+# Changelog
+
+## 0.1.0 (in development)
+
+### Added
+- SuiDock has its own icon, Sui the water drop resting on a dock. It shows on the app and installer, in the Customize window's taskbar button, and inside Customize.
+- Fixed: one side of a dock capsule could look softer or fainter than the other, most visible on the Docked shape. Capsule edges now land on whole pixels.
+- Music pulse: light that runs along each capsule's exact outline, round a docked capsule's curved shoulders, and follows the sound, scaled to how loud things have been lately so quiet audio shows too. Switch it on in *Customize → Effects* and shape it in the new *Pulse* tab, which has a live preview and a demo beat. Presets (Classic, Album, Aura, Neon, Minimal, Beat, Stereo) plus up to 12 of your own, which you can rename and copy or paste as text. Colours from your accent, the Windows accent, the cover of what is playing (two vivid colours, or the same method as SuiNotch), the active app, your own pair or a slow drift, as one colour, a gradient or two tones. Climb, Breathe, Comet and Underglow styles, adjustable blur, edge blending that melts the rim, line and glow into each other (on by default; at 0% they are crisp stripes), widths, wash, sensitivity, fall and direction, stereo sides, and choices for which monitors and capsules light, which audio output it follows, and what happens on battery or during focus sessions. By default it reads only how loud the output is. Reacting to bass, treble or a spectrum is optional and off: those choices capture all audio being played on that output, calls included, to measure it. The sound is held in memory briefly and never saved or sent. Capture runs only while the pulse or its preview is in use, stops when the screen is locked or a fullscreen app covers it, and cannot be turned on by a preset or an imported settings file.
+- A new Effects tab in Customize. App icons can magnify, lift, wave, wobble like jelly or tilt under the pointer. A highlight glides between icons, icons give way when pressed, apps hop as they start, shake when they ask for attention, and grow in or shrink away, badges and running indicators animate, and widgets rise into place at startup. Optional, off until you switch them on: a spotlight under the pointer, a dip where you click the glass, capsules that flow and melt when the layout changes, more colour fringing on hover, a tint taken from the active app, and a music pulse. With Windows animation effects off the animations stop; magnify, the spotlight and the extra colour fringing still work, and the highlight and tint change at once. Effects that have finished draw no further frames.
+- A dock that replaces the Windows taskbar, with glass capsules that refract your wallpaper. The taskbar comes back when SuiDock quits, crashes, or when you press Ctrl+Shift+Alt+F12. Maximized windows stop at the dock on every monitor, at every dock size.
+- In Customize, the highlight of option selectors glides to your choice, and its colours fade along with it. It moves at once when Windows animation effects are off.
+- Double-click the value beside a slider, in Customize or the Brightness popup, to type an exact number. Values outside the slider\'s range are held to its minimum or maximum. Enter saves, Esc cancels.
+- Text boxes, including the Command Bar, now select text: Ctrl+A, Shift with the arrows, Home and End (add Ctrl to jump by words), Ctrl+X, Ctrl+C and Ctrl+V on the selection, Ctrl+Delete for the next word, and Ctrl+Z and Ctrl+Y to undo and redo. In the Command Bar you can also select with the mouse: click to place the cursor, drag to select, or double-click a word. Typing with AltGr no longer triggers Ctrl shortcuts.
+- Fixed: typing in the Command Bar could close SuiDock without a word. So could Ctrl+Backspace or Ctrl+Left in a text box after a non-breaking or full-width space.
+- If something in SuiDock fails, only the part that failed stops: a Command Bar source leaves out its results, or the popup or window closes. The dock stays open. If failures keep coming, SuiDock closes and brings the Windows taskbar back. The log records where each failure happened, without what you typed or copied.
+- Docks on every monitor. Other monitors show their own apps.
+- Clicks and scrolling in the empty space between capsules reach the window underneath, while right-click there still opens the dock menu (not in auto-hide mode).
+- Menus and popups close on any click outside them.
+- Dock shapes: Floating (detached capsules), Docked (curved shoulders blending into the screen edge) and Flat (square against the edge).
+- Minimal dock: each part of the dock tucks into a thin line in its own place on the screen edge, and pointing at a line brings out only that part (continuous bar styles have a single part). The lines follow your dock shape and style. Maximized windows use the full screen. Switch it on in Customize or the dock's right-click menu.
+- The dock's shadow fades out softly instead of being cut off at the dock's edges.
+- While SuiDock runs, the hidden Windows taskbar no longer keeps space reserved in any dock mode, so apps get the whole screen apart from the dock's own space. The space comes back when SuiDock quits.
+- The app right-click menu now has Customize dock.
+- Every monitor's dock updates as soon as you close a window or move it to another monitor, including with Win+Shift+Arrow.
+- A General tab in Customize: Start with Windows, crash protection for the taskbar, settings export and import, restart, and quit and restore taskbar (quitting moved here from the right-click menu).
+- Shift+right-click anywhere on a dock, including on widgets and apps, opens the dock menu.
+- The Windows Start menu and Search open beside the dock's Start button, on the dock's monitor, whether you click it or press the Windows key. Switch this off in Customize, General.
+- When the Windows taskbar is on a different edge from the dock, Customize, Dock offers a button to Windows taskbar settings. Matching them makes Start animate from the dock.
+- The dock lists windows as the Windows taskbar does: Start, Search, notification and text input panels, and overlays that cannot be activated stay off it.
+- Drag a widget from Customize, Widgets onto any dock to add it or move it. While you drag a widget, there or along the dock, the dock makes room and shows an outline where it will land, and the widgets glide into place. Esc cancels a drag from Customize. Drag to scroll no longer works on widget cards; use the wheel or the scrollbar.- The Customize window stays on its monitor when it redraws, even with the pointer on another one.
+- Far fewer apps go missing from the system tray: SuiDock now stays in a position to receive their icons, asks again when an icon does not come back, and shows apps that only send an update and icons larger than 256 pixels.
+- Tray icons SuiDock has received come back after SuiDock restarts, for apps that are still running, even if they do not register again.
+- Tooltips stay on the dock's own monitor, moving inward near its edges and shortening long text on narrow screens.
+- Apps: pinned and running apps with their icons (apps tucked away in the tray stay out of the list), live window previews on hover, recent files in the right-click menu, dropping files on an app to open them, switching apps by hovering while dragging, and magnify on hover.
+- System tray icons, shown in a grid with optional pinning to the dock.
+- Command Bar (Win+Alt+Space): one search box for apps, Settings and Control Panel pages, files (Windows Search), open windows, clipboard history, bookmarks, Windows Terminal profiles, Remote Desktop hosts, services, the registry, live performance, folders, links and commands.
+  - It also calculates (`=`), answers time and date questions (`)`), runs system commands such as lock, sleep and restart, changes dock settings and quick controls (volume, brightness, Wi-Fi, dark mode), adds todos and notes, and starts timers.
+  - Prefixes search one kind of thing: `>` commands, `<` windows, `:` registry, `$` settings, `??` web, `file `, `clip `, `bm `, `svc `, `rdp `, `script `.
+  - Ctrl+K lists more actions for a row (run as administrator, show in File Explorer, copy path and more). Ctrl+P pins a row to the list shown before you type. Ctrl+D shows details. Shut down, end process and similar actions ask first.
+  - It learns what you open often and lately, and remembers commands you ran.
+  - Your own commands as `.json` files in `%APPDATA%\SuiDock\commands`, with an `{arg}` for text you type after the name.
+  - A Command Bar tab in Customize: shortcut, where it opens, Esc, double-click, details, web search engine, what it searches, clear history, and import of pinned apps, history and preferences from the PowerToys Command Palette.
+  - Optional: Win+Ctrl+Alt+1 to 9 run your first nine pinned items, and the Start button can open the Command Bar.
+- Keyboard control of the dock (Win+Alt+D).
+- Widgets:
+  - Start, Show desktop and Notifications.
+  - Battery, volume, audio output and microphone.
+  - Now playing.
+  - Clock with a month calendar and calendar file import, world clocks, and sunrise and sunset.
+  - Pomodoro, timer and stopwatch.
+  - Screen time and a day timeline.
+  - CPU, memory, network, storage and temperature.
+  - Wi-Fi, Bluetooth, airplane mode, mobile hotspot, brightness, dark mode, Do Not Disturb, keyboard language and the touch keyboard.
+  - Todos, notes and commands.
+  - Downloads, Screenshots, Recent files, folder stacks and the Recycle Bin.
+- Styles (Liquid Glass, iOS Glass, Midnight, Black, White), three sizes, top or bottom edge, reserve space or auto-hide, light/dark/system theme and accent color.
+- A Customize window with Widgets, Appearance, Dock, Widget options and About tabs: add, remove and place widgets, pick a style from previews, and change theme, size, position, monitors and clock or battery looks. Changes apply at once, and the window follows your theme and scales with the dock size. It opens at 1280 × 800, or smaller to fit your screen.
+- A new right-click menu on the dock in the SuiDock style that follows your theme, with quick actions (add widgets, customize, move the dock, auto-hide, Task Manager) and arrow-key navigation. The menus for apps, tray icons, files and the Start button use the same style.
+- Settings export and import.
+- A choice of renderer: low memory (CPU) by default, or graphics card.
+- Live glass: one switch makes the glass refract open windows in real time, in the dock and the system tray popup, including on rotated screens (graphics card renderer; the dock is hidden from screenshots while it is on).

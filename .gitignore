@@ -1,0 +1,38 @@
+# Local working docs and brand concepts (never published)
+.docs/
+/brand/
+
+# Rust build output and packaged builds
+/target/
+/release/
+
+# Secrets and local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+credentials*.json
+secrets.*
+
+# Logs, temp and OS/editor files
+/logs/
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
+
+# Agent and tooling leftovers
+graphify-out/
+.claude/settings.local.json
+__pycache__/
+
+# Showcase video projects and renders
+/video/

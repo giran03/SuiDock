@@ -1,0 +1,3 @@
+SuiDock bundles a subset of the Material Symbols Outlined font (assets/fonts/), by Google,
+licensed under the Apache License 2.0. The full licence text is in
+assets/fonts/LICENSE-material-symbols.txt.

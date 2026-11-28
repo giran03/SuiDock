@@ -1,0 +1,198 @@
+//! Launching and activating apps. Callers run these through `app::defer`.
+
+use windows::core::{w, Interface, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ};
+use windows::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP, VK_MENU};
+use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+use windows::Win32::UI::Shell::{
+    IShellLinkW, ShellExecuteExW, ShellLink, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::config::Pin;
+
+fn h(v: isize) -> HWND {
+    HWND(v as *mut _)
+}
+
+/// The file `ShellExecute` should open for a pin or running app: packaged apps go through
+/// `shell:AppsFolder\<AUMID>`, everything else through its path.
+pub fn launch_target(path: &str, aumid: &str) -> String {
+    if aumid.contains('!') || (path.is_empty() && !aumid.is_empty()) {
+        format!("shell:AppsFolder\\{aumid}")
+    } else {
+        path.to_string()
+    }
+}
+
+/// Runs `file` with `args`; `admin` uses the "runas" verb. Failures (UAC cancel) are ignored.
+pub fn launch(file: &str, args: &str, admin: bool) {
+    if file.is_empty() {
+        return;
+    }
+    let file = file.to_string();
+    let args = args.to_string();
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let file = HSTRING::from(file);
+        let args = HSTRING::from(args);
+        let verb = if admin { w!("runas") } else { w!("open") };
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_FLAG_NO_UI,
+            lpVerb: verb,
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: if args.is_empty() { PCWSTR::null() } else { PCWSTR(args.as_ptr()) },
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        let _ = ShellExecuteExW(&mut info);
+    });
+}
+
+/// True when the foreground window (or its owner) is `hwnd`.
+pub fn is_foreground(hwnd: isize) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let root = GetAncestor(fg, GA_ROOTOWNER);
+        fg.0 as isize == hwnd || root.0 as isize == hwnd
+    }
+}
+
+/// Restores (if minimized) and brings a window to the front.
+pub fn activate(hwnd: isize) {
+    let wnd = h(hwnd);
+    unsafe {
+        if !IsWindow(Some(wnd)).as_bool() {
+            return;
+        }
+        if IsIconic(wnd).as_bool() {
+            let _ = ShowWindowAsync(wnd, SW_RESTORE);
+        }
+        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(ASFW_ANY);
+        if SetForegroundWindow(wnd).as_bool() {
+            return;
+        }
+        // The ALT key press lets this thread through the foreground lock.
+        keybd_event(VK_MENU.0 as u8, 0, Default::default(), 0);
+        keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+        if !SetForegroundWindow(wnd).as_bool() {
+            SwitchToThisWindow(wnd, true);
+        }
+    }
+}
+
+/// Minimizes a window.
+pub fn minimize(hwnd: isize) {
+    unsafe {
+        let _ = ShowWindowAsync(h(hwnd), SW_MINIMIZE);
+    }
+}
+
+/// Minimizes when it is already the foreground window, otherwise activates it.
+pub fn toggle(hwnd: isize) {
+    if is_foreground(hwnd) {
+        minimize(hwnd);
+    } else {
+        activate(hwnd);
+    }
+}
+
+pub fn close(hwnd: isize) {
+    unsafe {
+        let _ = PostMessageW(Some(h(hwnd)), WM_CLOSE, Default::default(), Default::default());
+    }
+}
+
+/// Terminates the unique owning process(es) of the given windows, never our own.
+pub fn end_process(hwnds: &[isize]) {
+    let mut pids = Vec::new();
+    unsafe {
+        let me = GetCurrentProcessId();
+        for &hwnd in hwnds {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h(hwnd), Some(&mut pid));
+            if pid != 0 && pid != me && !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+        for pid in pids {
+            if let Ok(p) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                let _ = TerminateProcess(p, 1);
+                let _ = CloseHandle(p);
+            }
+        }
+    }
+}
+
+/// Reads Explorer's pinned taskbar shortcuts, oldest first.
+pub fn import_explorer_pins() -> Vec<Pin> {
+    let Some(appdata) = std::env::var_os("APPDATA") else { return Vec::new() };
+    let dir = std::path::Path::new(&appdata).join("Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar");
+    let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = rd
+        .flatten()
+        .filter(|e| e.path().extension().map(|x| x.eq_ignore_ascii_case("lnk")).unwrap_or(false))
+        .map(|e| (e.metadata().and_then(|m| m.created()).unwrap_or(std::time::UNIX_EPOCH), e.path()))
+        .collect();
+    files.sort();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    files.into_iter().filter_map(|(_, p)| read_link(&p)).collect()
+}
+
+fn read_link(p: &std::path::Path) -> Option<Pin> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        file.Load(&HSTRING::from(p.as_os_str()), STGM_READ).ok()?;
+        let mut path = [0u16; 1024];
+        let mut fd = WIN32_FIND_DATAW::default();
+        let _ = link.GetPath(&mut path, &mut fd, 0);
+        let mut args = [0u16; 1024];
+        let _ = link.GetArguments(&mut args);
+        let aumid = link
+            .cast::<IPropertyStore>()
+            .ok()
+            .and_then(|s| s.GetValue(&PKEY_AppUserModel_ID).ok())
+            .map(|pv| pv.to_string())
+            .unwrap_or_default();
+        let path = wide_to_string(&path);
+        if path.is_empty() && aumid.is_empty() {
+            return None;
+        }
+        let name = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        Some(Pin { path, args: wide_to_string(&args), aumid, name })
+    }
+}
+
+fn wide_to_string(b: &[u16]) -> String {
+    let n = b.iter().position(|c| *c == 0).unwrap_or(b.len());
+    String::from_utf16_lossy(&b[..n])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn targets() {
+        assert_eq!(launch_target("C:\\a.exe", ""), "C:\\a.exe");
+        assert_eq!(launch_target("C:\\a.exe", "Chrome"), "C:\\a.exe");
+        assert_eq!(launch_target("", "Chrome"), "shell:AppsFolder\\Chrome");
+        assert_eq!(launch_target("C:\\Frame.exe", "Pkg_x!App"), "shell:AppsFolder\\Pkg_x!App");
+    }
+
+    #[test]
+    fn wide() {
+        assert_eq!(wide_to_string(&[104, 105, 0, 120]), "hi");
+    }
+}

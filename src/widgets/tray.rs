@@ -1,0 +1,1079 @@
+//! System tray widget: the most recently pinned tray icons plus a chevron that opens a grid
+//! of every icon. Clicks are forwarded to the icon's owner (`shell::tray::click`); right
+//! click on a panel icon offers Pin / Unpin. Pins live in `store/tray-prefs.json`, the
+//! "Intercept tray icons" switch in the widget's config options.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+
+use super::{icon_cell, ui, Btn, Env, Kind, MenuItem, Mods, Note, Widget};
+use crate::app;
+use crate::config::Edge;
+use crate::dock::menu;
+use crate::dock::panel::{self, Panel, Reply};
+use crate::events::Event;
+use crate::render::text::Align;
+use crate::render::{Canvas, Pt, Rect};
+use crate::shell::tray::{self, Click, IconId, TrayIcon};
+
+const PREFS: &str = "tray-prefs.json";
+const CAPTION_H: f32 = 26.0;
+const M_INTERCEPT: u32 = 1;
+const PM_PIN: u32 = 1;
+const PM_APP_MENU: u32 = 2;
+const PM_DOCK_PIN: u32 = 3;
+
+const DP_UNPIN: u32 = 1;
+const DP_LEFT: u32 = 2;
+const DP_RIGHT: u32 = 3;
+const DP_TO_TRAY: u32 = 4;
+const DP_APP_MENU: u32 = 5;
+const DP_SETTINGS: u32 = 6;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraySort {
+    #[default]
+    Arrival,
+    Name,
+    Color,
+    PinnedFirst,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_cols() -> u8 {
+    7
+}
+fn default_max_bar_pins() -> u8 {
+    6
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Opts {
+    /// Off by default: interception is on unless the user turns it off.
+    pub no_intercept: bool,
+    pub sort: TraySort,
+    #[serde(default = "default_cols")]
+    pub grid_cols: u8,
+    #[serde(default = "default_max_bar_pins")]
+    pub max_bar_pins: u8,
+    #[serde(default = "default_true")]
+    pub show_pin_dots: bool,
+    pub compact: bool,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Opts {
+            no_intercept: false,
+            sort: TraySort::Arrival,
+            grid_cols: 7,
+            max_bar_pins: 6,
+            show_pin_dots: true,
+            compact: false,
+        }
+    }
+}
+
+impl Opts {
+    pub fn clamped_cols(&self) -> usize {
+        (self.grid_cols as usize).clamp(4, 10)
+    }
+
+    pub fn clamped_max_bar_pins(&self) -> usize {
+        (self.max_bar_pins as usize).clamp(0, 12)
+    }
+}
+
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+struct Prefs {
+    /// Pin keys (`tray::pin_key`), oldest first, shown inside `Kind::Tray`.
+    #[serde(default)]
+    pins: Vec<String>,
+    /// Pin keys (`tray::pin_key`) in display order, shown in `Kind::TrayPins` outside the system tray.
+    #[serde(default)]
+    dock_pins: Vec<String>,
+}
+
+#[derive(Default)]
+struct Shared {
+    open: bool,
+    last: Option<(IconId, Instant)>,
+}
+
+type St = Rc<RefCell<Shared>>;
+
+thread_local! {
+    /// Attached tray/tray-pin widgets (one per dock); the host stops with the last one.
+    static USERS: Cell<u32> = const { Cell::new(0) };
+    static PREFS_CACHE: RefCell<Option<Prefs>> = const { RefCell::new(None) };
+}
+
+static PANEL_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn ensure_panel_open(enabled: bool) {
+    if PANEL_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    PANEL_OPEN.store(true, std::sync::atomic::Ordering::Relaxed);
+    panel::open(
+        Kind::Tray,
+        Box::new(TrayPanel {
+            st: Default::default(),
+            hover: None,
+            hover_settings: false,
+            enabled,
+            suppress_deactivate_until: None,
+            drag: None,
+            suppress_click: false,
+        }),
+    );
+}
+
+fn load_prefs() -> Prefs {
+    PREFS_CACHE.with(|c| {
+        if c.borrow().is_none() {
+            *c.borrow_mut() = Some(crate::store::load(PREFS));
+        }
+        c.borrow().as_ref().cloned().unwrap_or_default()
+    })
+}
+
+fn update_prefs(f: impl FnOnce(&mut Prefs)) -> Prefs {
+    let prefs = PREFS_CACHE.with(|c| {
+        let mut guard = c.borrow_mut();
+        let prefs = guard.get_or_insert_with(|| crate::store::load(PREFS));
+        f(prefs);
+        prefs.clone()
+    });
+    crate::store::save(PREFS, &prefs);
+    prefs
+}
+
+fn attach_host(attached: &mut bool, env: &Env) {
+    load_prefs();
+    if !*attached {
+        *attached = true;
+        USERS.with(|u| u.set(u.get() + 1));
+    }
+    if enabled(env) {
+        tray::start();
+    }
+}
+
+fn detach_host(attached: &mut bool) {
+    if *attached && USERS.with(|u| u.replace(u.get().saturating_sub(1))) == 1 {
+        tray::stop();
+    }
+    *attached = false;
+}
+
+pub fn create(_kind: Kind) -> Box<dyn Widget> {
+    Box::new(Tray { st: Rc::new(RefCell::new(Shared::default())), attached: false, hover: None })
+}
+
+pub fn create_pins(_kind: Kind) -> Box<dyn Widget> {
+    Box::new(TrayPins { attached: false, hover: None, last: None })
+}
+
+pub struct Tray {
+    st: St,
+    attached: bool,
+    hover: Option<IconId>,
+}
+
+pub struct TrayPins {
+    attached: bool,
+    hover: Option<IconId>,
+    last: Option<(IconId, Instant)>,
+}
+
+fn opts(env: &Env) -> Opts {
+    env.cfg.opt::<Opts>(Kind::Tray.id())
+}
+
+fn enabled(env: &Env) -> bool {
+    !opts(env).no_intercept
+}
+
+fn icon_name_key(ic: &TrayIcon) -> String {
+    let tip = ic.tip.lines().next().unwrap_or("").trim();
+    if !tip.is_empty() {
+        return tip.to_lowercase();
+    }
+    std::path::Path::new(&ic.exe)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&ic.exe)
+        .to_lowercase()
+}
+
+/// Color sort key: chromatic icons first sorted by hue/saturation, then grayscale by luminance,
+/// then icons without pixels; tie-broken by name.
+fn icon_color_key(ic: &TrayIcon) -> (u8, i32, i32, String) {
+    let name = icon_name_key(ic);
+    let Some(px) = &ic.pixels else {
+        return (2, 0, 0, name);
+    };
+    if let Some(c) = px.accent() {
+        let max = c.r.max(c.g).max(c.b);
+        let min = c.r.min(c.g).min(c.b);
+        let d = max - min;
+        if d > 0.01 {
+            let mut h = if (max - c.r).abs() < 1e-6 {
+                ((c.g - c.b) / d).rem_euclid(6.0)
+            } else if (max - c.g).abs() < 1e-6 {
+                (c.b - c.r) / d + 2.0
+            } else {
+                (c.r - c.g) / d + 4.0
+            };
+            h *= 60.0;
+            let sat = if max > 0.0 { d / max } else { 0.0 };
+            return (0, (h * 100.0) as i32, -((sat * 1000.0) as i32), name);
+        }
+    }
+    let (mut lsum, mut wsum) = (0.0f32, 0.0f32);
+    for p in px.pbgra.chunks_exact(4) {
+        let a = p[3] as f32 / 255.0;
+        if a > 0.05 {
+            let l = (0.114 * p[0] as f32 + 0.587 * p[1] as f32 + 0.299 * p[2] as f32) / 255.0;
+            lsum += l;
+            wsum += a;
+        }
+    }
+    let lum = if wsum > 0.0 { lsum / wsum } else { 0.0 };
+    (1, (lum * 1000.0) as i32, 0, name)
+}
+
+fn sort_icons(icons: &mut [TrayIcon], sort: TraySort, prefs: &Prefs) {
+    match sort {
+        TraySort::Arrival => {}
+        TraySort::Name => icons.sort_by_key(icon_name_key),
+        TraySort::Color => icons.sort_by_key(icon_color_key),
+        TraySort::PinnedFirst => icons.sort_by_key(|ic| {
+            let rank = if is_pinned(&prefs.dock_pins, ic) {
+                0u8
+            } else if is_pinned(&prefs.pins, ic) {
+                1u8
+            } else {
+                2u8
+            };
+            (rank, icon_name_key(ic))
+        }),
+    }
+}
+
+fn sorted_tray_icons(env: &Env, prefs: &Prefs) -> Vec<TrayIcon> {
+    let mut icons = tray::icons();
+    sort_icons(&mut icons, opts(env).sort, prefs);
+    icons
+}
+
+fn is_pinned(pins: &[String], ic: &TrayIcon) -> bool {
+    pins.iter().any(|p| tray::pin_matches(p, ic))
+}
+
+/// Visible pinned icons inside `Kind::Tray`, most recently pinned first.
+fn pinned_icons(pins: &[String], icons: &[TrayIcon], max: usize) -> Vec<TrayIcon> {
+    pins.iter().rev().filter_map(|p| icons.iter().find(|i| tray::pin_matches(p, i)).cloned()).take(max).collect()
+}
+
+/// Visible pinned icons in `Kind::TrayPins` (outside the system tray), in configured order.
+fn dock_pinned_icons(pins: &[String], icons: &[TrayIcon], max: usize) -> Vec<TrayIcon> {
+    pins.iter().filter_map(|p| icons.iter().find(|i| tray::pin_matches(p, i)).cloned()).take(max).collect()
+}
+
+/// Toggles a pin; newly pinned keys go last (= most recent).
+fn toggle_pin(pins: &mut Vec<String>, key: &str) {
+    if let Some(i) = pins.iter().position(|p| p.eq_ignore_ascii_case(key)) {
+        pins.remove(i);
+    } else {
+        pins.push(key.to_string());
+    }
+}
+
+fn remove_pin(pins: &mut Vec<String>, key: &str) {
+    pins.retain(|p| !p.eq_ignore_ascii_case(key));
+}
+
+fn move_dock_pin(pins: &mut [String], key: &str, dir: isize) -> bool {
+    let Some(i) = pins.iter().position(|p| p.eq_ignore_ascii_case(key)) else { return false };
+    let target = i as isize + dir;
+    if target < 0 || target as usize >= pins.len() {
+        return false;
+    }
+    pins.swap(i, target as usize);
+    true
+}
+
+/// Left click, or Double when the same icon was clicked within the double-click time.
+fn classify_last(last: &mut Option<(IconId, Instant)>, id: IconId) -> Click {
+    let window = unsafe { GetDoubleClickTime() } as u128;
+    let double = last.is_some_and(|(l, t)| l == id && t.elapsed().as_millis() <= window);
+    *last = if double { None } else { Some((id, Instant::now())) };
+    if double { Click::Double } else { Click::Left }
+}
+
+fn classify(st: &St, id: IconId) -> Click {
+    classify_last(&mut st.borrow_mut().last, id)
+}
+
+fn bar_icon_size(env: &Env) -> f32 {
+    (env.icon * 0.72).clamp(13.0, 20.0)
+}
+
+fn bar_cell_size(env: &Env) -> f32 {
+    let icon = bar_icon_size(env);
+    if opts(env).compact { (icon + 5.0).max(19.0) } else { (icon + 8.0).max(22.0) }
+}
+
+fn draw_icon(cv: &Canvas, ic: &TrayIcon, cx: f32, cy: f32, size: f32, env: &Env) {
+    match &ic.pixels {
+        Some(px) => cv.image(&ic.image_key(), px, Rect::new(cx - size / 2.0, cy - size / 2.0, size, size), 0.0),
+        None => cv.icon("apps", cx, cy, size * 0.85, env.t.text3, false),
+    }
+}
+
+impl Tray {
+    fn cell(env: &Env) -> f32 {
+        bar_cell_size(env)
+    }
+
+    fn shown(&self, env: &Env, avail: f32) -> Vec<TrayIcon> {
+        let o = opts(env);
+        let room = ((avail - icon_cell(env)) / Self::cell(env)).floor().max(0.0) as usize;
+        let max = o.clamped_max_bar_pins().min(room);
+        pinned_icons(&load_prefs().pins, &tray::icons(), max)
+    }
+
+    /// Some(icon) over a pinned icon, None over the chevron.
+    fn hit(&self, at: Pt, r: Rect, env: &Env) -> Option<TrayIcon> {
+        let shown = self.shown(env, r.w);
+        let i = ((at.x - r.x) / Self::cell(env)).floor();
+        if i < 0.0 {
+            return None;
+        }
+        shown.get(i as usize).cloned()
+    }
+
+    fn chevron(&self, env: &Env) -> &'static str {
+        let up = env.edge == Edge::Bottom;
+        let open = self.st.borrow().open || PANEL_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+        if up != open { "expand_less" } else { "expand_more" }
+    }
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        detach_host(&mut self.attached);
+    }
+}
+
+impl Widget for Tray {
+    fn kind(&self) -> Kind {
+        Kind::Tray
+    }
+
+    fn attach(&mut self, env: &Env) {
+        attach_host(&mut self.attached, env);
+    }
+
+    fn width(&self, env: &Env, max: f32) -> f32 {
+        self.shown(env, max).len() as f32 * Self::cell(env) + icon_cell(env)
+    }
+
+    fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
+        let cell = Self::cell(env);
+        let shown = self.shown(env, r.w);
+        for (i, ic) in shown.iter().enumerate() {
+            draw_icon(cv, ic, r.x + cell * (i as f32 + 0.5), r.cy(), bar_icon_size(env), env);
+        }
+        let cx = r.x + shown.len() as f32 * cell + icon_cell(env) / 2.0;
+        cv.icon(self.chevron(env), cx, r.cy(), env.icon, env.t.text2, false);
+    }
+
+    fn click(&mut self, at: Pt, r: Rect, btn: Btn, _mods: Mods, env: &Env) -> bool {
+        let screen = env.to_screen(at);
+        match (self.hit(at, r, env), btn) {
+            (Some(ic), Btn::Left) => tray::click(ic.id(), classify(&self.st, ic.id()), screen),
+            (Some(ic), Btn::Right) => tray::click(ic.id(), Click::Right, screen),
+            (None, Btn::Left) => {
+                let open = PANEL_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+                self.st.borrow_mut().open = !open;
+                PANEL_OPEN.store(!open, std::sync::atomic::Ordering::Relaxed);
+                panel::open(
+                    Kind::Tray,
+                    Box::new(TrayPanel {
+                        st: self.st.clone(),
+                        hover: None,
+                        hover_settings: false,
+                        enabled: enabled(env),
+                        suppress_deactivate_until: None,
+                        drag: None,
+                        suppress_click: false,
+                    }),
+                );
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn hover(&mut self, at: Option<Pt>, r: Rect, env: &Env) -> bool {
+        let id = at.and_then(|p| self.hit(p, r, env)).map(|i| i.id());
+        if id != self.hover {
+            self.hover = id;
+            if let (Some(id), Some(p)) = (id, at) {
+                tray::click(id, Click::Hover, env.to_screen(p));
+            }
+        }
+        false
+    }
+
+    fn tooltip(&self, at: Pt, r: Rect, env: &Env) -> Option<String> {
+        match self.hit(at, r, env) {
+            Some(ic) if !ic.tip.is_empty() => Some(ic.tip),
+            Some(_) => None,
+            None => Some("Show tray icons".into()),
+        }
+    }
+
+    fn notify(&mut self, n: &Note, _env: &Env) -> bool {
+        if let Note::Event(Event::Data { kind: Kind::Tray, data }) = n {
+            if data.is::<tray::Changed>() {
+                tray::ack();
+                return true;
+            }
+        }
+        false
+    }
+
+    fn menu(&self, env: &Env) -> Vec<MenuItem> {
+        vec![MenuItem::new(M_INTERCEPT, "Intercept tray icons", enabled(env))]
+    }
+
+    fn menu_pick(&mut self, id: u32, env: &Env) -> bool {
+        if id != M_INTERCEPT {
+            return false;
+        }
+        let mut v = opts(env);
+        v.no_intercept = !v.no_intercept;
+        if v.no_intercept { tray::stop() } else { tray::start() }
+        app::update_config(move |c| c.set_opt(Kind::Tray.id(), &v));
+        true
+    }
+}
+
+impl TrayPins {
+    fn cell(env: &Env) -> f32 {
+        bar_cell_size(env)
+    }
+
+    fn shown(&self, env: &Env, avail: f32) -> Vec<TrayIcon> {
+        let room = (avail / Self::cell(env)).floor().max(0.0) as usize;
+        dock_pinned_icons(&load_prefs().dock_pins, &tray::icons(), room)
+    }
+
+    fn hit_idx(&self, at: Pt, r: Rect, env: &Env) -> Option<usize> {
+        let i = ((at.x - r.x) / Self::cell(env)).floor();
+        if i < 0.0 {
+            return None;
+        }
+        let idx = i as usize;
+        (idx < self.shown(env, r.w).len()).then_some(idx)
+    }
+
+    fn hit(&self, at: Pt, r: Rect, env: &Env) -> Option<TrayIcon> {
+        let shown = self.shown(env, r.w);
+        self.hit_idx(at, r, env).and_then(|i| shown.get(i).cloned())
+    }
+}
+
+impl Drop for TrayPins {
+    fn drop(&mut self) {
+        detach_host(&mut self.attached);
+    }
+}
+
+impl Widget for TrayPins {
+    fn kind(&self) -> Kind {
+        Kind::TrayPins
+    }
+
+    fn attach(&mut self, env: &Env) {
+        attach_host(&mut self.attached, env);
+    }
+
+    fn width(&self, env: &Env, max: f32) -> f32 {
+        self.shown(env, max).len() as f32 * Self::cell(env)
+    }
+
+    fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
+        let cell = Self::cell(env);
+        for (i, ic) in self.shown(env, r.w).iter().enumerate() {
+            draw_icon(cv, ic, r.x + cell * (i as f32 + 0.5), r.cy(), bar_icon_size(env), env);
+        }
+    }
+
+    fn hover_rect(&self, at: Pt, r: Rect, env: &Env) -> Option<Rect> {
+        let cell = Self::cell(env);
+        self.hit_idx(at, r, env).map(|i| Rect::new(r.x + i as f32 * cell, r.y, cell, r.h))
+    }
+
+    fn click(&mut self, at: Pt, r: Rect, btn: Btn, mods: Mods, env: &Env) -> bool {
+        let Some(ic) = self.hit(at, r, env) else { return false };
+        let screen = env.to_screen(at);
+        match btn {
+            Btn::Left => tray::click(ic.id(), classify_last(&mut self.last, ic.id()), screen),
+            Btn::Right if mods.shift => show_dock_pin_menu(ic, screen),
+            Btn::Right => tray::click(ic.id(), Click::Right, screen),
+            Btn::Middle => {}
+        }
+        true
+    }
+
+    fn hover(&mut self, at: Option<Pt>, r: Rect, env: &Env) -> bool {
+        let id = at.and_then(|p| self.hit(p, r, env)).map(|i| i.id());
+        if id != self.hover {
+            self.hover = id;
+            if let (Some(id), Some(p)) = (id, at) {
+                tray::click(id, Click::Hover, env.to_screen(p));
+            }
+        }
+        false
+    }
+
+    fn tooltip(&self, at: Pt, r: Rect, env: &Env) -> Option<String> {
+        self.hit(at, r, env).filter(|ic| !ic.tip.is_empty()).map(|ic| ic.tip)
+    }
+
+    fn notify(&mut self, n: &Note, _env: &Env) -> bool {
+        if let Note::Event(Event::Data { kind: Kind::Tray, data }) = n {
+            if data.is::<tray::Changed>() {
+                tray::ack();
+                return true;
+            }
+        }
+        false
+    }
+
+    fn menu(&self, env: &Env) -> Vec<MenuItem> {
+        vec![MenuItem::new(M_INTERCEPT, "Intercept tray icons", enabled(env))]
+    }
+
+    fn menu_pick(&mut self, id: u32, env: &Env) -> bool {
+        if id != M_INTERCEPT {
+            return false;
+        }
+        let mut v = opts(env);
+        v.no_intercept = !v.no_intercept;
+        if v.no_intercept { tray::stop() } else { tray::start() }
+        app::update_config(move |c| c.set_opt(Kind::Tray.id(), &v));
+        true
+    }
+}
+
+struct TrayDrag {
+    ic: TrayIcon,
+    start: Pt,
+    active: bool,
+}
+
+struct TrayPanel {
+    st: St,
+    hover: Option<usize>,
+    hover_settings: bool,
+    enabled: bool,
+    suppress_deactivate_until: Option<std::time::Instant>,
+    drag: Option<TrayDrag>,
+    suppress_click: bool,
+}
+
+impl TrayPanel {
+    const SETTINGS_BTN: f32 = 22.0;
+
+    fn cols(env: &Env) -> usize {
+        opts(env).clamped_cols()
+    }
+
+    fn settings_rect(r: Rect, n: usize, env: &Env) -> Rect {
+        let cols = Self::cols(env);
+        let y = r.y + ui::PAD + Self::rows(n, cols) as f32 * Self::cell_size(env);
+        Rect::new(r.right() - ui::PAD - Self::SETTINGS_BTN, y + (CAPTION_H - Self::SETTINGS_BTN) / 2.0, Self::SETTINGS_BTN, Self::SETTINGS_BTN)
+    }
+
+    fn cell_size(env: &Env) -> f32 {
+        let ic = Self::icon_size(env);
+        if opts(env).compact {
+            (ic + 10.0).clamp(24.0, 36.0)
+        } else {
+            (ic + 14.0).clamp(28.0, 42.0)
+        }
+    }
+
+    fn icon_size(env: &Env) -> f32 {
+        (env.icon * 0.78).clamp(14.0, 22.0)
+    }
+
+    fn rows(n: usize, cols: usize) -> usize {
+        n.div_ceil(cols.max(1)).max(1)
+    }
+
+    fn cell_rect(i: usize, r: Rect, env: &Env) -> Rect {
+        let cols = Self::cols(env);
+        let cell = Self::cell_size(env);
+        let (c, row) = ((i % cols) as f32, (i / cols) as f32);
+        Rect::new(r.x + ui::PAD + c * cell, r.y + ui::PAD + row * cell, cell, cell)
+    }
+
+    fn hit(at: Pt, r: Rect, n: usize, env: &Env) -> Option<usize> {
+        (0..n).find(|&i| Self::cell_rect(i, r, env).contains(at))
+    }
+
+    fn caption(&self, icons: &[TrayIcon]) -> String {
+        if self.hover_settings {
+            return "Tray settings".into();
+        }
+        if let Some(ic) = self.hover.and_then(|i| icons.get(i)) {
+            return ic.tip.lines().next().unwrap_or("").to_string();
+        }
+        if !self.enabled {
+            "Tray icon interception is off".into()
+        } else if icons.is_empty() {
+            "No tray icons".into()
+        } else {
+            String::new()
+        }
+    }
+}
+
+impl Panel for TrayPanel {
+    fn glass(&self) -> bool {
+        true
+    }
+
+    fn size(&self, env: &Env) -> (f32, f32) {
+        let cols = Self::cols(env);
+        let n = tray::icons().len();
+        let cell = Self::cell_size(env);
+        (ui::PAD * 2.0 + cols as f32 * cell, ui::PAD * 2.0 + Self::rows(n, cols) as f32 * cell + CAPTION_H)
+    }
+
+    fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
+        let prefs = load_prefs();
+        let o = opts(env);
+        let cols = o.clamped_cols();
+        let icons = sorted_tray_icons(env, &prefs);
+        let cell = Self::cell_size(env);
+        let icon = Self::icon_size(env);
+        for (i, ic) in icons.iter().enumerate() {
+            let c = Self::cell_rect(i, r, env);
+            ui::hover_fill(cv, c.inset(2.0, 2.0), self.hover == Some(i), env);
+            draw_icon(cv, ic, c.cx(), c.cy(), icon, env);
+            if o.show_pin_dots {
+                if is_pinned(&prefs.dock_pins, ic) {
+                    cv.fill_rrect(Rect::new(c.cx() - 4.0, c.bottom() - 5.0, 8.0, 2.5), 1.25, env.t.accent);
+                } else if is_pinned(&prefs.pins, ic) {
+                    cv.fill_circle(c.cx(), c.bottom() - 4.0, 1.5, env.t.accent);
+                }
+            }
+        }
+        let y = r.y + ui::PAD + Self::rows(icons.len(), cols) as f32 * cell;
+        let btn_r = Self::settings_rect(r, icons.len(), env);
+        let cap = Rect::new(r.x + ui::PAD, y, (btn_r.x - (r.x + ui::PAD) - 6.0).max(0.0), CAPTION_H);
+        cv.text(&self.caption(&icons), cap, ui::SMALL, 500, env.t.text2, Align::Leading);
+        ui::hover_fill(cv, btn_r, self.hover_settings, env);
+        cv.icon("tune", btn_r.cx(), btn_r.cy(), 15.0, if self.hover_settings { env.t.text } else { env.t.text2 }, false);
+    }
+
+    fn press(&mut self, at: Pt, r: Rect, env: &Env) -> Reply {
+        self.suppress_click = false;
+        self.drag = None;
+        let prefs = load_prefs();
+        let icons = sorted_tray_icons(env, &prefs);
+        if let Some(ic) = Self::hit(at, r, icons.len(), env).and_then(|i| icons.get(i)).cloned() {
+            if tray::pin_key(&ic).is_some() {
+                self.drag = Some(TrayDrag { ic, start: at, active: false });
+            }
+        }
+        Reply::None
+    }
+
+    fn drag(&mut self, at: Pt, _r: Rect, _env: &Env) -> Reply {
+        let Some(d) = self.drag.as_mut() else { return Reply::None };
+        let mut redraw = false;
+        if !d.active && (at.x - d.start.x).hypot(at.y - d.start.y) >= 6.0 {
+            d.active = true;
+            self.suppress_click = true;
+            self.hover = None;
+            redraw = true;
+        }
+        if d.active {
+            app::defer(|| { app::with(|a| crate::dock::dnd::drag_over(a, Kind::TrayPins)); });
+        }
+        if redraw { Reply::Redraw } else { Reply::None }
+    }
+
+    fn release(&mut self, _at: Pt, _r: Rect, _env: &Env) -> Reply {
+        let Some(d) = self.drag.take() else { return Reply::None };
+        if !d.active {
+            return Reply::None;
+        }
+        let key = tray::pin_key(&d.ic);
+        app::defer(move || {
+            app::with(|a| {
+                crate::dock::dnd::drag_over(a, Kind::TrayPins);
+                let over_dock = crate::dock::dnd::has_preview(a);
+                crate::dock::dnd::drag_end(a, Kind::TrayPins, true);
+                if over_dock {
+                    if let Some(k) = key {
+                        update_prefs(|p| {
+                            if !p.dock_pins.iter().any(|x| x.eq_ignore_ascii_case(&k)) {
+                                p.dock_pins.push(k.clone());
+                            }
+                            remove_pin(&mut p.pins, &k);
+                        });
+                        ensure_tray_pins_widget();
+                        panel::refresh();
+                        app::redraw();
+                    }
+                }
+            });
+        });
+        Reply::Redraw
+    }
+
+    fn cancel(&mut self, _env: &Env) -> Reply {
+        if let Some(d) = self.drag.take() {
+            if d.active {
+                app::defer(|| { app::with(|a| crate::dock::dnd::drag_end(a, Kind::TrayPins, false)); });
+                return Reply::Redraw;
+            }
+        }
+        Reply::None
+    }
+
+    fn click(&mut self, at: Pt, r: Rect, btn: Btn, mods: Mods, env: &Env) -> Reply {
+        if btn == Btn::Left && std::mem::take(&mut self.suppress_click) {
+            return Reply::None;
+        }
+        let prefs = load_prefs();
+        let icons = sorted_tray_icons(env, &prefs);
+        if btn == Btn::Left && Self::settings_rect(r, icons.len(), env).contains(at) {
+            self.suppress_deactivate_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+            app::defer(|| crate::dock::customize::open_widget(Kind::Tray));
+            return Reply::None;
+        }
+        let Some(ic) = Self::hit(at, r, icons.len(), env).and_then(|i| icons.get(i)).cloned() else { return Reply::None };
+        let screen = env.to_screen(at);
+        match btn {
+            Btn::Left => tray::click(ic.id(), classify(&self.st, ic.id()), screen),
+            Btn::Right if mods.shift => {
+                self.suppress_deactivate_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+                show_menu(self.st.clone(), ic, screen);
+            }
+            Btn::Right => {
+                self.suppress_deactivate_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+                tray::click(ic.id(), Click::Right, screen);
+            }
+            Btn::Middle => {}
+        }
+        Reply::None
+    }
+
+    fn hover(&mut self, at: Option<Pt>, r: Rect, env: &Env) -> Reply {
+        let prefs = load_prefs();
+        let icons = sorted_tray_icons(env, &prefs);
+        let h = at.and_then(|p| Self::hit(p, r, icons.len(), env));
+        let hs = at.is_some_and(|p| Self::settings_rect(r, icons.len(), env).contains(p));
+        if h == self.hover && hs == self.hover_settings {
+            return Reply::None;
+        }
+        self.hover = h;
+        self.hover_settings = hs;
+        if let (Some(ic), Some(p)) = (h.and_then(|i| icons.get(i)), at) {
+            tray::click(ic.id(), Click::Hover, env.to_screen(p));
+        }
+        Reply::Redraw
+    }
+
+    fn notify(&mut self, n: &Note, _env: &Env) -> Reply {
+        match n {
+            Note::Event(Event::Data { kind: Kind::Tray, data }) if data.is::<tray::Changed>() => {
+                tray::ack();
+                self.hover = None;
+                Reply::Redraw
+            }
+            Note::Setting | Note::Display => Reply::Redraw,
+            _ => Reply::None,
+        }
+    }
+
+    fn should_close_on_deactivate(&mut self) -> bool {
+        if crate::dock::customize::tray_modal_open() {
+            return false;
+        }
+        !self.suppress_deactivate_until.take().is_some_and(|t| std::time::Instant::now() < t)
+    }
+
+    fn closed(&mut self, _env: &Env) {
+        PANEL_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.st.borrow_mut().open = false;
+        app::redraw();
+    }
+}
+
+fn ensure_tray_pins_widget() {
+    let id = Kind::TrayPins.id();
+    let tray_id = Kind::Tray.id();
+    app::update_config(move |c| {
+        if [c.left.as_slice(), c.center.as_slice(), c.right.as_slice()].into_iter().any(|z| z.iter().any(|w| w == id)) {
+            return;
+        }
+        for zone in [&mut c.left, &mut c.center, &mut c.right] {
+            if let Some(pos) = zone.iter().position(|w| w == tray_id) {
+                zone.insert(pos, id.to_string());
+                return;
+            }
+        }
+        c.right.push(id.to_string());
+    });
+}
+
+fn show_menu(_st: St, ic: TrayIcon, screen: (i32, i32)) {
+    let key = tray::pin_key(&ic);
+    let prefs = load_prefs();
+    let pinned = is_pinned(&prefs.pins, &ic);
+    let dock_pinned = is_pinned(&prefs.dock_pins, &ic);
+    let mut menu = menu::Context::new();
+    if key.is_some() {
+        if dock_pinned {
+            menu.item(PM_DOCK_PIN, "keep_off", "Unpin from outside tray");
+        } else {
+            menu.item(PM_DOCK_PIN, "keep", "Pin outside tray");
+        }
+        if pinned {
+            menu.item(PM_PIN, "keep_off", "Unpin from tray bar");
+        } else {
+            menu.item(PM_PIN, "keep", "Pin to tray bar");
+        }
+        menu.sep();
+    }
+    menu.item(PM_APP_MENU, "more_horiz", "App menu");
+    menu.open(screen, move |cmd| run_menu(ic, key, cmd, screen));
+}
+
+fn run_menu(ic: TrayIcon, key: Option<String>, cmd: u32, screen: (i32, i32)) {
+    match (cmd, key) {
+        (PM_DOCK_PIN, Some(k)) => {
+            let mut added = false;
+            update_prefs(|p| {
+                let was = p.dock_pins.iter().any(|x| x.eq_ignore_ascii_case(&k));
+                toggle_pin(&mut p.dock_pins, &k);
+                added = !was;
+                if added {
+                    remove_pin(&mut p.pins, &k);
+                }
+            });
+            if added {
+                ensure_tray_pins_widget();
+            }
+            panel::refresh();
+            app::redraw();
+        }
+        (PM_PIN, Some(k)) => {
+            update_prefs(|p| {
+                let was = p.pins.iter().any(|x| x.eq_ignore_ascii_case(&k));
+                toggle_pin(&mut p.pins, &k);
+                if !was {
+                    remove_pin(&mut p.dock_pins, &k);
+                }
+            });
+            panel::refresh();
+            app::redraw();
+        }
+        (PM_APP_MENU, _) => tray::click(ic.id(), Click::Right, screen),
+        _ => {}
+    }
+}
+
+fn show_dock_pin_menu(ic: TrayIcon, screen: (i32, i32)) {
+    let key = tray::pin_key(&ic);
+    let prefs = load_prefs();
+    let pos = key.as_ref().and_then(|k| prefs.dock_pins.iter().position(|p| p.eq_ignore_ascii_case(k)));
+    let len = prefs.dock_pins.len();
+    let mut menu = menu::Context::new();
+    if let Some(i) = pos {
+        menu.item(DP_UNPIN, "keep_off", "Unpin from dock");
+        if i > 0 {
+            menu.item(DP_LEFT, "arrow_back", "Move left");
+        }
+        if i + 1 < len {
+            menu.item(DP_RIGHT, "arrow_forward", "Move right");
+        }
+        menu.item(DP_TO_TRAY, "expand_less", "Move inside tray");
+        menu.sep();
+    }
+    menu.item(DP_APP_MENU, "more_horiz", "App menu");
+    menu.item(DP_SETTINGS, "tune", "Pinned tray apps settings...");
+    menu.open(screen, move |cmd| run_dock_pin_menu(ic, key, cmd, screen));
+}
+
+fn run_dock_pin_menu(ic: TrayIcon, key: Option<String>, cmd: u32, screen: (i32, i32)) {
+    match (cmd, key) {
+        (DP_UNPIN, Some(k)) => {
+            update_prefs(|p| remove_pin(&mut p.dock_pins, &k));
+            panel::refresh();
+            app::redraw();
+        }
+        (DP_LEFT, Some(k)) => {
+            update_prefs(|p| { move_dock_pin(&mut p.dock_pins, &k, -1); });
+            app::redraw();
+        }
+        (DP_RIGHT, Some(k)) => {
+            update_prefs(|p| { move_dock_pin(&mut p.dock_pins, &k, 1); });
+            app::redraw();
+        }
+        (DP_TO_TRAY, Some(k)) => {
+            update_prefs(|p| {
+                remove_pin(&mut p.dock_pins, &k);
+                if !p.pins.iter().any(|x| x.eq_ignore_ascii_case(&k)) {
+                    p.pins.push(k);
+                }
+            });
+            panel::refresh();
+            app::redraw();
+        }
+        (DP_APP_MENU, _) => tray::click(ic.id(), Click::Right, screen),
+        (DP_SETTINGS, _) => crate::dock::customize::open_widget(Kind::TrayPins),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn icon(exe: &str, uid: u32) -> TrayIcon {
+        TrayIcon { exe: exe.into(), uid, ..Default::default() }
+    }
+
+    #[test]
+    fn pinned_order_is_most_recent_first() {
+        let icons = vec![icon("a.exe", 1), icon("b.exe", 1), icon("c.exe", 2)];
+        let pins = vec!["exe:a.exe|1".to_string(), "exe:gone.exe|1".into(), "exe:c.exe|2".into()];
+        let got: Vec<String> = pinned_icons(&pins, &icons, 6).iter().map(|i| i.exe.clone()).collect();
+        assert_eq!(got, vec!["c.exe", "a.exe"]);
+        assert_eq!(pinned_icons(&pins, &icons, 1).len(), 1);
+        assert!(is_pinned(&pins, &icons[0]) && !is_pinned(&pins, &icons[1]));
+    }
+
+    #[test]
+    fn toggle_adds_and_removes() {
+        let mut p = vec!["exe:a.exe|1".to_string()];
+        toggle_pin(&mut p, "EXE:A.EXE|1");
+        assert!(p.is_empty());
+        toggle_pin(&mut p, "guid:1");
+        assert_eq!(p, vec!["guid:1"]);
+    }
+
+    #[test]
+    fn opts_default_intercepts() {
+        let o: Opts = serde_json::from_str("{}").unwrap();
+        assert!(!o.no_intercept);
+        let p: Prefs = serde_json::from_str("{}").unwrap();
+        assert!(p.pins.is_empty());
+        assert!(p.dock_pins.is_empty());
+    }
+
+    #[test]
+    fn dock_pins_preserve_order_and_move() {
+        let icons = vec![icon("a.exe", 1), icon("b.exe", 1), icon("c.exe", 2)];
+        let mut pins = vec!["exe:a.exe|1".to_string(), "exe:gone.exe|1".into(), "exe:c.exe|2".into()];
+        let got: Vec<String> = dock_pinned_icons(&pins, &icons, 6).iter().map(|i| i.exe.clone()).collect();
+        assert_eq!(got, vec!["a.exe", "c.exe"]);
+        assert_eq!(dock_pinned_icons(&pins, &icons, 1).len(), 1);
+        assert!(!move_dock_pin(&mut pins, "exe:a.exe|1", -1));
+        assert!(move_dock_pin(&mut pins, "exe:a.exe|1", 1));
+        assert_eq!(pins[0], "exe:gone.exe|1");
+        assert_eq!(pins[1], "exe:a.exe|1");
+        remove_pin(&mut pins, "EXE:A.EXE|1");
+        assert_eq!(pins, vec!["exe:gone.exe|1", "exe:c.exe|2"]);
+    }
+
+    #[test]
+    fn panel_grid_hit_and_size_sync() {
+        let cfg = crate::config::Config::default();
+        let t = crate::theme::resolve(cfg.style, cfg.theme, true, None, None);
+        let mut env = Env {
+            t: &t,
+            cfg: &cfg,
+            now: chrono::Local::now(),
+            hwnd: Default::default(),
+            scale: 1.0,
+            bar: cfg.bar_height(),
+            icon: cfg.icon_size(),
+            edge: cfg.edge,
+            monitor: Default::default(),
+            window: Default::default(),
+            primary: true,
+            multi: false,
+        };
+        let cell = TrayPanel::cell_size(&env);
+        let r = Rect::new(0.0, 0.0, 300.0, 200.0);
+        assert_eq!(TrayPanel::hit(Pt { x: ui::PAD + 1.0, y: ui::PAD + 1.0 }, r, 3, &env), Some(0));
+        assert_eq!(TrayPanel::hit(Pt { x: ui::PAD + cell + 1.0, y: ui::PAD + 1.0 }, r, 3, &env), Some(1));
+        assert_eq!(TrayPanel::hit(Pt { x: ui::PAD + 1.0, y: ui::PAD + cell + 1.0 }, r, 3, &env), None);
+        assert_eq!(TrayPanel::rows(0, 7), 1);
+        assert_eq!(TrayPanel::rows(8, 7), 2);
+        assert_eq!(TrayPanel::rows(8, 4), 2);
+
+        let panel = TrayPanel { st: Default::default(), hover: None, hover_settings: false, enabled: true, suppress_deactivate_until: None, drag: None, suppress_click: false };
+        assert!(panel.glass());
+        let med = panel.size(&env);
+        env.icon = 16.0;
+        let small = panel.size(&env);
+        env.icon = 28.0;
+        let large = panel.size(&env);
+        assert!(small.0 < med.0 && med.0 < large.0);
+    }
+
+    #[test]
+    fn sort_icons_orders_by_name_color_and_pins() {
+        use crate::render::image::Pixels;
+        let mut red = icon("r.exe", 1);
+        red.tip = "Red".into();
+        red.pixels = Some(Rc::new(Pixels::solid(4, 4, [0, 0, 255, 255])));
+        let mut blue = icon("b.exe", 2);
+        blue.tip = "Blue".into();
+        blue.pixels = Some(Rc::new(Pixels::solid(4, 4, [255, 0, 0, 255])));
+        let mut green = icon("g.exe", 3);
+        green.tip = "Alpha".into();
+        green.pixels = Some(Rc::new(Pixels::solid(4, 4, [0, 255, 0, 255])));
+        let mut gray = icon("w.exe", 4);
+        gray.tip = "White".into();
+        gray.pixels = Some(Rc::new(Pixels::solid(4, 4, [240, 240, 240, 255])));
+
+        let prefs = Prefs { pins: vec!["exe:r.exe|1".into()], dock_pins: vec!["exe:b.exe|2".into()] };
+
+        let mut by_name = vec![red.clone(), blue.clone(), green.clone(), gray.clone()];
+        sort_icons(&mut by_name, TraySort::Name, &prefs);
+        assert_eq!(by_name.iter().map(|i| i.tip.as_str()).collect::<Vec<_>>(), vec!["Alpha", "Blue", "Red", "White"]);
+
+        let mut by_color = vec![gray.clone(), blue.clone(), green.clone(), red.clone()];
+        sort_icons(&mut by_color, TraySort::Color, &prefs);
+        // Hue order: Red (0 deg) < Green/Alpha (120 deg) < Blue (240 deg), then achromatic White.
+        assert_eq!(by_color.iter().map(|i| i.tip.as_str()).collect::<Vec<_>>(), vec!["Red", "Alpha", "Blue", "White"]);
+
+        let mut by_pin = vec![gray, green, red, blue];
+        sort_icons(&mut by_pin, TraySort::PinnedFirst, &prefs);
+        assert_eq!(by_pin.iter().map(|i| i.tip.as_str()).collect::<Vec<_>>(), vec!["Blue", "Red", "Alpha", "White"]);
+    }
+}
