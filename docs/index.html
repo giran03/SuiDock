@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SuiDock — A liquid-glass dock that replaces the Windows taskbar</title>
+    <meta name="description" content="SuiDock swaps the Windows taskbar for a dock of widgets on glass capsules that refract your wallpaper. 44 widgets, a Command Bar, a music pulse and docks on every monitor. Native Rust, no browser engine, no account. Windows 10 and 11." />
+    <meta property="og:title" content="SuiDock — A liquid-glass dock for Windows" />
+    <meta property="og:description" content="Replace the Windows taskbar with a glass dock of 44 widgets, a Command Bar and a music pulse. Native Rust, no account." />
+    <meta property="og:image" content="media/poster.png" />
+    <meta name="theme-color" content="#131417" />
+    <link rel="icon" type="image/svg+xml" href="media/suidock-mark.svg" />
+    <link rel="preload" href="media/material-symbols-outlined.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="aurora" aria-hidden="true"><i></i><i></i><i></i></div>
+
+    <header class="site-header">
+      <div class="wrap header-inner">
+        <a class="brand-link" href="#top" aria-label="SuiDock home">
+          <img src="media/lockup-horizontal-on-dark.svg" alt="SuiDock" width="132" height="26" />
+        </a>
+        <nav class="nav-links" aria-label="Page sections">
+          <a href="#playground">Try it</a>
+          <a href="#features">Features</a>
+          <a href="#command-bar">Command Bar</a>
+          <a href="#widgets">Widgets</a>
+          <a href="#privacy">Privacy</a>
+          <a href="#quickstart">Quick start</a>
+        </nav>
+        <div class="header-actions">
+          <a class="btn btn-ghost" href="https://github.com/giran03/SuiDock" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a class="btn btn-primary" href="https://github.com/giran03/SuiDock/releases/latest" data-download-exe target="_blank" rel="noopener noreferrer">Download</a>
+        </div>
+      </div>
+    </header>
+
+    <main id="top">
+      <section class="hero">
+        <div class="wrap hero-grid">
+          <div>
+            <h1 class="hero-title">Your taskbar, rebuilt as <span class="accent">liquid glass</span>.</h1>
+            <p class="hero-copy">
+              SuiDock swaps the Windows taskbar for a dock of widgets on glass capsules that bend and refract your wallpaper.
+              It's a small native app, with no browser engine and no account, and your data stays on your PC.
+            </p>
+            <div class="hero-actions">
+              <a class="btn btn-primary btn-lg" href="https://github.com/giran03/SuiDock/releases/latest" data-download-exe data-download-label="Download for Windows" target="_blank" rel="noopener noreferrer"><span class="ms">download</span>Download for Windows</a>
+              <a class="btn btn-secondary btn-lg" href="#playground"><span class="ms">touch_app</span>Try the live dock</a>
+            </div>
+            <div class="hero-specs">
+              <span class="spec-pill"><span class="ms">bolt</span>Native Rust · no browser engine</span>
+              <span class="spec-pill"><span class="ms">widgets</span>44 widgets</span>
+              <span class="spec-pill"><span class="ms">desktop_windows</span>Windows 10 &amp; 11</span>
+              <span class="spec-pill"><span class="ms">verified</span>Free · MIT</span>
+            </div>
+          </div>
+          <div class="hero-visual">
+            <div class="media-frame" id="hero-frame">
+              <video src="media/suidock-showcase.mp4" poster="media/poster.png" width="1280" height="720" autoplay muted loop playsinline aria-label="Animated SuiDock showcase with sample data: the glass dock rising, an exploded 3D view of its layers, the widget wall, the Command Bar, dock styles and the music pulse"></video>
+              <div class="media-caption"><span>The dock, widgets, Command Bar, styles and music pulse. Sample data.</span><span class="mono" id="hero-version">v0.1.0</span></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="stats" aria-label="At a glance">
+        <div class="wrap stat-row">
+          <div class="stat reveal"><b data-count="44">44</b><span>widgets in seven groups</span></div>
+          <div class="stat reveal"><b>4 × 3</b><span>styles and shapes</span></div>
+          <div class="stat reveal"><b data-count="12">12</b><span>music pulse styles</span></div>
+          <div class="stat reveal"><b>1</b><span>dock on every monitor</span></div>
+        </div>
+      </section>
+
+      <section class="section" id="playground">
+        <div class="wrap">
+          <div class="section-head reveal">
+            <div class="section-kicker">01 · Live preview</div>
+            <h2 class="section-title">Make it yours. Try it right here.</h2>
+            <p class="section-lead">Switch the style, shape, size and edge, pick a hover effect and turn on the music pulse. This is a web preview with sample apps; the real dock is a native app that refracts your actual wallpaper.</p>
+          </div>
+
+          <div class="play reveal">
+            <div class="play-stage" id="stage">
+              <span class="play-note">Web preview · sample data</span>
+              <div class="win" style="left:7%;top:16%;width:42%;height:52%"><i style="width:60%"></i><i style="width:88%"></i><i style="width:46%"></i><i style="width:74%"></i></div>
+              <div class="win" style="left:44%;top:26%;width:46%;height:46%"><i style="width:38%;background:rgb(59 167 255 / 0.45)"></i><i style="width:82%"></i><i style="width:64%"></i></div>
+
+              <div class="dock" id="dock">
+                <div class="cap">
+                  <button class="ib start" data-tip="Start" aria-label="Start">
+                    <svg viewBox="78 10 100 140" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M128 16L173.03 94A52 52 0 1 1 82.97 94ZM99 122a10 10 0 1 0 20 0a10 10 0 1 0 -20 0ZM137 122a10 10 0 1 0 20 0a10 10 0 1 0 -20 0Z"/></svg>
+                  </button>
+                  <button class="ib" data-tip="Command Bar · Win+Alt+Space" aria-label="Command Bar"><span class="ms">search</span></button>
+                </div>
+                <div class="cap" id="apps">
+                  <button class="tile t-amber run" data-tip="Files" aria-label="Files"><span class="ms">folder</span></button>
+                  <button class="tile t-blue run active" data-tip="Browser" aria-label="Browser"><span class="ms">public</span></button>
+                  <button class="tile t-violet run" data-tip="Code editor" aria-label="Code editor"><span class="ms">code</span></button>
+                  <button class="tile t-pink run" data-tip="Music" aria-label="Music"><span class="ms">music_note</span></button>
+                  <button class="tile t-cyan" data-tip="Mail" aria-label="Mail"><span class="ms">mail</span></button>
+                  <button class="tile t-green" data-tip="Photos" aria-label="Photos"><span class="ms">photo</span></button>
+                  <button class="tile t-slate run" data-tip="Terminal" aria-label="Terminal"><span class="ms">terminal</span></button>
+                </div>
+                <div class="cap">
+                  <span class="dstat" data-tip="CPU"><span class="ms fill" style="color:var(--accent-strong)">memory</span><span id="cpu">12%</span></span>
+                  <span class="dstat keep" data-tip="Wi-Fi"><span class="ms">wifi</span></span>
+                  <span class="dstat" data-tip="Volume"><span class="ms">volume_up</span></span>
+                  <span class="dstat keep" data-tip="Battery"><span class="ms fill" style="color:var(--ok)">battery_5_bar</span>82%</span>
+                  <span class="dclock" data-tip="Clock with calendar"><b id="clock">14:32</b><span id="date">Sat 28 Nov</span></span>
+                </div>
+              </div>
+              <div class="tip" id="tip"></div>
+            </div>
+
+            <div class="play-controls">
+              <div class="ctl"><label>Style</label>
+                <div class="seg" data-ctl="style"><button data-v="liquid" aria-pressed="true">Liquid Glass</button><button data-v="midnight">Midnight</button><button data-v="black">Black</button><button data-v="white">White</button></div>
+              </div>
+              <div class="ctl"><label>Shape</label>
+                <div class="seg" data-ctl="shape"><button data-v="floating" aria-pressed="true">Floating</button><button data-v="docked">Docked</button><button data-v="flat">Flat</button></div>
+              </div>
+              <div class="ctl"><label>Size</label>
+                <div class="seg" data-ctl="size"><button data-v="s">Small</button><button data-v="m" aria-pressed="true">Medium</button><button data-v="l">Large</button></div>
+              </div>
+              <div class="ctl"><label>Hover effect on apps</label>
+                <div class="seg" data-ctl="hover"><button data-v="magnify" aria-pressed="true">Magnify</button><button data-v="lift">Lift</button><button data-v="wave">Wave</button><button data-v="jelly">Jelly</button><button data-v="tilt">Tilt</button></div>
+              </div>
+              <div class="ctl"><label>Edge</label>
+                <div class="seg" data-ctl="edge"><button data-v="bottom" aria-pressed="true">Bottom</button><button data-v="top">Top</button></div>
+              </div>
+              <div class="ctl"><label>Music pulse</label>
+                <button class="toggle" id="pulse-toggle" aria-pressed="false"><span class="track"></span><span>Light the outline</span></button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="features">
+        <div class="wrap">
+          <div class="section-head reveal">
+            <div class="section-kicker">02 · Features</div>
+            <h2 class="section-title">Everything the taskbar did, and a lot it never could.</h2>
+            <p class="section-lead">A full taskbar replacement: apps, tray, Start and notifications, plus widgets, search and effects you choose.</p>
+          </div>
+          <div class="feature-grid">
+            <article class="card reveal tilt"><div class="icon"><span class="ms">swap_horiz</span></div><h3>Taskbar replacement</h3><p>Hides the Windows taskbar while it runs and gives it back on quit, after a crash, or with <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>F12</kbd>. Maximized windows stop at the dock.</p></article>
+            <article class="card reveal tilt"><div class="icon"><span class="ms">apps</span></div><h3>Apps</h3><p>Pinned and running apps with live previews on hover, recent files on right-click, and drag-and-drop onto an app to open files.</p></article>
+            <article class="card reveal tilt"><div class="icon"><span class="ms">bolt</span></div><h3>Command Bar</h3><p><kbd>Win</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd> searches apps, Settings, files, windows, clipboard history and bookmarks, and does maths and dates.</p></article>
+            <article class="card reveal tilt"><div class="icon"><span class="ms">graphic_eq</span></div><h3>Music pulse</h3><p>The dock's outline lights up with your sound: 12 styles, 15 presets, cover-art colours and a live preview. Off until you switch it on.</p></article>
+            <article class="card reveal tilt"><div class="icon"><span class="ms">palette</span></div><h3>Make it yours</h3><p>Liquid Glass, Midnight, Black and White styles. Floating, Docked or Flat shapes. Three sizes, top or bottom, light, dark or system theme.</p></article>
+            <article class="card reveal tilt"><div class="icon"><span class="ms">desktop_windows</span></div><h3>Every monitor</h3><p>One dock per monitor, each showing the apps on that screen. Reserve space, auto-hide, or shrink to a minimal line until you point at it.</p></article>
+            <article class="card reveal tilt"><div class="icon"><span class="ms">grid_view</span></div><h3>System tray</h3><p>Your tray icons in a tidy grid, with favourites pinned right on the dock.</p></article>
+            <article class="card reveal tilt"><div class="icon"><span class="ms">keyboard</span></div><h3>Keyboard friendly</h3><p><kbd>Win</kbd>+<kbd>Alt</kbd>+<kbd>D</kbd> focuses the dock. Arrows move, <kbd>Enter</kbd> opens and <kbd>Esc</kbd> goes back.</p></article>
+          </div>
+
+          <div class="split" style="margin-top:72px">
+            <div class="reveal">
+              <div class="section-kicker">Effects</div>
+              <h2 class="section-title" style="font-size:32px">Motion you can feel, never in the way.</h2>
+              <ul class="bullets">
+                <li><span class="ms">auto_awesome</span><span><b>App icons</b> magnify, lift, wave, wobble like jelly or tilt under the pointer.</span></li>
+                <li><span class="ms">flare</span><span><b>Optional extras:</b> a spotlight under the pointer, a dip where you click the glass, capsules that flow when the layout changes, a tint from the active app.</span></li>
+                <li><span class="ms">accessibility_new</span><span><b>Respectful:</b> turning off Windows <i>Animation effects</i> stops the motion. Finished effects draw no further frames.</span></li>
+                <li><span class="ms">drag_indicator</span><span><b>Drag widgets</b> between the left, centre and right of the dock, or from Customize onto any dock. An outline shows where it lands.</span></li>
+              </ul>
+            </div>
+            <div class="pulse-card reveal" aria-label="Music pulse options">
+              <div class="section-kicker">Music pulse</div>
+              <h3 style="font:600 22px var(--font-display)">The outline follows the beat.</h3>
+              <p style="color:var(--text-2);font-size:14px;margin-top:6px">By default it reads only how loud your audio is. Bass, treble and spectrum modes are optional and off.</p>
+              <div class="pulse-bars" id="bars" aria-hidden="true"></div>
+              <div class="tags">
+                <span class="tag">Classic</span><span class="tag">Album</span><span class="tag">Aura</span><span class="tag">Neon</span><span class="tag">Minimal</span><span class="tag">Beat</span><span class="tag">Stereo</span><span class="tag">Climb</span><span class="tag">Breathe</span><span class="tag">Comet</span><span class="tag">Underglow</span><span class="tag">Cover-art colours</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="command-bar">
+        <div class="wrap split rev">
+          <div class="reveal">
+            <div class="section-kicker">03 · Command Bar</div>
+            <h2 class="section-title">One shortcut for apps, files, maths and more.</h2>
+            <p class="section-lead">Press <kbd>Win</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd>. Type to search everything, or start with a prefix to search one kind of thing. Click a prefix to try it.</p>
+            <div class="prefixes" id="prefixes"></div>
+            <ul class="bullets">
+              <li><span class="ms">keyboard_return</span><span><kbd>Enter</kbd> runs the selected row, <kbd>Ctrl</kbd>+<kbd>K</kbd> lists more actions, <kbd>Ctrl</kbd>+<kbd>P</kbd> pins a row, <kbd>Ctrl</kbd>+<kbd>D</kbd> shows details.</span></li>
+              <li><span class="ms">terminal</span><span>Add your own commands as <code>.json</code> files in <code>%APPDATA%\SuiDock\commands</code>.</span></li>
+            </ul>
+          </div>
+          <div class="cmd reveal" role="search">
+            <div class="cmd-field"><span class="ms">bolt</span><input id="cmd-input" type="text" spellcheck="false" autocomplete="off" placeholder="Try =128*4, file report or clip" aria-label="Command Bar demo" /></div>
+            <div class="cmd-res" id="cmd-res" aria-live="polite"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="widgets">
+        <div class="wrap">
+          <div class="section-head reveal">
+            <div class="section-kicker">04 · Widgets</div>
+            <h2 class="section-title"><span id="wcount">44</span> widgets in seven groups.</h2>
+            <p class="section-lead">Add them from <b>Customize → Widgets</b>, or drag them straight onto any dock.</p>
+          </div>
+          <div class="wtabs reveal" id="wtabs" role="tablist" aria-label="Widget groups"></div>
+          <div class="wgrid" id="wgrid"></div>
+        </div>
+      </section>
+
+      <section class="section" id="privacy">
+        <div class="wrap">
+          <div class="section-head reveal">
+            <div class="section-kicker">05 · Privacy</div>
+            <h2 class="section-title">Your data stays on your PC.</h2>
+            <p class="section-lead">No account and no browser engine. Everything SuiDock keeps lives in <code>%APPDATA%\SuiDock</code>.</p>
+          </div>
+          <div class="privacy-grid">
+            <article class="card reveal"><div class="icon"><span class="ms">folder_managed</span></div><div><h3>Stored locally</h3><p>Settings, notes, todos, screen time, calendar events, and the Command Bar's history, pins, bookmarks and script commands.</p></div></article>
+            <article class="card reveal"><div class="icon"><span class="ms">system_update_alt</span></div><div><h3>Updates are the only thing fetched</h3><p>SuiDock checks GitHub Releases after launch and every few hours, and installs once the PC has been idle. Choose <i>Notify me</i> or <i>Off</i> in Customize → Updates.</p></div></article>
+            <article class="card reveal"><div class="icon"><span class="ms">open_in_new</span></div><div><h3>Links open only when you choose</h3><p>Web searches and links open in your browser, and only when you ask.</p></div></article>
+            <article class="card reveal"><div class="icon"><span class="ms">graphic_eq</span></div><div><h3>The pulse reads loudness only</h3><p>Bass, treble and spectrum modes are optional and off. When on, sound is analysed in memory and never saved or sent.</p></div></article>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="quickstart">
+        <div class="wrap">
+          <div class="section-head reveal">
+            <div class="section-kicker">06 · Quick start</div>
+            <h2 class="section-title">Up and running in a minute.</h2>
+          </div>
+          <div class="steps">
+            <div class="step reveal"><div class="n">1</div><h3>Download</h3><p>Get <code>SuiDock.exe</code> from the latest release on GitHub. Requires Windows 10 or 11.</p></div>
+            <div class="step reveal"><div class="n">2</div><h3>Run it</h3><p>The dock takes over the taskbar's edge. Turn on <b>Start with Windows</b> in Customize to open it when you sign in.</p></div>
+            <div class="step reveal"><div class="n">3</div><h3>Customize</h3><p>Right-click the dock and choose <i>Customize dock…</i> to add widgets, change style, shape, size, position and monitors.</p></div>
+          </div>
+          <div class="keys reveal">
+            <div><span>Open the Command Bar</span><span><kbd>Win</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd></span></div>
+            <div><span>Focus the dock</span><span><kbd>Win</kbd>+<kbd>Alt</kbd>+<kbd>D</kbd></span></div>
+            <div><span>Open the dock menu</span><span>Right-click the dock, or <kbd>Shift</kbd>+right-click anywhere on it</span></div>
+            <div><span>Move a widget</span><span>Drag it to the left, centre or right of the dock</span></div>
+            <div><span>Quit</span><span>Customize → General → <i>Quit and restore taskbar</i></span></div>
+          </div>
+          <div class="callout reveal"><span class="ms">info</span><span>If the Windows taskbar ever stays hidden, press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>F12</kbd> or run <code>SuiDock.exe --restore</code>.</span></div>
+
+          <div class="cta reveal">
+            <img src="media/suidock-mark.svg" alt="" width="56" height="64" />
+            <h2>Give your desktop a dock worth looking at.</h2>
+            <p>Free and open source under the MIT license.</p>
+            <div class="hero-actions">
+              <a class="btn btn-primary btn-lg" href="https://github.com/giran03/SuiDock/releases/latest" data-download-exe data-download-label="Download for Windows" target="_blank" rel="noopener noreferrer"><span class="ms">download</span>Download for Windows</a>
+              <a class="btn btn-secondary btn-lg" href="https://github.com/giran03/SuiDock" target="_blank" rel="noopener noreferrer"><span class="ms">code</span>View on GitHub</a>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="wrap footer-inner">
+        <div><strong style="color:var(--text-2)">SuiDock</strong> · MIT License · Windows 10 &amp; 11 · Icons: Material Symbols (Apache 2.0)</div>
+        <nav>
+          <a href="https://github.com/giran03/SuiDock" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="https://github.com/giran03/SuiDock/releases/latest" target="_blank" rel="noopener noreferrer">Latest release</a>
+          <a href="https://github.com/giran03/SuiDock/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a>
+        </nav>
+      </div>
+    </footer>
+
+    <script src="site.js" defer></script>
+  </body>
+</html>
