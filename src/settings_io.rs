@@ -1,11 +1,10 @@
 //! Settings export and import (the whole config.json, sanitized on the way in). Run from
 //! `app::defer`: the file dialogs pump messages.
 
-use windows::core::{w, HSTRING, PWSTR};
+use windows::core::{w, PWSTR};
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
 
 use crate::app;
 use crate::config::Config;
@@ -35,10 +34,7 @@ fn pick(save: bool) -> Option<std::path::PathBuf> {
 }
 
 fn warn(text: &str) {
-    let t = HSTRING::from(text);
-    unsafe {
-        MessageBoxW(None, &t, w!("SuiDock"), MB_OK | MB_ICONWARNING);
-    }
+    crate::widgets::ui::alert_dialog("SuiDock", text, "warning");
 }
 
 pub fn export() {

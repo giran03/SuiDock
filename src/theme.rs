@@ -134,7 +134,12 @@ pub struct Glass {
     pub frost: f32,
     pub tint: C,
     pub tint2: Option<C>,
+    pub tint3: Option<C>,
+    pub tint4: Option<C>,
     pub grad_angle: f32,
+    pub grad_anim: bool,
+    pub grad_speed: f32,
+    pub grad_scale: [f32; 2],
     pub rim: f32,
     pub saturation: f32,
     pub thickness: f32,
@@ -155,7 +160,12 @@ pub fn glass(style: Style, dark: bool) -> Glass {
         frost: 2.0,
         tint: if dark { C::rgba(0x101114, 0.12) } else { C::rgba(0xffffff, 0.10) },
         tint2: None,
+        tint3: None,
+        tint4: None,
         grad_angle: 0.0,
+        grad_anim: false,
+        grad_speed: 1.0,
+        grad_scale: [1.8, 1.0],
         rim: 0.7,
         saturation: 1.4,
         thickness: 24.0,
@@ -168,15 +178,19 @@ pub fn glass(style: Style, dark: bool) -> Glass {
     };
     match style {
         Style::LiquidGlass => base,
-        Style::Midnight => Glass { solid: true, tint: C::rgb(0x0d0e12), rim: 0.45, capsules: true, ..base },
-        Style::Black => Glass { solid: true, tint: C::rgb(0x000000), rim: 0.15, capsules: false, shadow: 0.0, ..base },
+        Style::Midnight => Glass { solid: true, tint: C::rgb(0x0d0e12), rim: 0.0, capsules: true, ..base },
+        Style::Black => Glass { solid: true, tint: C::rgb(0x000000), rim: 0.0, capsules: false, shadow: 0.0, ..base },
         Style::White => Glass { solid: true, tint: C::rgb(0xf6f7f9), rim: 0.2, capsules: false, shadow: 0.12, ..base },
     }
 }
 
 /// Resolves `Glass` optics for `style` with any user `GlassOverrides` applied.
 pub fn resolve_glass(style: Style, dark: bool, accent: Option<C>, o: &crate::config::GlassOverrides) -> Glass {
-    let mut g = glass(style, dark);
+    apply_glass_overrides(glass(style, dark), o, accent)
+}
+
+/// Applies `GlassOverrides` on top of an already-resolved `Glass` value.
+pub fn apply_glass_overrides(mut g: Glass, o: &crate::config::GlassOverrides, accent: Option<C>) -> Glass {
     if let Some(v) = o.frost { g.frost = v; }
     if let Some(v) = o.ior { g.ior = v; }
     if let Some(v) = o.dispersion { g.dispersion = v; }
@@ -205,14 +219,47 @@ pub fn resolve_glass(style: Style, dark: bool, accent: Option<C>, o: &crate::con
     if let Some(ref tc2) = o.tint_color2 {
         g.tint2 = pick_rgb(tc2);
     }
+    if let Some(ref tc3) = o.tint_color3 {
+        g.tint3 = pick_rgb(tc3);
+    }
+    if let Some(ref tc4) = o.tint_color4 {
+        g.tint4 = pick_rgb(tc4);
+    }
     if let Some(ang) = o.tint_gradient_angle {
         g.grad_angle = ang;
     }
+    g.grad_anim = o.gradient_animated;
+    g.grad_speed = o.gradient_speed.unwrap_or(1.0);
+    g.grad_scale = [o.gradient_scale_x.unwrap_or(1.8), o.gradient_scale_y.unwrap_or(1.0)];
     if let Some(a) = o.tint_opacity {
         g.tint.a = a;
     }
     g
 }
+
+/// Curated color & animated mesh-gradient presets (inspired by TakoGrabber's Neat palettes).
+pub struct GradientPreset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub colors: [&'static str; 4],
+    pub angle: f32,
+    pub speed: f32,
+    pub animated: bool,
+    pub opacity: f32,
+}
+
+pub const GRADIENT_PRESETS: &[GradientPreset] = &[
+    GradientPreset { id: "default", name: "Default", colors: ["", "", "", ""], angle: 0.0, speed: 1.0, animated: false, opacity: 0.12 },
+    GradientPreset { id: "oil-slick", name: "Oil Slick", colors: ["#d6d4d1", "#c6a8f0", "#ffc3da", "#fff700"], angle: 25.0, speed: 1.1, animated: true, opacity: 0.34 },
+    GradientPreset { id: "cosmic-vortex", name: "Cosmic", colors: ["#0f0635", "#ff00ea", "#00efff", "#8b6ae6"], angle: 35.0, speed: 1.6, animated: true, opacity: 0.36 },
+    GradientPreset { id: "bubble-gum", name: "Bubble Gum", colors: ["#ff5772", "#00b7ff", "#ffc600", "#8b6ae6"], angle: 20.0, speed: 1.3, animated: true, opacity: 0.34 },
+    GradientPreset { id: "aurora", name: "Aurora", colors: ["#03120f", "#00e5a0", "#2b7bff", "#8b5cf6"], angle: 15.0, speed: 1.0, animated: true, opacity: 0.34 },
+    GradientPreset { id: "ember", name: "Ember", colors: ["#140403", "#ff3d00", "#ffb300", "#b3123a"], angle: 15.0, speed: 1.1, animated: true, opacity: 0.34 },
+    GradientPreset { id: "dark-mode", name: "Dark Mode", colors: ["#000000", "#001129", "#0f0025", "#14080a"], angle: 0.0, speed: 0.9, animated: true, opacity: 0.42 },
+    GradientPreset { id: "ocean", name: "Ocean", colors: ["#0ea5e9", "#6366f1", "", ""], angle: 0.0, speed: 1.0, animated: false, opacity: 0.28 },
+    GradientPreset { id: "sunset", name: "Sunset", colors: ["#f97316", "#ec4899", "", ""], angle: 0.0, speed: 1.0, animated: false, opacity: 0.28 },
+    GradientPreset { id: "berry", name: "Berry", colors: ["#8b5cf6", "#ec4899", "", ""], angle: 0.0, speed: 1.0, animated: false, opacity: 0.28 },
+];
 
 /// Applies dock-only text contrast & custom text color overrides without altering
 /// glass polarity or the Customization window's theme.

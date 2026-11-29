@@ -36,8 +36,13 @@ cbuffer Params : register(b0)
     float  _pad;
     float4 press;        // a dip in the glass: centre x, y and radius (px), strength
     float4 tint2;        // secondary gradient rgb, a = 1 when gradient active
+    float4 tint3;        // 3rd gradient stop rgb, a = 1 when active
+    float4 tint4;        // 4th gradient stop rgb, a = 1 when active
     float2 grad_dir;     // gradient direction unit vector
-    float2 _pad2;
+    float  grad_time;    // animated gradient phase
+    float  grad_anim;    // > 0.5 when animated wave flow is enabled
+    float2 grad_scale;   // horizontal/vertical gradient tightness multiplier
+    float2 _pad3;
     float4 shapes[MAX_SHAPES];  // x, y, w, h (px)
     float4 shape_p[MAX_SHAPES]; // radius, lift, shoulder radius, edge (1 bottom, -1 top)
 };
@@ -154,13 +159,6 @@ float4 ps_main(VSOut i) : SV_Target
     float tint_mix = lerp(max(tint.a, 0.5), tint.a, body);
     float rim_gain = lerp(max(rim, 0.9), rim, body);
     float t = saturate(-d / curve);
-    float u = 1 - t;
-    float u4 = u * u * u * u;
-    float h = sqrt(sqrt(max(1 - u4, 0)));
-    float dh = min(u * u * u * pow(max(1 - u4, 1e-3), -0.75), 6);
-    float th = thickness * lift * body;
-    float slope = th * dh / curve;
-    float3 n = normalize(float3(slope * g, 1));
 
     // A dip magnifies what is behind it and shades its slope; it fades out at its radius.
     float2 dip = float2(0, 0);
@@ -172,10 +170,44 @@ float4 ps_main(VSOut i) : SV_Target
         dip = -q * press.w * f * f;
         dip_shade = press.w * f * f * 0.3;
     }
-    // How far this capsule has swollen under the pointer, 0..1.
-    float spread = dispersion + prism * saturate((lift - 1) * 9) * 0.035;
-    float gt = saturate(dot(p / max(view_size, 1) - 0.5, grad_dir) + 0.5);
-    float3 tint_rgb = tint2.a > 0.5 ? lerp(tint.rgb, tint2.rgb, gt) : tint.rgb;
+    float2 uv = (p / max(view_size, 1) - 0.5) * grad_scale;
+    float gt;
+    float w1 = 0.0;
+    if (grad_anim > 0.5)
+    {
+        float ph = grad_time;
+        w1 = sin(uv.x * 4.2 + ph * 0.9 + cos(uv.y * 3.1 - ph * 0.6));
+        float w2 = cos(uv.y * 5.0 - ph * 0.75 + sin(uv.x * 3.7 + ph * 0.85));
+        float2 warped = uv + float2(w1, w2) * 0.18;
+        gt = saturate(dot(warped, grad_dir) + 0.5 + 0.14 * sin(ph * 0.6 + w1 - w2));
+    }
+    else
+    {
+        gt = saturate(dot(uv, grad_dir) + 0.5);
+    }
+    float3 tint_rgb = tint.rgb;
+    if (tint4.a > 0.5)
+    {
+        float s = gt * 3.0;
+        tint_rgb = s < 1.0 ? lerp(tint.rgb, tint2.rgb, smoothstep(0.0, 1.0, s))
+                 : s < 2.0 ? lerp(tint2.rgb, tint3.rgb, smoothstep(0.0, 1.0, s - 1.0))
+                           : lerp(tint3.rgb, tint4.rgb, smoothstep(0.0, 1.0, s - 2.0));
+    }
+    else if (tint3.a > 0.5)
+    {
+        float s = gt * 2.0;
+        tint_rgb = s < 1.0 ? lerp(tint.rgb, tint2.rgb, smoothstep(0.0, 1.0, s))
+                           : lerp(tint2.rgb, tint3.rgb, smoothstep(0.0, 1.0, s - 1.0));
+    }
+    else if (tint2.a > 0.5)
+    {
+        tint_rgb = lerp(tint.rgb, tint2.rgb, gt);
+    }
+    else if (grad_anim > 0.5)
+    {
+        float wave = 0.5 + 0.5 * sin(grad_time + w1);
+        tint_rgb = saturate(tint.rgb * (0.90 + 0.18 * wave));
+    }
 
     float3 col;
     if (solid > 0.5)
@@ -194,11 +226,20 @@ float4 ps_main(VSOut i) : SV_Target
     }
     else
     {
+        float u = 1 - t;
+        float u4 = u * u * u * u;
+        float h = sqrt(sqrt(max(1 - u4, 0)));
+        float dh = min(u * u * u * pow(max(1 - u4, 1e-3), -0.75), 6);
+        float th = thickness * lift * body;
+        float slope = th * dh / curve;
+        float3 n = normalize(float3(slope * g, 1));
+        // How far this capsule has swollen under the pointer, 0..1.
+        float spread = dispersion + prism * saturate((lift - 1) * 9) * 0.035;
         float depth = th * h + th * 0.5;
         float3 I = float3(0, 0, -1);
         float3 rg = refract(I, n, 1 / ior);
         float2 offg = rg.xy / max(-rg.z, 0.15) * depth + dip;
-        if (spread > 0 && t < 1)
+        if (spread > 0)
         {
             float3 rr = refract(I, n, 1 / (ior - spread));
             float3 rb = refract(I, n, 1 / (ior + spread));

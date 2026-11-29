@@ -98,6 +98,158 @@ pub fn button(cv: &Canvas, r: Rect, label: &str, icon: Option<&str>, primary: bo
     cv.text(label, Rect::new(x + iw, r.y, tw + 2.0, r.h), BODY, 500, fg, Align::Leading);
 }
 
+/// Opens a themed confirmation dialog synced to SuiDock's active theme.
+pub fn confirm_dialog(
+    title: &str,
+    message: &str,
+    icon: &str,
+    confirm_label: &str,
+    danger: bool,
+    on_confirm: impl FnOnce() + 'static,
+) {
+    crate::dock::panel::open_modal(Box::new(ConfirmDialog {
+        title: title.to_string(),
+        message: message.to_string(),
+        icon: icon.to_string(),
+        confirm_label: confirm_label.to_string(),
+        danger,
+        has_cancel: true,
+        hover: None,
+        on_confirm: Some(Box::new(on_confirm)),
+    }));
+}
+
+/// Opens a themed alert dialog synced to SuiDock's active theme.
+pub fn alert_dialog(title: &str, message: &str, icon: &str) {
+    crate::dock::panel::open_modal(Box::new(ConfirmDialog {
+        title: title.to_string(),
+        message: message.to_string(),
+        icon: icon.to_string(),
+        confirm_label: "OK".to_string(),
+        danger: false,
+        has_cancel: false,
+        hover: None,
+        on_confirm: None,
+    }));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DialogBtn {
+    Cancel,
+    Confirm,
+}
+
+struct ConfirmDialog {
+    title: String,
+    message: String,
+    icon: String,
+    confirm_label: String,
+    danger: bool,
+    has_cancel: bool,
+    hover: Option<DialogBtn>,
+    on_confirm: Option<Box<dyn FnOnce()>>,
+}
+
+impl ConfirmDialog {
+    fn buttons(&self, r: Rect) -> (Option<Rect>, Rect) {
+        let btn_h = 32.0;
+        let y = r.bottom() - 16.0 - btn_h;
+        let confirm_w = (self.confirm_label.len() as f32 * 7.5 + 36.0).clamp(84.0, 140.0);
+        let confirm_r = Rect::new(r.right() - 18.0 - confirm_w, y, confirm_w, btn_h);
+        let cancel_r = self.has_cancel.then(|| Rect::new(confirm_r.x - 10.0 - 84.0, y, 84.0, btn_h));
+        (cancel_r, confirm_r)
+    }
+
+    fn hit(&self, r: Rect, at: Pt) -> Option<DialogBtn> {
+        let (cancel_r, confirm_r) = self.buttons(r);
+        if confirm_r.contains(at) {
+            Some(DialogBtn::Confirm)
+        } else if cancel_r.is_some_and(|cr| cr.contains(at)) {
+            Some(DialogBtn::Cancel)
+        } else {
+            None
+        }
+    }
+}
+
+impl crate::dock::panel::Panel for ConfirmDialog {
+    fn size(&self, env: &Env) -> (f32, f32) {
+        let lines = ((env.measure(&self.message, Font::Text, SMALL + 0.5, 400) / 270.0).ceil() as f32).clamp(1.0, 4.0);
+        (360.0, 114.0 + lines * 18.0)
+    }
+
+    fn own_theme(&self) -> bool {
+        true
+    }
+
+    fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
+        let t = env.t;
+        let badge = Rect::new(r.x + 18.0, r.y + 18.0, 38.0, 38.0);
+        let (badge_bg, badge_fg) = if self.danger {
+            (t.danger.a(0.14), t.danger)
+        } else {
+            (t.accent_soft, t.accent)
+        };
+        cv.fill_rrect(badge, theme::RADIUS_SM, badge_bg);
+        cv.icon(&self.icon, badge.cx(), badge.cy(), 20.0, badge_fg, false);
+
+        let tx = badge.right() + 14.0;
+        let tw = (r.right() - 18.0 - tx).max(100.0);
+        cv.text(&self.title, Rect::new(tx, r.y + 18.0, tw, 22.0), BODY + 1.0, 600, t.text, Align::Leading);
+        cv.paragraph(&self.message, Rect::new(tx, r.y + 42.0, tw, r.bottom() - r.y - 104.0), SMALL + 0.5, 400, t.text2);
+
+        let (cancel_r, confirm_r) = self.buttons(r);
+        if let Some(cr) = cancel_r {
+            button(cv, cr, "Cancel", None, false, self.hover == Some(DialogBtn::Cancel), env);
+        }
+        let chov = self.hover == Some(DialogBtn::Confirm);
+        if self.danger {
+            let bg = if chov { t.danger } else { t.danger.a(0.86) };
+            cv.fill_rrect(confirm_r, confirm_r.h / 2.0, bg);
+            cv.text(&self.confirm_label, confirm_r, BODY, 600, C::rgb(0xffffff), Align::Center);
+        } else {
+            button(cv, confirm_r, &self.confirm_label, None, true, chov, env);
+        }
+    }
+
+    fn hover(&mut self, at: Option<Pt>, r: Rect, _env: &Env) -> crate::dock::panel::Reply {
+        let h = at.and_then(|p| self.hit(r, p));
+        let changed = h != self.hover;
+        self.hover = h;
+        crate::dock::panel::Reply::redraw(changed)
+    }
+
+    fn click(&mut self, at: Pt, r: Rect, btn: super::Btn, _mods: super::Mods, _env: &Env) -> crate::dock::panel::Reply {
+        if btn != super::Btn::Left {
+            return crate::dock::panel::Reply::None;
+        }
+        match self.hit(r, at) {
+            Some(DialogBtn::Confirm) => {
+                if let Some(cb) = self.on_confirm.take() {
+                    cb();
+                }
+                crate::dock::panel::Reply::Close
+            }
+            Some(DialogBtn::Cancel) => crate::dock::panel::Reply::Close,
+            None => crate::dock::panel::Reply::None,
+        }
+    }
+
+    fn key(&mut self, vk: u16, _mods: super::Mods, _env: &Env) -> crate::dock::panel::Reply {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_ESCAPE, VK_RETURN};
+        match VIRTUAL_KEY(vk) {
+            VK_RETURN => {
+                if let Some(cb) = self.on_confirm.take() {
+                    cb();
+                }
+                crate::dock::panel::Reply::Close
+            }
+            VK_ESCAPE => crate::dock::panel::Reply::Close,
+            _ => crate::dock::panel::Reply::None,
+        }
+    }
+}
+
 /// Round icon-only button.
 pub fn icon_button(cv: &Canvas, r: Rect, icon: &str, active: bool, hovered: bool, env: &Env) {
     let t = env.t;
@@ -144,20 +296,148 @@ pub fn tile(cv: &Canvas, r: Rect, icon: &str, label: &str, state: Option<&str>, 
     }
 }
 
+/// Snapshot of a slider's animated visual state.
+#[derive(Clone, Copy, Debug)]
+pub struct SliderState {
+    /// Normalised knob position (`0..=1` in-bounds; slightly outside when rubber-banding).
+    pub pos: f32,
+    /// Hover intensity in `0..=1`.
+    pub hover: f32,
+    /// Active/drag rubber-band intensity in `0..=1`.
+    pub active: f32,
+}
+
+impl SliderState {
+    pub fn at(value: f32) -> Self {
+        Self { pos: value.clamp(0.0, 1.0), hover: 0.0, active: 0.0 }
+    }
+}
+
+/// Heavy asymptotic resistance when dragging past `0.0` or `1.0` (~9% of track width max).
+fn rubber_band(raw: f32) -> f32 {
+    if raw < 0.0 {
+        let over = -raw;
+        -(0.09 * (over / (over + 0.16)))
+    } else if raw > 1.0 {
+        let over = raw - 1.0;
+        1.0 + 0.09 * (over / (over + 0.16))
+    } else {
+        raw
+    }
+}
+
+/// Spring-driven slider animation: smooth drag, heavy out-of-bounds rubber-banding, hover halo, and thumb stretch.
+#[derive(Clone, Copy, Debug)]
+pub struct SliderAnim {
+    pos: Spring,
+    hover: Spring,
+    active: Spring,
+    was_out_of_bounds: bool,
+}
+
+impl SliderAnim {
+    pub fn new(value: f32) -> Self {
+        let v = value.clamp(0.0, 1.0);
+        Self {
+            pos: Spring::new(v, 0.18, 0.92),
+            hover: Spring::new(0.0, 0.16, 1.0),
+            active: Spring::new(0.0, 0.18, 0.78),
+            was_out_of_bounds: false,
+        }
+    }
+
+    /// Updates targets from the current (possibly out-of-bounds while dragging) value and pointer state.
+    pub fn aim(&mut self, raw_value: f32, hovered: bool, active: bool, animated: bool) {
+        let clamped = raw_value.clamp(0.0, 1.0);
+        let target = if active { rubber_band(raw_value) } else { clamped };
+        let out_of_bounds = active && (raw_value < 0.0 || raw_value > 1.0);
+        let h = if hovered || active { 1.0 } else { 0.0 };
+        let a = if active && animated { 1.0 } else { 0.0 };
+        if !animated {
+            self.pos.snap(clamped);
+            self.hover.snap(h);
+            self.active.snap(a);
+            self.was_out_of_bounds = false;
+            return;
+        }
+        if active {
+            // Track the cursor 1:1 inside bounds and with heavy rubber-band resistance out of bounds.
+            self.pos.snap(target);
+            self.was_out_of_bounds = out_of_bounds;
+        } else if self.was_out_of_bounds {
+            // Crisp, physical snap-back when released from out-of-bounds.
+            self.pos.tune(0.20, 0.72);
+            self.pos.set(clamped);
+            self.was_out_of_bounds = false;
+        } else {
+            self.pos.tune(0.18, 0.92);
+            self.pos.set(clamped);
+        }
+        self.hover.set(h);
+        self.active.set(a);
+    }
+
+    pub fn state(&self) -> SliderState {
+        SliderState {
+            pos: self.pos.value,
+            hover: self.hover.value.clamp(0.0, 1.0),
+            active: self.active.value.max(0.0),
+        }
+    }
+
+    pub fn step(&mut self, dt: f32) -> bool {
+        let p = self.pos.step_with(dt, 0.001, 0.01);
+        let h = self.hover.step_with(dt, 0.004, 0.04);
+        let a = self.active.step_with(dt, 0.004, 0.04);
+        p || h || a
+    }
+
+    pub fn animating(&self) -> bool {
+        !self.pos.is_resting_with(0.001, 0.01)
+            || !self.hover.is_resting_with(0.004, 0.04)
+            || !self.active.is_resting_with(0.004, 0.04)
+    }
+}
+
 /// Horizontal slider; `value` in 0..=1. Use `slider_value` to turn a click/drag into a value.
 pub fn slider(cv: &Canvas, r: Rect, value: f32, icon: Option<&str>, env: &Env) {
+    slider_styled(cv, r, SliderState::at(value), icon, env);
+}
+
+/// Horizontal slider rendered with CafeTako rubber-band styling and animated `SliderState`.
+pub fn slider_styled(cv: &Canvas, r: Rect, state: SliderState, icon: Option<&str>, env: &Env) {
     let t = env.t;
-    let track = slider_track(r, icon.is_some());
+    let base_track = slider_track(r, icon.is_some());
     if let Some(i) = icon {
         cv.icon(i, r.x + 11.0, r.cy(), 18.0, t.text2, false);
     }
-    let v = value.clamp(0.0, 1.0);
-    cv.fill_rrect(Rect::new(track.x, track.cy() - 2.0, track.w, 4.0), 2.0, t.surface3);
-    cv.fill_rrect(Rect::new(track.x, track.cy() - 2.0, track.w * v, 4.0), 2.0, t.accent);
-    let kx = track.x + track.w * v;
-    cv.fill_circle(kx, track.cy(), 8.0, t.surface_solid);
-    cv.stroke_circle(kx, track.cy(), 8.0, t.line_strong, 1.0);
-    cv.fill_circle(kx, track.cy(), 4.0, t.accent);
+    let v = state.pos.clamp(0.0, 1.0);
+    let over = state.pos - v;
+    let over_px = (over * base_track.w).clamp(-12.0, 12.0);
+
+    // 6 px pill track (CafeTako .rubber.slider), anchored while the handle pulls past its ends.
+    cv.fill_rrect(Rect::new(base_track.x, base_track.cy() - 3.0, base_track.w, 6.0), 3.0, t.surface3);
+    if v > 0.0 {
+        let fw = (base_track.w * v).max(6.0).min(base_track.w);
+        cv.fill_rrect(Rect::new(base_track.x, base_track.cy() - 3.0, fw, 6.0), 3.0, t.accent);
+    }
+
+    let kx = base_track.x + base_track.w * v + over_px;
+    let ky = base_track.cy();
+    let hover_scale = 1.0 + 0.08 * state.hover;
+    let pull_stretch = over.abs() * 2.2;
+    let rx = 8.0 * hover_scale * (1.0 + 0.45 * state.active + pull_stretch);
+    let ry = 8.0 * hover_scale * (1.0 - 0.08 * state.active - pull_stretch * 0.25).max(0.72);
+
+    if state.hover > 0.01 {
+        cv.fill_ellipse(kx, ky, rx + 4.0 * state.hover, ry + 4.0 * state.hover, t.accent.a(0.14 * state.hover));
+    }
+    // Soft drop shadow beneath the thumb.
+    cv.fill_ellipse(kx, ky + 2.0, rx + 1.2, ry + 1.2, C::rgba(0x000000, 0.10));
+    cv.fill_ellipse(kx, ky + 1.2, rx + 0.6, ry + 0.6, C::rgba(0x000000, 0.22));
+    // White thumb with 2 px accent ring.
+    cv.fill_ellipse(kx, ky, rx, ry, C::rgb(0xffffff));
+    cv.stroke_ellipse(kx, ky, (rx - 1.0).max(1.0), (ry - 1.0).max(1.0), t.accent, 2.0);
 }
 
 fn slider_track(r: Rect, icon: bool) -> Rect {
@@ -165,10 +445,15 @@ fn slider_track(r: Rect, icon: bool) -> Rect {
     Rect::new(x0, r.y, (r.right() - 8.0 - x0).max(1.0), r.h)
 }
 
+/// Unclamped normalised position under `at` for a slider drawn in `r` (may be `< 0` or `> 1` when dragged past the ends).
+pub fn slider_raw_value(r: Rect, at: Pt, icon: bool) -> f32 {
+    let tr = slider_track(r, icon);
+    (at.x - tr.x) / tr.w
+}
+
 /// Value under `at` for a slider drawn in `r` (same `icon` flag as `slider`).
 pub fn slider_value(r: Rect, at: Pt, icon: bool) -> f32 {
-    let tr = slider_track(r, icon);
-    ((at.x - tr.x) / tr.w).clamp(0.0, 1.0)
+    slider_raw_value(r, at, icon).clamp(0.0, 1.0)
 }
 
 /// True when `at` lands on the circular handle of a slider drawn in `r` at `value` (0..=1).
@@ -1459,5 +1744,50 @@ mod tests {
         dc.reset();
         assert!(!dc.click_at(1u32, t0 + Duration::from_millis(50), Duration::from_millis(400)));
         assert!(dc.click_at(1u32, t0 + Duration::from_millis(100), Duration::from_millis(400)));
+    }
+
+    #[test]
+    fn slider_anim_glides_and_stretches_on_drag() {
+        let mut s = SliderAnim::new(0.2);
+        assert!(!s.animating());
+
+        // Non-drag target change glides smoothly to 0.8.
+        s.aim(0.8, true, false, true);
+        assert!(s.animating());
+        for _ in 0..120 {
+            if !s.step(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert!(!s.animating());
+        assert!((s.state().pos - 0.8).abs() < 0.01);
+        assert!((s.state().hover - 1.0).abs() < 0.01);
+
+        // Dragging tracks the cursor immediately (no lag) and stretches active toward 1.0.
+        s.aim(0.35, true, true, true);
+        assert_eq!(s.state().pos, 0.35);
+        for _ in 0..60 {
+            let _ = s.step(1.0 / 60.0);
+        }
+        assert!((s.state().active - 1.0).abs() < 0.05);
+
+        // Out-of-bounds drag rubber-bands heavily past 1.0 (capped below 1.09), then snaps back on release.
+        s.aim(1.30, true, true, true);
+        assert!(s.state().pos > 1.0 && s.state().pos < 1.09);
+
+        s.aim(1.0, false, false, true);
+        for _ in 0..90 {
+            if !s.step(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert!((s.state().pos - 1.0).abs() < 0.01);
+        assert!(s.state().active < 0.01);
+
+        // Reduced motion snaps without rubber-band stretch.
+        s.aim(0.9, true, true, false);
+        assert!(!s.animating());
+        assert_eq!(s.state().pos, 0.9);
+        assert_eq!(s.state().active, 0.0);
     }
 }

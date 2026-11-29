@@ -44,6 +44,8 @@ pub struct Gpu {
     pub blank: backdrop::Backdrop,
     pub warp: bool,
     pub ramps: canvas::Ramps,
+    pub multi_ramps: canvas::MultiRamps,
+    pub solid_brush: std::cell::OnceCell<Option<ID2D1SolidColorBrush>>,
     /// The stroke style of paths, made on first use.
     pub round_joins: std::cell::OnceCell<Option<ID2D1StrokeStyle>>,
 }
@@ -69,7 +71,22 @@ impl Gpu {
         canvas::set_measurer(text.clone());
         let glass = glass::Pipeline::new(&d3d)?;
         let blank = backdrop::Backdrop::from_pixels(&d3d, &ctx, &image::Pixels::solid(1, 1, [40, 40, 44, 255]), 0, 0)?;
-        Ok(Gpu { d3d, ctx, dxgi_factory, d2d_factory, d2d, dcomp, text, glass, blank, warp, ramps: Default::default(), round_joins: Default::default() })
+        Ok(Gpu {
+            d3d,
+            ctx,
+            dxgi_factory,
+            d2d_factory,
+            d2d,
+            dcomp,
+            text,
+            glass,
+            blank,
+            warp,
+            ramps: Default::default(),
+            multi_ramps: Default::default(),
+            solid_brush: Default::default(),
+            round_joins: Default::default(),
+        })
     }
 }
 

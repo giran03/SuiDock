@@ -183,14 +183,307 @@ pub struct GlassOverrides {
     pub tint_color: Option<String>,
     /// Optional second tint color for a glass gradient ("", "dark", "light", "accent", or "#rrggbb").
     pub tint_color2: Option<String>,
+    /// Optional 3rd and 4th gradient stops for rich multi-color / Neat-style gradients.
+    pub tint_color3: Option<String>,
+    pub tint_color4: Option<String>,
     /// Gradient angle in degrees (-180..=180, 0 = left to right).
     pub tint_gradient_angle: Option<f32>,
+    /// Animate gradient colors with a smooth Neat-inspired multi-wave flow.
+    pub gradient_animated: bool,
+    /// Animated gradient speed multiplier (0.2..=4.0, default 1.0).
+    pub gradient_speed: Option<f32>,
+    /// Horizontal and vertical gradient tightness/scale (0.5..=6.0).
+    pub gradient_scale_x: Option<f32>,
+    pub gradient_scale_y: Option<f32>,
     pub shadow: Option<f32>,
     pub smooth_k: Option<f32>,
     pub capsules: Option<bool>,
     pub reflection: Option<f32>,
     pub grain: Option<f32>,
     pub hover_lift: Option<f32>,
+}
+
+/// Mouse wheel precedence when hovering a scrollable separate capsule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WheelMode {
+    /// Scroll the capsule horizontally first; cycle app windows only when not overflowing.
+    #[default]
+    ScrollFirst,
+    /// Cycle hovered app windows first; hold Shift or use horizontal wheel to scroll the capsule.
+    AppCycleFirst,
+}
+
+/// How widgets/apps are aligned inside a dock or capsule when it has extra width.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentAlign {
+    Left,
+    #[default]
+    Center,
+    Right,
+    Distributed,
+}
+
+impl ContentAlign {
+    pub const ALL: [ContentAlign; 4] = [
+        ContentAlign::Left,
+        ContentAlign::Center,
+        ContentAlign::Right,
+        ContentAlign::Distributed,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ContentAlign::Left => "Left",
+            ContentAlign::Center => "Center",
+            ContentAlign::Right => "Right",
+            ContentAlign::Distributed => "Distributed",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            ContentAlign::Left => 0,
+            ContentAlign::Center => 1,
+            ContentAlign::Right => 2,
+            ContentAlign::Distributed => 3,
+        }
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or(ContentAlign::Center)
+    }
+
+    pub fn next(self) -> Self {
+        Self::from_index((self.index() + 1) % Self::ALL.len())
+    }
+}
+
+/// Which side of the center dock an inline custom dock sits on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InlineSide {
+    Left,
+    #[default]
+    Right,
+}
+
+impl CapsuleOpts {
+    pub fn effective_min(&self, zi: usize) -> Option<f32> {
+        match zi {
+            0 => self.min_left_width.or(self.min_side_width),
+            1 => self.min_center_width,
+            2 => self.min_right_width.or(self.min_side_width),
+            _ => None,
+        }
+    }
+
+    pub fn effective_max(&self, zi: usize) -> Option<f32> {
+        match zi {
+            0 => self.max_left_width.or(self.max_side_width),
+            1 => self.max_center_width,
+            2 => self.max_right_width.or(self.max_side_width),
+            _ => None,
+        }
+    }
+
+    pub fn align(&self, zi: usize) -> ContentAlign {
+        match zi {
+            0 => self.left_align,
+            1 => self.center_align,
+            2 => self.right_align,
+            _ => ContentAlign::Center,
+        }
+    }
+
+    pub fn set_align(&mut self, zi: usize, align: ContentAlign) {
+        match zi {
+            0 => self.left_align = align,
+            1 => self.center_align = align,
+            2 => self.right_align = align,
+            _ => {}
+        }
+    }
+}
+
+/// User-created inline custom dock pill rendered beside the main center dock.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomDockCfg {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    /// Place to the Left or Right of the main center dock.
+    pub placement: InlineSide,
+    /// Where widgets anchor inside this dock when it has extra width.
+    pub align: ContentAlign,
+    /// Show only on the main (primary) monitor by default.
+    pub main_only: bool,
+    /// Manual dock width in DIPs (`None` = auto-fit content).
+    pub width: Option<f32>,
+    pub min_width: Option<f32>,
+    pub max_width: Option<f32>,
+    pub scroll_on_overflow: bool,
+    pub widgets: Vec<String>,
+}
+
+impl Default for CustomDockCfg {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: "Custom Dock".into(),
+            enabled: true,
+            placement: InlineSide::Right,
+            align: ContentAlign::Center,
+            main_only: true,
+            width: None,
+            min_width: None,
+            max_width: None,
+            scroll_on_overflow: true,
+            widgets: vec!["notes".into(), "todos".into()],
+        }
+    }
+}
+
+/// Per-monitor dock visibility & side-capsule selection for secondary monitors.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MonitorDockOpts {
+    /// Whether a dock is shown on this monitor.
+    pub enabled: bool,
+    /// Show the Left zone / side dock on this monitor.
+    pub show_left: bool,
+    /// Show the Center zone / dock on this monitor.
+    pub show_center: bool,
+    /// Show the Right zone / side dock on this monitor.
+    pub show_right: bool,
+}
+
+impl Default for MonitorDockOpts {
+    fn default() -> Self {
+        Self { enabled: true, show_left: true, show_center: true, show_right: true }
+    }
+}
+
+impl MonitorDockOpts {
+    /// True if this monitor should host a dock window at all.
+    pub fn any_visible(&self) -> bool {
+        self.enabled && (self.show_left || self.show_center || self.show_right)
+    }
+}
+
+/// Per-monitor drag-resized dock widths when `drag_resize_sync` is off.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MonitorResizeOpts {
+    pub bar_width: Option<f32>,
+    pub min_left_width: Option<f32>,
+    pub max_left_width: Option<f32>,
+    pub min_center_width: Option<f32>,
+    pub max_center_width: Option<f32>,
+    pub min_right_width: Option<f32>,
+    pub max_right_width: Option<f32>,
+    pub custom_docks: std::collections::BTreeMap<String, f32>,
+}
+
+impl MonitorResizeOpts {
+    pub fn is_empty(&self) -> bool {
+        self.bar_width.is_none()
+            && self.min_left_width.is_none()
+            && self.max_left_width.is_none()
+            && self.min_center_width.is_none()
+            && self.max_center_width.is_none()
+            && self.min_right_width.is_none()
+            && self.max_right_width.is_none()
+            && self.custom_docks.is_empty()
+    }
+
+    pub fn bounds(&self, zi: usize) -> (Option<f32>, Option<f32>) {
+        match zi {
+            0 => (self.min_left_width, self.max_left_width),
+            1 => (self.min_center_width, self.max_center_width),
+            2 => (self.min_right_width, self.max_right_width),
+            _ => (None, None),
+        }
+    }
+}
+
+/// Fine customization for separate zone capsules (`glass.capsules == true`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CapsuleOpts {
+    pub custom_caps: bool,
+    /// Min width of the center capsule in DIPs (`None` = auto fit content).
+    pub min_center_width: Option<f32>,
+    /// Max width of the center capsule in DIPs (`None` = auto screen-fit).
+    pub max_center_width: Option<f32>,
+    /// Min width of each side capsule in DIPs (`None` = auto fit content).
+    pub min_side_width: Option<f32>,
+    /// Max width of each side capsule in DIPs (`None` = auto 1/3 screen).
+    pub max_side_width: Option<f32>,
+    /// Independent Left capsule min/max width overrides (set by on-dock drag-resize).
+    pub min_left_width: Option<f32>,
+    pub max_left_width: Option<f32>,
+    /// Independent Right capsule min/max width overrides (set by on-dock drag-resize).
+    pub min_right_width: Option<f32>,
+    pub max_right_width: Option<f32>,
+    /// Per-capsule content alignment when a capsule has extra width.
+    pub left_align: ContentAlign,
+    pub center_align: ContentAlign,
+    pub right_align: ContentAlign,
+    pub scroll_enabled: bool,
+    /// Seamless wrap-around carousel looping when a capsule overflows.
+    pub scroll_loop: bool,
+    /// Snap to the nearest slot boundary when scrolling settles.
+    pub scroll_snap: bool,
+    /// Soft alpha fade on clipped capsule edges.
+    pub scroll_edge_fade: bool,
+    /// Thin 2 px scroll thumb along the bottom/top edge of a scrolled capsule.
+    pub scroll_indicator: bool,
+    /// Gentle auto-pan when hovering within 16 px of a clipped edge.
+    pub scroll_edge_pan: bool,
+    pub wheel_priority: WheelMode,
+    /// Space between separate capsules in DIPs (`None` = default GAP).
+    pub capsule_gap: Option<f32>,
+    /// Horizontal inner padding inside each capsule in DIPs (`None` = default PAD).
+    pub capsule_pad: Option<f32>,
+    /// Keep the center capsule dead-center on screen even if side capsules are asymmetric.
+    pub center_lock: bool,
+    /// Gently dim non-hovered capsules when the pointer is over a capsule.
+    pub dim_inactive: bool,
+    /// Subtle scale taper near clipped edges in scrollable capsules.
+    pub carousel_taper: bool,
+}
+
+impl Default for CapsuleOpts {
+    fn default() -> Self {
+        Self {
+            custom_caps: false,
+            min_center_width: None,
+            max_center_width: None,
+            min_side_width: None,
+            max_side_width: None,
+            min_left_width: None,
+            max_left_width: None,
+            min_right_width: None,
+            max_right_width: None,
+            left_align: ContentAlign::Center,
+            center_align: ContentAlign::Center,
+            right_align: ContentAlign::Center,
+            scroll_enabled: true,
+            scroll_loop: false,
+            scroll_snap: true,
+            scroll_edge_fade: true,
+            scroll_indicator: true,
+            scroll_edge_pan: false,
+            wheel_priority: WheelMode::ScrollFirst,
+            capsule_gap: None,
+            capsule_pad: None,
+            center_lock: false,
+            dim_inactive: false,
+            carousel_taper: false,
+        }
+    }
 }
 
 /// Lightweight drop shadow for dock text and icons.
@@ -344,6 +637,8 @@ pub struct Config {
     pub secondary_minimal: bool,
     /// Apps on a dock list only windows on that dock's monitor.
     pub apps_per_monitor: bool,
+    /// Show pinned apps only on the primary (main) monitor dock.
+    pub pinned_primary_only: bool,
     /// Live desktop capture behind glass (T2, GPU renderer only).
     pub live_glass: bool,
     /// Live glass capture mode (`None` falls back to `live_glass` for older configs).
@@ -380,6 +675,20 @@ pub struct Config {
     pub background_screen_time: bool,
     /// Capture clipboard history in the background while SuiDock is running.
     pub background_clipboard: bool,
+    /// Fine customization for separate zone capsules.
+    pub capsules: CapsuleOpts,
+    /// Allow dragging the left/right edges of separated capsules, bar docks, or custom docks to resize.
+    pub drag_resize: bool,
+    /// When true, drag-resizing updates all monitors; when false, each monitor keeps its own sizes.
+    pub drag_resize_sync: bool,
+    /// Manual width in DIPs for a unified floating bar dock (`None` = auto-fit).
+    pub bar_width: Option<f32>,
+    /// Per-monitor dock & side-dock visibility keyed by Windows display device name (e.g. `\\.\DISPLAY2`).
+    pub monitor_docks: std::collections::BTreeMap<String, MonitorDockOpts>,
+    /// Per-monitor drag-resized dock widths keyed by Windows display device name.
+    pub monitor_resizes: std::collections::BTreeMap<String, MonitorResizeOpts>,
+    /// User-created custom docks (bar or separated capsules).
+    pub custom_docks: Vec<CustomDockCfg>,
 }
 
 impl Default for Config {
@@ -426,6 +735,7 @@ impl Default for Config {
             all_monitors: true,
             secondary_minimal: true,
             apps_per_monitor: true,
+            pinned_primary_only: false,
             live_glass: true,
             live_mode: Some(LiveMode::Always),
             live_fps: 60,
@@ -451,11 +761,65 @@ impl Default for Config {
             app_badges: false,
             background_screen_time: true,
             background_clipboard: true,
+            capsules: CapsuleOpts::default(),
+            drag_resize: true,
+            drag_resize_sync: true,
+            bar_width: None,
+            monitor_docks: Default::default(),
+            monitor_resizes: Default::default(),
+            custom_docks: Vec::new(),
         }
     }
 }
 
 impl Config {
+    /// Returns per-monitor dock visibility options for `device`, defaulting to all enabled.
+    pub fn monitor_opts(&self, device: &str) -> MonitorDockOpts {
+        self.monitor_docks.get(device).cloned().unwrap_or_default()
+    }
+
+    /// Updates per-monitor dock visibility options for `device` (prunes default entries).
+    pub fn set_monitor_opts(&mut self, device: String, opts: MonitorDockOpts) {
+        if device.trim().is_empty() {
+            return;
+        }
+        if opts == MonitorDockOpts::default() {
+            self.monitor_docks.remove(&device);
+        } else {
+            self.monitor_docks.insert(device, opts);
+        }
+    }
+
+    pub fn effective_capsule_bounds(&self, device: &str, zi: usize) -> (Option<f32>, Option<f32>) {
+        if !self.drag_resize_sync {
+            if let Some(mr) = self.monitor_resizes.get(device) {
+                let (m_min, m_max) = mr.bounds(zi);
+                if m_min.is_some() || m_max.is_some() {
+                    return (m_min, m_max);
+                }
+            }
+        }
+        (self.capsules.effective_min(zi), self.capsules.effective_max(zi))
+    }
+
+    pub fn effective_bar_width(&self, device: &str) -> Option<f32> {
+        if !self.drag_resize_sync {
+            if let Some(w) = self.monitor_resizes.get(device).and_then(|m| m.bar_width) {
+                return Some(w);
+            }
+        }
+        self.bar_width
+    }
+
+    pub fn effective_custom_dock_width(&self, device: &str, id: &str, default_w: Option<f32>) -> Option<f32> {
+        if !self.drag_resize_sync {
+            if let Some(w) = self.monitor_resizes.get(device).and_then(|m| m.custom_docks.get(id).copied()) {
+                return Some(w);
+            }
+        }
+        default_w
+    }
+
     /// Effective live-glass mode, honoring legacy `live_glass` when `live_mode` is unset.
     pub fn effective_live_mode(&self) -> LiveMode {
         self.live_mode.unwrap_or(if self.live_glass { LiveMode::Always } else { LiveMode::Off })
@@ -538,6 +902,79 @@ impl Config {
         }
         self.light_angle = self.light_angle.clamp(-180.0, 180.0);
         self.custom_size = self.custom_size.filter(|v| v.is_finite()).map(|v| v.clamp(CUSTOM_SIZE_MIN, CUSTOM_SIZE_MAX));
+        self.capsules.min_center_width = self.capsules.min_center_width.filter(|v| v.is_finite() && *v > 0.0).map(|v| v.clamp(80.0, 1200.0));
+        self.capsules.max_center_width = self.capsules.max_center_width.filter(|v| v.is_finite() && *v > 0.0).map(|v| v.clamp(200.0, 2400.0));
+        if let (Some(min), Some(max)) = (self.capsules.min_center_width, self.capsules.max_center_width) {
+            if min > max {
+                self.capsules.min_center_width = Some(max);
+            }
+        }
+        self.capsules.min_side_width = self.capsules.min_side_width.filter(|v| v.is_finite() && *v > 0.0).map(|v| v.clamp(60.0, 800.0));
+        self.capsules.max_side_width = self.capsules.max_side_width.filter(|v| v.is_finite() && *v > 0.0).map(|v| v.clamp(100.0, 1200.0));
+        if let (Some(min), Some(max)) = (self.capsules.min_side_width, self.capsules.max_side_width) {
+            if min > max {
+                self.capsules.min_side_width = Some(max);
+            }
+        }
+        for (min_f, max_f) in [
+            (&mut self.capsules.min_left_width, &mut self.capsules.max_left_width),
+            (&mut self.capsules.min_right_width, &mut self.capsules.max_right_width),
+        ] {
+            *min_f = min_f.filter(|v| v.is_finite() && *v > 0.0).map(|v| v.clamp(60.0, 1200.0));
+            *max_f = max_f.filter(|v| v.is_finite() && *v > 0.0).map(|v| v.clamp(100.0, 1200.0));
+            if let (Some(min), Some(max)) = (*min_f, *max_f) {
+                if min > max {
+                    *min_f = Some(max);
+                }
+            }
+        }
+        self.capsules.capsule_gap = self.capsules.capsule_gap.filter(|v| v.is_finite()).map(|v| v.clamp(2.0, 48.0));
+        self.capsules.capsule_pad = self.capsules.capsule_pad.filter(|v| v.is_finite()).map(|v| v.clamp(2.0, 28.0));
+        self.bar_width = self.bar_width.filter(|v| v.is_finite() && *v > 0.0).map(|v| v.clamp(160.0, 3840.0));
+        self.monitor_docks.retain(|k, _| !k.trim().is_empty());
+        let clamp_pair = |min_f: &mut Option<f32>, max_f: &mut Option<f32>, lo: f32, hi_min: f32, hi_max: f32| {
+            *min_f = min_f.filter(|v| v.is_finite() && *v > 0.0).map(|v| v.clamp(lo, hi_max));
+            *max_f = max_f.filter(|v| v.is_finite() && *v > 0.0).map(|v| v.clamp(hi_min, hi_max));
+            if let (Some(min), Some(max)) = (*min_f, *max_f) {
+                if min > max {
+                    *min_f = Some(max);
+                }
+            }
+        };
+        self.monitor_resizes.retain(|k, mr| {
+            if k.trim().is_empty() {
+                return false;
+            }
+            mr.bar_width = mr.bar_width.filter(|v| v.is_finite() && *v > 0.0).map(|v| v.clamp(160.0, 3840.0));
+            clamp_pair(&mut mr.min_center_width, &mut mr.max_center_width, 80.0, 200.0, 2400.0);
+            clamp_pair(&mut mr.min_left_width, &mut mr.max_left_width, 60.0, 100.0, 1200.0);
+            clamp_pair(&mut mr.min_right_width, &mut mr.max_right_width, 60.0, 100.0, 1200.0);
+            mr.custom_docks.retain(|id, v| !id.trim().is_empty() && v.is_finite() && *v > 0.0);
+            for v in mr.custom_docks.values_mut() {
+                *v = v.clamp(80.0, 2400.0);
+            }
+            !mr.is_empty()
+        });
+        let mut seen_ids = std::collections::HashSet::new();
+        self.custom_docks.retain_mut(|d| {
+            let id = d.id.trim().to_string();
+            if id.is_empty() || !seen_ids.insert(id.clone()) {
+                return false;
+            }
+            d.id = id;
+            if d.name.trim().is_empty() {
+                d.name = "Custom Dock".into();
+            }
+            d.width = d.width.filter(|v| v.is_finite() && *v > 0.0).map(|v| v.clamp(80.0, 2400.0));
+            d.min_width = d.min_width.filter(|v| v.is_finite() && *v > 0.0).map(|v| v.clamp(60.0, 2400.0));
+            d.max_width = d.max_width.filter(|v| v.is_finite() && *v > 0.0).map(|v| v.clamp(80.0, 2400.0));
+            if let (Some(min), Some(max)) = (d.min_width, d.max_width) {
+                if min > max {
+                    d.min_width = Some(max);
+                }
+            }
+            true
+        });
         let p = &mut self.pomodoro;
         p.focus_min = p.focus_min.clamp(1, 180);
         p.short_break_min = p.short_break_min.clamp(1, 60);
@@ -592,7 +1029,10 @@ impl Config {
             clamp_opt(&mut g.grain, 0.0, 0.08);
             clamp_opt(&mut g.hover_lift, 0.5, 2.0);
             clamp_opt(&mut g.tint_gradient_angle, -180.0, 180.0);
-            for tc in [&mut g.tint_color, &mut g.tint_color2] {
+            clamp_opt(&mut g.gradient_speed, 0.2, 4.0);
+            clamp_opt(&mut g.gradient_scale_x, 0.5, 6.0);
+            clamp_opt(&mut g.gradient_scale_y, 0.5, 6.0);
+            for tc in [&mut g.tint_color, &mut g.tint_color2, &mut g.tint_color3, &mut g.tint_color4] {
                 if let Some(ref s) = tc {
                     let valid = s.is_empty() || matches!(s.as_str(), "dark" | "light" | "accent") || crate::theme::parse_hex(s).is_some();
                     if !valid {
@@ -781,5 +1221,129 @@ mod tests {
         assert_eq!(c.glass.dispersion, None);
         assert_eq!(c.glass.tint_color, None);
         assert_eq!(c.glass.hover_lift, Some(2.0));
+    }
+
+    #[test]
+    fn monitor_dock_opts_round_trip_and_visibility() {
+        let mut c = Config::default();
+        let dev = r"\\.\DISPLAY2".to_string();
+        assert_eq!(c.monitor_opts(&dev), MonitorDockOpts::default());
+        assert!(c.monitor_opts(&dev).any_visible());
+
+        let custom = MonitorDockOpts { enabled: true, show_left: false, show_center: true, show_right: false };
+        assert!(custom.any_visible());
+        c.set_monitor_opts(dev.clone(), custom.clone());
+        assert_eq!(c.monitor_opts(&dev), custom);
+
+        let all_hidden = MonitorDockOpts { enabled: true, show_left: false, show_center: false, show_right: false };
+        assert!(!all_hidden.any_visible());
+
+        // Resetting to default prunes the map entry.
+        c.set_monitor_opts(dev.clone(), MonitorDockOpts::default());
+        assert!(!c.monitor_docks.contains_key(&dev));
+    }
+
+    #[test]
+    fn custom_dock_cfg_sanitizes_and_round_trips() {
+        let mut c = Config::default();
+        c.bar_width = Some(50.0);
+        c.custom_docks.push(CustomDockCfg {
+            id: "".into(),
+            ..Default::default()
+        });
+        c.custom_docks.push(CustomDockCfg {
+            id: "dock-a".into(),
+            name: "".into(),
+            width: Some(500.0),
+            min_width: Some(400.0),
+            max_width: Some(300.0),
+            ..Default::default()
+        });
+        c.custom_docks.push(CustomDockCfg {
+            id: "dock-a".into(),
+            ..Default::default()
+        });
+        c = c.sanitized();
+        assert_eq!(c.bar_width, Some(160.0));
+        assert_eq!(c.custom_docks.len(), 1);
+        let d = &c.custom_docks[0];
+        assert_eq!(d.name, "Custom Dock");
+        assert_eq!(d.min_width, Some(300.0));
+        assert_eq!(d.max_width, Some(300.0));
+        let json = serde_json::to_string(&c).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.custom_docks, c.custom_docks);
+    }
+
+    #[test]
+    fn capsule_side_bounds_resolve_independently() {
+        let mut c = Config::default();
+        c.capsules.min_side_width = Some(80.0);
+        c.capsules.max_side_width = Some(400.0);
+        c.capsules.min_left_width = Some(20.0); // clamps to 60
+        c.capsules.max_left_width = Some(260.0);
+        c.capsules.min_right_width = Some(150.0);
+        c.capsules.max_right_width = Some(120.0); // clamps min <= max
+
+        c = c.sanitized();
+        assert_eq!(c.capsules.effective_min(0), Some(60.0));
+        assert_eq!(c.capsules.effective_max(0), Some(260.0));
+        assert_eq!(c.capsules.effective_min(2), Some(120.0));
+        assert_eq!(c.capsules.effective_max(2), Some(120.0));
+
+        // Clearing one side leaves the other side's independent bounds intact.
+        c.capsules.min_left_width = None;
+        c.capsules.max_left_width = None;
+        assert_eq!(c.capsules.effective_min(0), Some(80.0));
+        assert_eq!(c.capsules.effective_max(0), Some(400.0));
+        assert_eq!(c.capsules.effective_min(2), Some(120.0));
+        assert_eq!(c.capsules.effective_max(2), Some(120.0));
+    }
+
+    #[test]
+    fn content_align_cycles_and_resolves_per_zone() {
+        assert_eq!(ContentAlign::Left.next(), ContentAlign::Center);
+        assert_eq!(ContentAlign::Center.next(), ContentAlign::Right);
+        assert_eq!(ContentAlign::Right.next(), ContentAlign::Distributed);
+        assert_eq!(ContentAlign::Distributed.next(), ContentAlign::Left);
+
+        let mut opts = CapsuleOpts::default();
+        assert_eq!(opts.align(0), ContentAlign::Center);
+        assert_eq!(opts.align(1), ContentAlign::Center);
+        assert_eq!(opts.align(2), ContentAlign::Center);
+
+        opts.set_align(0, ContentAlign::Left);
+        opts.set_align(1, ContentAlign::Distributed);
+        opts.set_align(2, ContentAlign::Right);
+        assert_eq!(opts.align(0), ContentAlign::Left);
+        assert_eq!(opts.align(1), ContentAlign::Distributed);
+        assert_eq!(opts.align(2), ContentAlign::Right);
+    }
+
+    #[test]
+    fn monitor_resizes_apply_only_when_sync_off() {
+        let mut c = Config::default();
+        c.capsules.min_left_width = Some(120.0);
+        c.bar_width = Some(400.0);
+        let mut m2 = MonitorResizeOpts::default();
+        m2.min_left_width = Some(220.0);
+        m2.bar_width = Some(600.0);
+        m2.custom_docks.insert("custom-1".into(), 260.0);
+        c.monitor_resizes.insert(r"\\.\DISPLAY2".into(), m2);
+        c = c.sanitized();
+
+        // Synced (default): global sizes apply on all monitors.
+        assert!(c.drag_resize_sync);
+        assert_eq!(c.effective_capsule_bounds(r"\\.\DISPLAY2", 0), (Some(120.0), None));
+        assert_eq!(c.effective_bar_width(r"\\.\DISPLAY2"), Some(400.0));
+        assert_eq!(c.effective_custom_dock_width(r"\\.\DISPLAY2", "custom-1", Some(180.0)), Some(180.0));
+
+        // Unsynced: DISPLAY2 uses its own sizes while DISPLAY1 falls back to global.
+        c.drag_resize_sync = false;
+        assert_eq!(c.effective_capsule_bounds(r"\\.\DISPLAY2", 0), (Some(220.0), None));
+        assert_eq!(c.effective_bar_width(r"\\.\DISPLAY2"), Some(600.0));
+        assert_eq!(c.effective_custom_dock_width(r"\\.\DISPLAY2", "custom-1", Some(180.0)), Some(260.0));
+        assert_eq!(c.effective_capsule_bounds(r"\\.\DISPLAY1", 0), (Some(120.0), None));
+        assert_eq!(c.effective_bar_width(r"\\.\DISPLAY1"), Some(400.0));
     }
 }

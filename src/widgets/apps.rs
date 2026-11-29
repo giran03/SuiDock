@@ -60,6 +60,26 @@ pub enum MiddleAction {
     CloseWindow,
 }
 
+/// How dock app icons are ordered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AppSort {
+    /// Pinned order followed by arrival / drag-reordered running apps.
+    #[default]
+    Default,
+    /// Alphabetical by app display name.
+    Name,
+    /// Dominant icon hue (chromatic first, then grayscale, then missing).
+    Color,
+    /// Running apps first, then non-running pinned apps.
+    RunningFirst,
+    /// Most recently focused apps first.
+    Recent,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Opts {
@@ -69,6 +89,9 @@ pub struct Opts {
     pub middle_click: MiddleAction,
     pub wheel_cycle: bool,
     pub hover_preview: bool,
+    pub sort: AppSort,
+    #[serde(default = "default_true")]
+    pub keep_pinned_first: bool,
 }
 
 impl Default for Opts {
@@ -80,6 +103,8 @@ impl Default for Opts {
             middle_click: MiddleAction::NewInstance,
             wheel_cycle: true,
             hover_preview: true,
+            sort: AppSort::Default,
+            keep_pinned_first: true,
         }
     }
 }
@@ -99,6 +124,7 @@ struct Cell {
     titles: Vec<String>,
     active: bool,
     flashing: bool,
+    minimized: bool,
 }
 
 impl Cell {
@@ -234,6 +260,7 @@ fn build_cells_with(pins: &[Pin], wins: &[WinInfo], fg: isize, flashing: &[isize
         c.titles = g.wins.iter().map(|i| wins[*i].title.clone()).collect();
         c.active = c.wins.contains(&fg);
         c.flashing = !c.active && c.wins.iter().any(|w| flashing.contains(w));
+        c.minimized = !g.wins.is_empty() && g.wins.iter().all(|i| wins[*i].minimized);
     };
     let mut cells = Vec::with_capacity(pins.len() + groups.len());
     for pin in pins {
@@ -293,6 +320,42 @@ fn apply_order(cells: &mut [Cell], order: &mut Vec<String>) {
         }
     }
     unpinned.sort_by_key(|c| order.iter().position(|id| id == &c.id).unwrap_or(usize::MAX));
+}
+
+fn apply_sort(
+    cells: &mut [Cell],
+    sort: AppSort,
+    keep_pinned_first: bool,
+    icons: &HashMap<String, Option<Pixels>>,
+    last_active: &HashMap<String, u64>,
+) {
+    let pin_rank = |c: &Cell| if keep_pinned_first && c.pin.is_none() { 1u8 } else { 0u8 };
+    let name_key = |c: &Cell| c.name.to_lowercase();
+    match sort {
+        AppSort::Default => {}
+        AppSort::Name => {
+            cells.sort_by_key(|c| (pin_rank(c), name_key(c)));
+        }
+        AppSort::Color => {
+            cells.sort_by_key(|c| {
+                let px = icons.get(&c.key).and_then(|o| o.as_ref());
+                (pin_rank(c), crate::widgets::tray::pixels_color_key(px), name_key(c))
+            });
+        }
+        AppSort::RunningFirst => {
+            cells.sort_by_key(|c| (pin_rank(c), if c.running() { 0u8 } else { 1u8 }, name_key(c)));
+        }
+        AppSort::Recent => {
+            cells.sort_by_key(|c| {
+                let seq = if c.active {
+                    u64::MAX
+                } else {
+                    last_active.get(&c.id).copied().unwrap_or(0)
+                };
+                (pin_rank(c), std::cmp::Reverse(seq), name_key(c))
+            });
+        }
+    }
 }
 
 /// Target slot for dragging unpinned cell `cur` to pointer `x` within `pinned..n`.
@@ -528,6 +591,15 @@ fn primary_action(c: &Cell, fg: isize) {
 }
 
 /// The running indicator `style` shows for `c`; None for a cell that has none.
+/// Proportional highlight pill rect and corner radius for an app cell of any dock size.
+pub(crate) fn highlight_rect(cell_r: Rect) -> (Rect, f32) {
+    let vx = (cell_r.w * 0.04).clamp(1.0, 3.0);
+    let vy = (cell_r.h * 0.08).clamp(2.5, 6.0);
+    let pill = cell_r.inset(vx, vy);
+    let rad = (pill.h * 0.28).clamp(6.0, 14.0);
+    (pill, rad)
+}
+
 fn indicator(style: IndicatorStyle, c: &Cell, t: &theme::Tokens) -> Option<Mark> {
     if !c.running() || style == IndicatorStyle::None {
         return None;
@@ -535,9 +607,9 @@ fn indicator(style: IndicatorStyle, c: &Cell, t: &theme::Tokens) -> Option<Mark>
     let lit = if c.flashing { Some(t.warn) } else { c.active.then_some(t.accent) };
     let (w, h, color) = match (style, lit) {
         (IndicatorStyle::Dot, Some(color)) => (14.0, 4.0, color),
-        (IndicatorStyle::Dot, None) => (4.0, 4.0, t.text3),
+        (IndicatorStyle::Dot, None) => (4.0, 4.0, if c.minimized { t.text3.a(0.55) } else { t.text3 }),
         (IndicatorStyle::Pill, Some(color)) => (16.0, 4.0, color),
-        (IndicatorStyle::Pill, None) => (10.0, 3.0, t.text2),
+        (IndicatorStyle::Pill, None) => (if c.minimized { 6.0 } else { 10.0 }, 3.0, if c.minimized { t.text3.a(0.55) } else { t.text2 }),
         (_, Some(color)) => (12.0, 3.0, color),
         // Glow marks the others with its wash alone; the line shrinks away.
         (_, None) => (0.0, 3.0, t.accent.a(0.0)),
@@ -636,6 +708,12 @@ struct State {
     requested: HashSet<String>,
     /// Bumped on every rebuild (drop layout cache key).
     generation: u64,
+    sort: AppSort,
+    keep_pinned_first: bool,
+    pinned_primary_only: bool,
+    active_seq: u64,
+    last_active_id: String,
+    last_active: HashMap<String, u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -737,7 +815,14 @@ impl Apps {
         let px = ((env.icon * env.scale * 2.0).round() as u32).clamp(32, 256);
         let opts = env.cfg.opt::<Opts>(Kind::Apps.id());
         let mut st = self.st.borrow_mut();
-        if !st.dirty && st.pins == env.cfg.pins && st.icon_px == px && st.group_windows == opts.group_windows {
+        if !st.dirty
+            && st.pins == env.cfg.pins
+            && st.icon_px == px
+            && st.group_windows == opts.group_windows
+            && st.sort == opts.sort
+            && st.keep_pinned_first == opts.keep_pinned_first
+            && st.pinned_primary_only == env.cfg.pinned_primary_only
+        {
             return;
         }
         if st.icon_px != px {
@@ -749,14 +834,30 @@ impl Apps {
             snap.wins.retain(|w| on_dock_monitor(true, monitor_rect(w.hwnd), env.monitor));
         }
         st.tray = tray_owners();
-        drop_tucked(&mut snap.wins, &env.cfg.pins, &snap.flashing, &st.tray, out_of_sight);
-        let mut cells = build_cells_with(&env.cfg.pins, &snap.wins, snap.fg, &snap.flashing, opts.group_windows);
+        let pins: &[Pin] = if !env.primary && env.cfg.pinned_primary_only { &[] } else { &env.cfg.pins };
+        drop_tucked(&mut snap.wins, pins, &snap.flashing, &st.tray, out_of_sight);
+        let mut cells = build_cells_with(pins, &snap.wins, snap.fg, &snap.flashing, opts.group_windows);
+        if let Some(active_id) = cells.iter().find(|c| c.active).map(|c| c.id.clone()) {
+            if active_id != st.last_active_id {
+                st.active_seq = st.active_seq.wrapping_add(1);
+                let seq = st.active_seq;
+                st.last_active_id = active_id.clone();
+                st.last_active.insert(active_id, seq);
+            }
+        }
         apply_order(&mut cells, &mut st.order);
+        if opts.sort != AppSort::Default {
+            let icons = self.icons.borrow();
+            apply_sort(&mut cells, opts.sort, opts.keep_pinned_first, &icons, &st.last_active);
+        }
         let old = std::mem::replace(&mut st.cells, cells);
         self.animate_changes(&old, &st.cells, env);
         st.fg = snap.fg;
         st.pins = env.cfg.pins.clone();
         st.group_windows = opts.group_windows;
+        st.sort = opts.sort;
+        st.keep_pinned_first = opts.keep_pinned_first;
+        st.pinned_primary_only = env.cfg.pinned_primary_only;
         st.icon_px = px;
         st.dirty = false;
         st.generation = st.generation.wrapping_add(1);
@@ -1047,18 +1148,24 @@ impl Widget for Apps {
         ) {
             let t = env.t;
             let on = env.cfg.effects;
+            let (pill_r, pill_rad) = highlight_rect(cr);
             if opts.indicator == IndicatorStyle::Glow && c.running() {
-                let gc = if c.flashing {
-                    t.warn.a(0.22)
-                } else if c.active {
-                    t.accent.a(0.22)
+                if c.minimized && !c.flashing && !c.active {
+                    cv.fill_rrect(pill_r, pill_rad, t.surface2.a(0.45));
+                    cv.stroke_rrect(pill_r.inset(0.5, 0.5), pill_rad, t.line, 1.0);
                 } else {
-                    t.surface2
-                };
-                cv.fill_rrect(cr.inset(2.0, 3.0), theme::RADIUS_MD, gc);
+                    let gc = if c.flashing {
+                        t.warn.a(0.22)
+                    } else if c.active {
+                        t.accent.a(0.22)
+                    } else {
+                        t.surface2
+                    };
+                    cv.fill_rrect(pill_r, pill_rad, gc);
+                }
             }
             if !floating && ((hover == Some(i) && !on.sliding_pill) || hot == Some(i)) {
-                cv.fill_rrect(cr.inset(1.0, 4.0), theme::RADIUS_MD, t.surface3);
+                cv.fill_rrect(pill_r, pill_rad, t.surface3);
             }
             let has_label = show_label(c, opts.labels) && cr.w > base + 14.0;
             let icon_box_w = if has_label { base } else { cr.w };
@@ -1069,6 +1176,13 @@ impl Widget for Apps {
                 placed.push((cx, cy, size));
             }
             let mut pose = fx.pose_with(&c.id, now, hop, env.cfg.hover.jelly_amp);
+            if env.cfg.capsules.custom_caps && env.cfg.capsules.carousel_taper {
+                if let Some(clip) = cv.current_clip() {
+                    let taper = crate::dock::carousel_taper_scale(cx, clip, env.bar);
+                    pose.sx *= taper;
+                    pose.sy *= taper;
+                }
+            }
             if floating {
                 if motion {
                     pose.dy -= 2.0;
@@ -1095,7 +1209,14 @@ impl Widget for Apps {
                     _ => {}
                 }
             }
+            let dim_min = c.minimized && hover != Some(i) && !c.active && !c.flashing;
+            if dim_min {
+                cv.push_opacity(0.58);
+            }
             draw_icon(cv, &c.key, icons.get(&c.key).and_then(Option::as_ref), (cx, cy, size), pose, if c.running() { t.text } else { t.text2 });
+            if dim_min {
+                cv.pop_opacity();
+            }
             if env.cfg.app_badges {
                 let badge = crate::shell::taskbar_list::badge_for(&c.wins, c.titles.first().map(String::as_str).unwrap_or(""));
                 if let Some((frac, state)) = badge.progress {
@@ -1389,6 +1510,10 @@ impl Widget for Apps {
             Note::Event(Event::Icon { key, pixels }) => {
                 self.icons.borrow_mut().insert(key.clone(), pixels.clone());
                 self.hues.borrow_mut().remove(key);
+                if env.cfg.opt::<Opts>(Kind::Apps.id()).sort == AppSort::Color {
+                    self.st.borrow_mut().dirty = true;
+                    self.sync(env);
+                }
                 true
             }
             // Icons animate often; only a change in who has one affects the list.
@@ -1602,7 +1727,7 @@ mod tests {
     use super::*;
 
     fn win(h: isize, aumid: &str, exe: &str, title: &str) -> WinInfo {
-        WinInfo { hwnd: h, title: title.into(), aumid: aumid.into(), exe: exe.into() }
+        WinInfo { hwnd: h, title: title.into(), aumid: aumid.into(), exe: exe.into(), minimized: false }
     }
     fn pin(path: &str, aumid: &str, name: &str) -> Pin {
         Pin { path: path.into(), args: String::new(), aumid: aumid.into(), name: name.into() }
@@ -1763,6 +1888,7 @@ mod tests {
             middle_click: MiddleAction::CloseWindow,
             wheel_cycle: false,
             hover_preview: false,
+            ..Opts::default()
         };
         let json = serde_json::to_string(&custom).unwrap();
         let back: Opts = serde_json::from_str(&json).unwrap();
@@ -1821,5 +1947,61 @@ mod tests {
         let widths = [40.0; 6];
         assert_eq!(drag_target_index(4, 2, &widths, 0.0, 10.0), 2);
         assert_eq!(drag_target_index(2, 2, &widths, 0.0, 230.0), 5);
+    }
+
+    #[test]
+    fn app_sorting_orders_by_name_color_running_and_recent() {
+        let pins = vec![
+            Pin { name: "Zed".into(), path: "C:\\zed.exe".into(), ..Default::default() },
+        ];
+        let wins = [
+            win(1, "", "C:\\alpha.exe", "Alpha"),
+            win(2, "", "C:\\beta.exe", "Beta"),
+        ];
+        let mut cells = build_cells_with(&pins, &wins, 2, &[], false);
+        let mut icons: HashMap<String, Option<Pixels>> = HashMap::new();
+        icons.insert(cells[0].key.clone(), Some(Pixels::solid(4, 4, [255, 0, 0, 255]))); // blue
+        icons.insert(cells[1].key.clone(), Some(Pixels::solid(4, 4, [0, 0, 255, 255]))); // red
+        icons.insert(cells[2].key.clone(), Some(Pixels::solid(4, 4, [0, 255, 0, 255]))); // green
+
+        let mut by_name = cells.clone();
+        apply_sort(&mut by_name, AppSort::Name, false, &icons, &HashMap::new());
+        assert_eq!(by_name.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Alpha", "Beta", "Zed"]);
+
+        let mut by_name_pinned = cells.clone();
+        apply_sort(&mut by_name_pinned, AppSort::Name, true, &icons, &HashMap::new());
+        assert_eq!(by_name_pinned.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Zed", "Alpha", "Beta"]);
+
+        let mut by_running = cells.clone();
+        apply_sort(&mut by_running, AppSort::RunningFirst, false, &icons, &HashMap::new());
+        assert_eq!(by_running.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Alpha", "Beta", "Zed"]);
+
+        let mut by_color = cells.clone();
+        apply_sort(&mut by_color, AppSort::Color, false, &icons, &HashMap::new());
+        // Hue: Red (Alpha, 0 deg) < Green (Beta, 120 deg) < Blue (Zed, 240 deg)
+        assert_eq!(by_color.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Alpha", "Beta", "Zed"]);
+
+        let mut recent_map = HashMap::new();
+        recent_map.insert(cells[1].id.clone(), 5);
+        apply_sort(&mut cells, AppSort::Recent, false, &icons, &recent_map);
+        // Beta is active (fg == 2), Alpha has seq 5, Zed has 0.
+        assert_eq!(cells.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Beta", "Alpha", "Zed"]);
+    }
+
+    #[test]
+    fn highlight_rect_scales_with_dock_size_and_tracks_minimized() {
+        let (small_r, small_rad) = highlight_rect(Rect::new(0.0, 0.0, 32.0, 34.0));
+        let (large_r, large_rad) = highlight_rect(Rect::new(0.0, 0.0, 68.0, 72.0));
+        assert!(small_r.w > 0.0 && small_r.h > 0.0);
+        assert!(large_r.w > small_r.w && large_r.h > small_r.h);
+        assert!(large_rad > small_rad);
+
+        let mut w1 = win(1, "", "C:\\a.exe", "A");
+        w1.minimized = true;
+        let mut w2 = win(2, "", "C:\\b.exe", "B");
+        w2.minimized = false;
+        let cells = build_cells_with(&[], &[w1, w2], 0, &[], true);
+        assert!(cells[0].minimized);
+        assert!(!cells[1].minimized);
     }
 }

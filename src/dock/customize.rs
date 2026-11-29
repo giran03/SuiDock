@@ -264,9 +264,11 @@ fn open_with(tab: Tab, modal: Option<Kind>) {
         hover: None,
         scroll: ui::Scroll::default(),
         segs: RefCell::default(),
+        sliders: RefCell::default(),
         seg_frame: None,
         styles_visible: std::cell::Cell::new(false),
         style_hover: [0.0; 4],
+        style_hover_moving: false,
         style_epoch: Instant::now(),
         diag: Rc::new(RefCell::new(String::new())),
         widget_cat: 0,
@@ -276,11 +278,15 @@ fn open_with(tab: Tab, modal: Option<Kind>) {
         readout_clicks: Default::default(),
         slider_clicks: Default::default(),
         slider_drag_start: None,
+        slider_drag_raw: None,
+        pending_slider: None,
+        slider_initials: Vec::new(),
         last_hover_preset: None,
         last_glass_preset: None,
         card_drag: None,
         swallow_click: false,
         modal,
+        modal_scroll: std::cell::Cell::new(0.0),
         win_size: (W, H),
         startup: crate::shell::startup::enabled(),
         outputs: Vec::new(),
@@ -301,6 +307,7 @@ fn open_with(tab: Tab, modal: Option<Kind>) {
         global_query: ui::TextField::new(false),
         search_focused: false,
         adv_reset_armed: None,
+        monitors: RefCell::new(crate::sys::monitor_descs()),
     };
     if tab == Tab::Advanced {
         c.load_diagnostics();
@@ -318,6 +325,8 @@ pub(super) enum ColorTarget {
     TextShadow,
     GlassTint,
     GlassTint2,
+    GlassTint3,
+    GlassTint4,
 }
 
 impl ColorTarget {
@@ -328,6 +337,8 @@ impl ColorTarget {
             Id::TextShadowSwatch => Some(Self::TextShadow),
             Id::GlassTintSwatch => Some(Self::GlassTint),
             Id::GlassTint2Swatch => Some(Self::GlassTint2),
+            Id::GlassTint3Swatch => Some(Self::GlassTint3),
+            Id::GlassTint4Swatch => Some(Self::GlassTint4),
             _ => None,
         }
     }
@@ -339,6 +350,8 @@ impl ColorTarget {
             Self::TextShadow => theme::parse_hex(&cfg.text_shadow.color).unwrap_or(C::rgb(0x000000)),
             Self::GlassTint => cfg.glass.tint_color.as_deref().and_then(theme::parse_hex).unwrap_or(C::rgb(0x3ba7ff)),
             Self::GlassTint2 => cfg.glass.tint_color2.as_deref().and_then(theme::parse_hex).unwrap_or(C::rgb(0x8b5cf6)),
+            Self::GlassTint3 => cfg.glass.tint_color3.as_deref().and_then(theme::parse_hex).unwrap_or(C::rgb(0xec4899)),
+            Self::GlassTint4 => cfg.glass.tint_color4.as_deref().and_then(theme::parse_hex).unwrap_or(C::rgb(0xf59e0b)),
         }
     }
 
@@ -347,18 +360,10 @@ impl ColorTarget {
             Self::Pulse(slot) => cfg.pulse.look.custom[usize::from(slot.min(1))] = hex,
             Self::DockText => cfg.dock_text_color = hex,
             Self::TextShadow => cfg.text_shadow.color = hex,
-            Self::GlassTint => mutate_glass(cfg, |c| {
-                c.glass.tint_color = Some(hex);
-                if c.glass.tint_opacity.is_none() {
-                    c.glass.tint_opacity = Some(0.24);
-                }
-            }),
-            Self::GlassTint2 => mutate_glass(cfg, |c| {
-                c.glass.tint_color2 = Some(hex);
-                if c.glass.tint_opacity.is_none() {
-                    c.glass.tint_opacity = Some(0.24);
-                }
-            }),
+            Self::GlassTint => mutate_glass(cfg, |c| set_tint_stop(c, 0, Some(hex))),
+            Self::GlassTint2 => mutate_glass(cfg, |c| set_tint_stop(c, 1, Some(hex))),
+            Self::GlassTint3 => mutate_glass(cfg, |c| set_tint_stop(c, 2, Some(hex))),
+            Self::GlassTint4 => mutate_glass(cfg, |c| set_tint_stop(c, 3, Some(hex))),
         }
     }
 }
@@ -460,6 +465,22 @@ enum Id {
     AllMonitors,
     SecondaryMinimal,
     AppsPerMonitor,
+    PinnedPrimaryOnly,
+    DragResize,
+    DragResizeSync,
+    BarWidth,
+    CustomDockAdd,
+    CustomDockEnabled(usize),
+    CustomDockDelete(usize),
+    CustomDockPlacement(usize),
+    CustomDockAlign(usize),
+    CustomDockMonitors(usize),
+    CustomDockWidth(usize),
+    CustomDockScroll(usize),
+    MonitorEnabled(usize),
+    MonitorLeft(usize),
+    MonitorCenter(usize),
+    MonitorRight(usize),
     LiveMode,
     LiveFps,
     PanelGlass,
@@ -468,6 +489,9 @@ enum Id {
     DockTextSwatch,
     GlassPreset,
     GlassGradientPreset,
+    GlassGradientPreset2,
+    GlassGradAnim,
+    GlassGradSpeed,
     GlassReset,
     GlassFrost,
     GlassIor,
@@ -482,7 +506,13 @@ enum Id {
     GlassTintSwatch,
     GlassTintColor2,
     GlassTint2Swatch,
+    GlassTintColor3,
+    GlassTint3Swatch,
+    GlassTintColor4,
+    GlassTint4Swatch,
     GlassGradientAngle,
+    GlassGradScaleX,
+    GlassGradScaleY,
     GlassTintOpacity,
     GlassSaturation,
     GlassShadow,
@@ -505,6 +535,31 @@ enum Id {
     MonitorWarnThreshold(Kind),
     ClipsMaxItems,
     FilesMaxItems(Kind),
+    TrayBarIconSize,
+    TrayPopupIconSize,
+    TrayPopupFrost,
+    TrayPopupTintOpacity,
+    TrayPopupRadius,
+    CapsCustom,
+    CapsCenterMin,
+    CapsCenterMax,
+    CapsSideMin,
+    CapsSideMax,
+    CapsScroll,
+    CapsLoop,
+    CapsSnap,
+    CapsEdgeFade,
+    CapsIndicator,
+    CapsEdgePan,
+    CapsWheelPriority,
+    CapsGap,
+    CapsPad,
+    CapsCenterLock,
+    CapsDimInactive,
+    CapsTaper,
+    CapsLeftAlign,
+    CapsCenterAlign,
+    CapsRightAlign,
     WidgetMenu(Kind, u32),
     WidgetOptSeg(Kind, u8),
     WidgetOptToggle(Kind, u8),
@@ -612,6 +667,8 @@ fn range(id: Id) -> Option<Range> {
         Id::GlassHoverLift => r(0.5, 2.0, 0.05, 2),
         Id::GlassTintOpacity => pct(0.0, 0.85, 0.02),
         Id::GlassGradientAngle => r(-180.0, 180.0, 5.0, 0),
+        Id::GlassGradScaleX | Id::GlassGradScaleY => r(0.5, 6.0, 0.1, 1),
+        Id::GlassGradSpeed => r(0.2, 4.0, 0.1, 1),
         Id::GlassSaturation => r(0.5, 2.2, 0.05, 2),
         Id::GlassShadow => pct(0.0, 0.5, 0.02),
         Id::GlassSmoothK => r(0.0, 20.0, 1.0, 0),
@@ -625,6 +682,18 @@ fn range(id: Id) -> Option<Range> {
         Id::MonitorWarnThreshold(_) => r(0.0, 100.0, 5.0, 0),
         Id::ClipsMaxItems => r(10.0, 100.0, 5.0, 0),
         Id::FilesMaxItems(_) => r(5.0, 30.0, 1.0, 0),
+        Id::TrayBarIconSize => r(12.0, 28.0, 1.0, 0),
+        Id::TrayPopupIconSize => r(14.0, 32.0, 1.0, 0),
+        Id::TrayPopupFrost => r(0.0, 5.0, 0.1, 1),
+        Id::TrayPopupTintOpacity => pct(0.0, 0.85, 0.05),
+        Id::TrayPopupRadius => r(4.0, 24.0, 1.0, 0),
+        Id::CapsCenterMin => r(0.0, 1000.0, 20.0, 0),
+        Id::CapsCenterMax => r(0.0, 1400.0, 20.0, 0),
+        Id::CapsSideMin => r(0.0, 600.0, 10.0, 0),
+        Id::CapsSideMax => r(0.0, 600.0, 10.0, 0),
+        Id::CapsGap => r(2.0, 48.0, 1.0, 0),
+        Id::CapsPad => r(2.0, 28.0, 1.0, 0),
+        Id::BarWidth | Id::CustomDockWidth(_) => r(0.0, 1800.0, 20.0, 0),
         Id::TextShadowOpacity => pct(0.0, 1.0, 0.05),
         Id::TextShadowX | Id::TextShadowY => r(-4.0, 4.0, 0.5, 1),
         Id::TextShadowSoftness => r(0.0, 2.0, 0.2, 1),
@@ -660,6 +729,45 @@ fn set_slider(id: Id, v: f32) {
             o.max_items = v.round() as usize;
             c.set_opt(Kind::Clipboard.id(), &o);
         }),
+        Id::TrayBarIconSize | Id::TrayPopupIconSize | Id::TrayPopupFrost | Id::TrayPopupTintOpacity | Id::TrayPopupRadius => {
+            app::update_config(move |c| {
+                let mut o = c.opt::<crate::widgets::tray::Opts>(Kind::Tray.id());
+                match id {
+                    Id::TrayBarIconSize => o.bar_icon_size = v,
+                    Id::TrayPopupIconSize => o.popup_icon_size = v,
+                    Id::TrayPopupFrost => o.popup_frost = v,
+                    Id::TrayPopupTintOpacity => o.popup_tint_opacity = v,
+                    Id::TrayPopupRadius => o.popup_radius = v,
+                    _ => {}
+                }
+                c.set_opt(Kind::Tray.id(), &o);
+                crate::dock::panel::refresh();
+            });
+        }
+        Id::CapsCenterMin => app::update_config(move |c| {
+            c.capsules.min_center_width = (v >= 80.0).then_some(v);
+        }),
+        Id::CapsCenterMax => app::update_config(move |c| {
+            c.capsules.max_center_width = (v >= 200.0).then_some(v);
+        }),
+        Id::CapsSideMin => app::update_config(move |c| {
+            c.capsules.min_side_width = (v >= 60.0).then_some(v);
+            c.capsules.min_left_width = None;
+            c.capsules.min_right_width = None;
+        }),
+        Id::CapsSideMax => app::update_config(move |c| {
+            c.capsules.max_side_width = (v >= 100.0).then_some(v);
+            c.capsules.max_left_width = None;
+            c.capsules.max_right_width = None;
+        }),
+        Id::CapsGap => app::update_config(move |c| c.capsules.capsule_gap = Some(v)),
+        Id::CapsPad => app::update_config(move |c| c.capsules.capsule_pad = Some(v)),
+        Id::BarWidth => app::update_config(move |c| c.bar_width = (v >= 160.0).then_some(v)),
+        Id::CustomDockWidth(idx) => app::update_config(move |c| {
+            if let Some(cd) = c.custom_docks.get_mut(idx) {
+                cd.width = (v >= 80.0).then_some(v);
+            }
+        }),
         Id::TextShadowOpacity => app::update_config(move |c| c.text_shadow.opacity = v),
         Id::TextShadowX => app::update_config(move |c| c.text_shadow.offset_x = v),
         Id::TextShadowY => app::update_config(move |c| c.text_shadow.offset_y = v),
@@ -678,6 +786,9 @@ fn set_slider(id: Id, v: f32) {
                     Id::GlassHoverLift => c.glass.hover_lift = Some(v),
                     Id::GlassTintOpacity => c.glass.tint_opacity = Some(v),
                     Id::GlassGradientAngle => c.glass.tint_gradient_angle = Some(v),
+                    Id::GlassGradScaleX => c.glass.gradient_scale_x = Some(v),
+                    Id::GlassGradScaleY => c.glass.gradient_scale_y = Some(v),
+                    Id::GlassGradSpeed => c.glass.gradient_speed = Some(v),
                     Id::GlassSaturation => c.glass.saturation = Some(v),
                     Id::GlassShadow => c.glass.shadow = Some(v),
                     Id::GlassSmoothK => c.glass.smooth_k = Some(v),
@@ -765,6 +876,12 @@ fn apply_widget_seg(c: &mut Config, k: Kind, slot: u8, i: usize) {
             o.middle_click = [MiddleAction::NewInstance, MiddleAction::CloseWindow][i.min(1)];
             c.set_opt(k.id(), &o);
         }
+        (Kind::Apps, 3) => {
+            use crate::widgets::apps::{AppSort, Opts};
+            let mut o: Opts = c.opt(k.id());
+            o.sort = [AppSort::Default, AppSort::Name, AppSort::Color, AppSort::RunningFirst, AppSort::Recent][i.min(4)];
+            c.set_opt(k.id(), &o);
+        }
         (Kind::NowPlaying, 0) => {
             use crate::widgets::media::{MediaLayout, Opts};
             let mut o: Opts = c.opt(k.id());
@@ -785,6 +902,11 @@ fn apply_widget_seg(c: &mut Config, k: Kind, slot: u8, i: usize) {
         (Kind::Volume, 0) => {
             let mut o: crate::widgets::volume::Opts = c.opt(k.id());
             o.wheel_step = [1, 2, 5, 10][i.min(3)];
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::Volume, 1) => {
+            let mut o: crate::widgets::volume::Opts = c.opt(k.id());
+            o.vertical_bar = i == 1;
             c.set_opt(k.id(), &o);
         }
         (Kind::Brightness, 0) => {
@@ -847,6 +969,11 @@ fn apply_widget_toggle(c: &mut Config, k: Kind, slot: u8) {
             o.hover_preview = !o.hover_preview;
             c.set_opt(k.id(), &o);
         }
+        (Kind::Apps, 3) => {
+            let mut o: crate::widgets::apps::Opts = c.opt(k.id());
+            o.keep_pinned_first = !o.keep_pinned_first;
+            c.set_opt(k.id(), &o);
+        }
         (Kind::NowPlaying, 0) => {
             let mut o: crate::widgets::media::Opts = c.opt(k.id());
             o.show_controls = !o.show_controls;
@@ -875,6 +1002,11 @@ fn apply_widget_toggle(c: &mut Config, k: Kind, slot: u8) {
         (Kind::Volume, 1) => {
             let mut o: crate::widgets::volume::Opts = c.opt(k.id());
             o.middle_mute = !o.middle_mute;
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::Volume, 2) => {
+            let mut o: crate::widgets::volume::Opts = c.opt(k.id());
+            o.show_bar = !o.show_bar;
             c.set_opt(k.id(), &o);
         }
         (Kind::Brightness, 0) => {
@@ -983,6 +1115,30 @@ fn apply_widget_toggle(c: &mut Config, k: Kind, slot: u8) {
             let mut o: crate::widgets::tray::Opts = c.opt(Kind::Tray.id());
             o.compact = !o.compact;
             c.set_opt(Kind::Tray.id(), &o);
+            crate::dock::panel::refresh();
+        }
+        (Kind::Tray | Kind::TrayPins, 3) => {
+            let mut o: crate::widgets::tray::Opts = c.opt(Kind::Tray.id());
+            o.custom_style = !o.custom_style;
+            c.set_opt(Kind::Tray.id(), &o);
+            crate::dock::panel::refresh();
+        }
+        (Kind::Tray | Kind::TrayPins, 4) => {
+            let mut o: crate::widgets::tray::Opts = c.opt(Kind::Tray.id());
+            o.bar_pill = !o.bar_pill;
+            c.set_opt(Kind::Tray.id(), &o);
+        }
+        (Kind::Tray | Kind::TrayPins, 5) => {
+            let mut o: crate::widgets::tray::Opts = c.opt(Kind::Tray.id());
+            o.icon_tiles = !o.icon_tiles;
+            c.set_opt(Kind::Tray.id(), &o);
+            crate::dock::panel::refresh();
+        }
+        (Kind::Tray | Kind::TrayPins, 6) => {
+            let mut o: crate::widgets::tray::Opts = c.opt(Kind::Tray.id());
+            o.popup_glass = !o.popup_glass;
+            c.set_opt(Kind::Tray.id(), &o);
+            crate::dock::panel::refresh();
         }
         _ => {}
     }
@@ -1009,6 +1165,8 @@ enum Hit {
     Seg(Id, usize),
     Toggle(Id),
     Slider(Id),
+    /// Reset icon button beside a slider.
+    SliderReset(Id),
     /// A slider's value; double-click it to type one.
     Readout(Id),
     Button(Id),
@@ -1282,6 +1440,8 @@ struct CardDrag {
 
 /// How far the pointer moves before a press on a card becomes a drag, DIPs.
 const DRAG_SLOP: f32 = 6.0;
+/// How long a slider's pre-edit initial value is kept for quick reset before expiring.
+const SLIDER_INITIAL_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// Tells the docks where a dragged card is, or that its drag ended.
 fn drag_card(kind: Kind) {
@@ -1360,10 +1520,13 @@ pub struct Customize {
     scroll: ui::Scroll,
     /// Sliding highlights of the segmented controls (filled while drawing).
     segs: RefCell<Vec<(SegKey, ui::SegAnim)>>,
+    /// Animated state of the sliders (filled while drawing).
+    sliders: RefCell<Vec<(Id, ui::SliderAnim)>>,
     /// Time of the last animation frame while a highlight is moving.
     seg_frame: Option<Instant>,
     styles_visible: std::cell::Cell<bool>,
     style_hover: [f32; 4],
+    style_hover_moving: bool,
     style_epoch: Instant,
     diag: Rc<RefCell<String>>,
     widget_cat: usize,
@@ -1374,12 +1537,19 @@ pub struct Customize {
     readout_clicks: ui::DoubleClick<Id>,
     slider_clicks: ui::DoubleClick<Id>,
     slider_drag_start: Option<Pt>,
+    /// Unclamped normalised drag position for out-of-bounds rubber-banding.
+    slider_drag_raw: Option<(Id, f32)>,
+    /// Pending slider value while dragging, committed once on release to avoid saving every frame.
+    pending_slider: Option<(Id, f32)>,
+    /// Pre-edit slider values kept for a few minutes so reset can restore the previous value.
+    slider_initials: Vec<(Id, f32, Instant)>,
     last_hover_preset: Option<usize>,
     last_glass_preset: Option<GlassPreset>,
     card_drag: Option<CardDrag>,
     /// The button release that ends a card drag is not also a click.
     swallow_click: bool,
     modal: Option<Kind>,
+    modal_scroll: std::cell::Cell<f32>,
     win_size: (f32, f32),
     /// "Start with Windows" as last read from Windows.
     startup: bool,
@@ -1413,6 +1583,8 @@ pub struct Customize {
     search_focused: bool,
     /// Two-click confirmation timestamp for Factory reset.
     adv_reset_armed: Option<Instant>,
+    /// Active detected monitors (primary first), refreshed when building the Dock tab.
+    monitors: RefCell<Vec<crate::sys::MonitorDesc>>,
 }
 
 fn pos<T: PartialEq>(all: &[T], v: &T) -> Option<usize> {
@@ -1423,18 +1595,25 @@ pub(crate) fn zone_of(cfg: &Config, k: Kind) -> Option<usize> {
     [&cfg.left, &cfg.center, &cfg.right].iter().position(|z| z.iter().any(|id| id == k.id()))
 }
 
+pub(crate) fn on_any_dock(cfg: &Config, k: Kind) -> bool {
+    zone_of(cfg, k).is_some() || cfg.custom_docks.iter().any(|d| d.widgets.iter().any(|id| id == k.id()))
+}
+
 /// Adds `k` to the zone of the last right-click, unless it is on the dock already.
 pub(crate) fn add_widget(c: &mut Config, k: Kind) {
-    if zone_of(c, k).is_none() {
+    if !on_any_dock(c, k) {
         let z = ZONE.with(Cell::get);
         [&mut c.left, &mut c.center, &mut c.right][z].push(k.id().to_string());
     }
 }
 
-/// Takes `k` off the dock.
+/// Takes `k` off the dock (including any inline custom dock).
 pub(crate) fn remove_widget(c: &mut Config, k: Kind) {
     for z in [&mut c.left, &mut c.center, &mut c.right] {
         z.retain(|id| id != k.id());
+    }
+    for cd in &mut c.custom_docks {
+        cd.widgets.retain(|id| id != k.id());
     }
 }
 
@@ -1622,6 +1801,36 @@ fn mutate_glass(c: &mut Config, f: impl FnOnce(&mut Config)) {
     c.custom_glass = Some(c.glass.clone());
 }
 
+const TINT_SWATCHES: [u32; 8] = [0x101114, 0xffffff, 0x3ba7ff, 0x06b6d4, 0x8b5cf6, 0xec4899, 0x10b981, 0xf59e0b];
+
+fn set_tint_stop(c: &mut Config, stop: u8, val: Option<String>) {
+    let slot = match stop {
+        0 => &mut c.glass.tint_color,
+        1 => &mut c.glass.tint_color2,
+        2 => &mut c.glass.tint_color3,
+        _ => &mut c.glass.tint_color4,
+    };
+    *slot = val.clone();
+    if val.is_some() && c.glass.tint_opacity.is_none() {
+        c.glass.tint_opacity = Some(0.28);
+    }
+}
+
+fn apply_gradient_preset(c: &mut Config, idx: usize) {
+    let Some(p) = theme::GRADIENT_PRESETS.get(idx) else { return };
+    mutate_glass(c, |c| {
+        let opt = |s: &str| (!s.is_empty()).then(|| s.to_string());
+        c.glass.tint_color = opt(p.colors[0]);
+        c.glass.tint_color2 = opt(p.colors[1]);
+        c.glass.tint_color3 = opt(p.colors[2]);
+        c.glass.tint_color4 = opt(p.colors[3]);
+        c.glass.tint_gradient_angle = if p.id == "default" { None } else { Some(p.angle) };
+        c.glass.gradient_animated = p.animated;
+        c.glass.gradient_speed = if p.id == "default" { None } else { Some(p.speed) };
+        c.glass.tint_opacity = if p.id == "default" { None } else { Some(p.opacity) };
+    });
+}
+
 /// Segment width that fits the longest label.
 fn is_bar(id: Id) -> bool {
     matches!(
@@ -1728,6 +1937,11 @@ fn color_picker_rects(row: Rect) -> (Rect, Rect, Rect) {
 fn slider_rect(row: Rect) -> Rect {
     let rr = slider_readout_rect(row);
     Rect::new(rr.x - 166.0, row.cy() - 12.0, 160.0, 24.0)
+}
+
+fn slider_reset_rect(row: Rect) -> Rect {
+    let sr = slider_rect(row);
+    Rect::new(sr.x - 28.0, row.cy() - 12.0, 24.0, 24.0)
 }
 
 fn gallery_cols(row_w: f32) -> usize {
@@ -1976,7 +2190,7 @@ impl Customize {
             .into_iter()
             .filter(|&k| match cat {
                 WidgetCat::All => true,
-                WidgetCat::Active => zone_of(cfg, k).is_some(),
+                WidgetCat::Active => on_any_dock(cfg, k),
                 WidgetCat::Group(g) => k.group() == g,
             })
             .filter(|&k| {
@@ -2195,6 +2409,47 @@ impl Customize {
                 let bar = cfg.bar_height();
                 b.row(ROW_H, "Custom size", Some("Fine-tune the dock height"), Ctl::Slider { value: frac(Id::CustomSize, bar), readout: format!("{} px", bar.round() as i32) }, Some(Id::CustomSize));
                 b.end();
+
+                let g_caps = theme::resolve_glass(cfg.style, env.t.dark, Some(env.t.accent), &cfg.glass);
+                let caps_reason = (!g_caps.capsules).then_some("Requires Capsule grouping set to Separate");
+                let co = &cfg.capsules;
+                b.section("Separate capsules", Some("swap_horiz"));
+                b.card();
+                b.row_disabled(ROW_H, "Custom capsule layout & scroll", Some("Override max width, horizontal scrolling, and spacing for separate zone pills"), Ctl::Toggle(co.custom_caps), Some(Id::CapsCustom), caps_reason);
+                if co.custom_caps {
+                    let c_min = co.min_center_width.unwrap_or(0.0);
+                    let c_max = co.max_center_width.unwrap_or(0.0);
+                    let s_min = co.min_side_width.unwrap_or(0.0);
+                    let s_max = co.max_side_width.unwrap_or(0.0);
+                    let gap_v = co.capsule_gap.unwrap_or(crate::dock::GAP);
+                    let pad_v = co.capsule_pad.unwrap_or(crate::dock::PAD);
+                    let wheel_sel = match co.wheel_priority {
+                        crate::config::WheelMode::ScrollFirst => Some(0),
+                        crate::config::WheelMode::AppCycleFirst => Some(1),
+                    };
+                    let scroll_reason = caps_reason.or_else(|| (!co.scroll_enabled).then_some("Enable horizontal scrolling first"));
+                    b.row_disabled(ROW_H, "Center capsule min width", Some("0 = Auto (fit content); keeps a minimum pill width"), Ctl::Slider { value: frac(Id::CapsCenterMin, c_min), readout: if c_min < 80.0 { "Auto".into() } else { format!("{} px", c_min.round() as i32) } }, Some(Id::CapsCenterMin), caps_reason);
+                    b.row_disabled(ROW_H, "Center capsule max width", Some("0 = Auto (fit screen); excess items scroll horizontally"), Ctl::Slider { value: frac(Id::CapsCenterMax, c_max), readout: if c_max < 200.0 { "Auto".into() } else { format!("{} px", c_max.round() as i32) } }, Some(Id::CapsCenterMax), caps_reason);
+                    b.row_disabled(ROW_H, "Side capsules min width", Some("0 = Auto (fit content); applies to Left and Right pills"), Ctl::Slider { value: frac(Id::CapsSideMin, s_min), readout: if s_min < 60.0 { "Auto".into() } else { format!("{} px", s_min.round() as i32) } }, Some(Id::CapsSideMin), caps_reason);
+                    b.row_disabled(ROW_H, "Side capsules max width", Some("0 = Auto (1/3 screen); applies to Left and Right pills"), Ctl::Slider { value: frac(Id::CapsSideMax, s_max), readout: if s_max < 100.0 { "Auto".into() } else { format!("{} px", s_max.round() as i32) } }, Some(Id::CapsSideMax), caps_reason);
+                    b.row_disabled(ROW_H, "Horizontal wheel scroll", Some("Scroll overflowing capsules with the mouse wheel"), Ctl::Toggle(co.scroll_enabled), Some(Id::CapsScroll), caps_reason);
+                    b.row_disabled(ROW_H, "Seamless infinite loop", Some("Wrap smoothly from the last item back to the first"), Ctl::Toggle(co.scroll_loop), Some(Id::CapsLoop), scroll_reason);
+                    b.row_disabled(ROW_H, "Snap to icon", Some("Settle cleanly on the nearest slot boundary after scrolling"), Ctl::Toggle(co.scroll_snap), Some(Id::CapsSnap), scroll_reason);
+                    b.row_disabled(ROW_H, "Edge scroll arrows", Some("Reserve space on clipped edges for left/right scroll arrows"), Ctl::Toggle(co.scroll_edge_fade), Some(Id::CapsEdgeFade), scroll_reason);
+                    b.row_disabled(ROW_H, "Scroll bar pill", Some("Thin 2 px thumb along the edge of scrolled capsules"), Ctl::Toggle(co.scroll_indicator), Some(Id::CapsIndicator), scroll_reason);
+                    b.row_disabled(ROW_H, "Edge auto-pan on hover", Some("Gently pan when pointing near a clipped edge"), Ctl::Toggle(co.scroll_edge_pan), Some(Id::CapsEdgePan), scroll_reason);
+                    b.row_disabled(ROW_H, "Carousel edge taper", Some("Scale down icons near clipped edges for a wheel feel"), Ctl::Toggle(co.carousel_taper), Some(Id::CapsTaper), scroll_reason);
+                    b.row_disabled(ROW_H, "Wheel priority", Some("Shift+Wheel or tilt wheel always scrolls horizontally"), Ctl::Seg(vec!["Scroll first", "Cycle apps"], wheel_sel), Some(Id::CapsWheelPriority), scroll_reason);
+                    b.row_disabled(ROW_H, "Capsule gap", Some("Space between Left, Center, and Right pills"), Ctl::Slider { value: frac(Id::CapsGap, gap_v), readout: format!("{} px", gap_v.round() as i32) }, Some(Id::CapsGap), caps_reason);
+                    b.row_disabled(ROW_H, "Capsule inner padding", Some("Horizontal breathing room inside each capsule"), Ctl::Slider { value: frac(Id::CapsPad, pad_v), readout: format!("{} px", pad_v.round() as i32) }, Some(Id::CapsPad), caps_reason);
+                    b.row_disabled(ROW_H, "Lock center capsule", Some("Keep the Center capsule centered even when side pills differ"), Ctl::Toggle(co.center_lock), Some(Id::CapsCenterLock), caps_reason);
+                    b.row_disabled(ROW_H, "Dim inactive capsules", Some("Gently dim idle capsules while hovering one"), Ctl::Toggle(co.dim_inactive), Some(Id::CapsDimInactive), caps_reason);
+                    let align_opts = || vec!["Left", "Center", "Right", "Distributed"];
+                    b.row_disabled(ROW_H, "Left capsule align", Some("Where widgets anchor inside the Left capsule"), Ctl::Seg(align_opts(), Some(co.left_align.index())), Some(Id::CapsLeftAlign), caps_reason);
+                    b.row_disabled(ROW_H, "Center capsule align", Some("Where apps and widgets anchor inside the Center capsule"), Ctl::Seg(align_opts(), Some(co.center_align.index())), Some(Id::CapsCenterAlign), caps_reason);
+                    b.row_disabled(ROW_H, "Right capsule align", Some("Where widgets anchor inside the Right capsule"), Ctl::Seg(align_opts(), Some(co.right_align.index())), Some(Id::CapsRightAlign), caps_reason);
+                }
+                b.end();
             }
             Tab::Effects => {
                 if !self.win_motion {
@@ -2336,59 +2591,76 @@ impl Customize {
 
                 b.section("Tint & gradient", None);
                 b.card();
-                let grad_sel = match (cfg.glass.tint_color.as_deref(), cfg.glass.tint_color2.as_deref()) {
-                    (None | Some(""), None | Some("")) => Some(0),
-                    (Some("#0ea5e9"), Some("#6366f1")) => Some(1),
-                    (Some("#f97316"), Some("#ec4899")) => Some(2),
-                    (Some("#10b981"), Some("#3b82f6")) => Some(3),
-                    (Some("#8b5cf6"), Some("#ec4899")) => Some(4),
-                    _ => None,
-                };
-                b.row_disabled(ROW_H, "Gradient presets", Some("Quick solid or two-tone glass tints"), Ctl::Seg(vec!["Default", "Ocean", "Sunset", "Aurora", "Berry"], grad_sel), Some(Id::GlassGradientPreset), glass_reason);
-                let tint_sel = match cfg.glass.tint_color.as_deref() {
-                    None | Some("") => Some(0),
-                    Some("dark") => Some(1),
-                    Some("light") => Some(2),
-                    Some("accent") => Some(3),
-                    _ => None,
-                };
-                b.row_disabled(ROW_H, "Primary tint", None, Ctl::Seg(vec!["Auto", "Dark", "Light", "Accent"], tint_sel), Some(Id::GlassTintColor), glass_reason);
-                let tint_swatches = [0x101114, 0xffffff, 0x3ba7ff, 0x06b6d4, 0x8b5cf6, 0xec4899, 0x10b981, 0xf59e0b];
-                let t1_sel = tint_swatches.iter().position(|&h| cfg.glass.tint_color.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&format!("#{h:06x}"))));
-                b.row_disabled(68.0, "Primary tint color", None, Ctl::Swatches(tint_swatches.iter().map(|&h| C::rgb(h)).collect(), t1_sel), Some(Id::GlassTintSwatch), glass_reason);
-                if glass_reason.is_none() && self.color_picker == Some(ColorTarget::GlassTint) {
-                    let (h, s, v) = self.picker_hsv
-                        .filter(|p| p.0 == ColorTarget::GlassTint)
-                        .map(|p| (p.1, p.2, p.3))
-                        .unwrap_or_else(|| crate::dock::pulse::color::to_hsv(ColorTarget::GlassTint.read(cfg)));
-                    let preview = crate::dock::pulse::color::from_hsv(h, s, v);
-                    b.row(156.0, "", None, Ctl::ColorPicker { h, s, v, hex: pulse_page::hex_of(preview) }, Some(Id::PickerSv(ColorTarget::GlassTint)));
+                let preset_idx = theme::GRADIENT_PRESETS.iter().position(|p| {
+                    let eq = |a: Option<&str>, b: &str| match (a, b) {
+                        (None | Some(""), "") => true,
+                        (Some(x), y) if !y.is_empty() => x.eq_ignore_ascii_case(y),
+                        _ => false,
+                    };
+                    eq(cfg.glass.tint_color.as_deref(), p.colors[0])
+                        && eq(cfg.glass.tint_color2.as_deref(), p.colors[1])
+                        && eq(cfg.glass.tint_color3.as_deref(), p.colors[2])
+                        && eq(cfg.glass.tint_color4.as_deref(), p.colors[3])
+                });
+                let row1_labels: Vec<&str> = theme::GRADIENT_PRESETS[..5].iter().map(|p| p.name).collect();
+                let row2_labels: Vec<&str> = theme::GRADIENT_PRESETS[5..].iter().map(|p| p.name).collect();
+                b.row(ROW_H, "Color & gradient presets", Some("Includes animated wave palettes from TakoGrabber"), Ctl::Seg(row1_labels, preset_idx.filter(|&i| i < 5)), Some(Id::GlassGradientPreset));
+                b.row(ROW_H, "More presets", None, Ctl::Seg(row2_labels, preset_idx.and_then(|i| i.checked_sub(5))), Some(Id::GlassGradientPreset2));
+                b.row(ROW_H, "Animated gradient", Some("Smooth flowing wave motion across the dock colors"), Ctl::Toggle(cfg.glass.gradient_animated), Some(Id::GlassGradAnim));
+                let grad_speed = cfg.glass.gradient_speed.unwrap_or(1.0);
+                let anim_reason = (!cfg.glass.gradient_animated).then_some("Turn on Animated gradient first");
+                b.row_disabled(ROW_H, "Animation speed", None, Ctl::Slider { value: frac(Id::GlassGradSpeed, grad_speed), readout: format!("{:.1}x", grad_speed) }, Some(Id::GlassGradSpeed), anim_reason);
+
+                let stops: [(&str, &str, Option<&str>, Id, Id, ColorTarget, &str); 4] = [
+                    ("Primary tint", "Auto", cfg.glass.tint_color.as_deref(), Id::GlassTintColor, Id::GlassTintSwatch, ColorTarget::GlassTint, "Primary tint color"),
+                    ("Gradient color 2", "Off", cfg.glass.tint_color2.as_deref(), Id::GlassTintColor2, Id::GlassTint2Swatch, ColorTarget::GlassTint2, "Gradient color 2 swatch"),
+                    ("Gradient color 3", "Off", cfg.glass.tint_color3.as_deref(), Id::GlassTintColor3, Id::GlassTint3Swatch, ColorTarget::GlassTint3, "Gradient color 3 swatch"),
+                    ("Gradient color 4", "Off", cfg.glass.tint_color4.as_deref(), Id::GlassTintColor4, Id::GlassTint4Swatch, ColorTarget::GlassTint4, "Gradient color 4 swatch"),
+                ];
+                for (label, off_lbl, val, seg_id, sw_id, target, sw_label) in stops {
+                    let seg_sel = match val {
+                        None | Some("") => Some(0),
+                        Some("dark") => Some(1),
+                        Some("light") => Some(2),
+                        Some("accent") => Some(3),
+                        _ => None,
+                    };
+                    b.row(ROW_H, label, None, Ctl::Seg(vec![off_lbl, "Dark", "Light", "Accent"], seg_sel), Some(seg_id));
+                    let sw_sel = TINT_SWATCHES.iter().position(|&h| val.is_some_and(|s| s.eq_ignore_ascii_case(&format!("#{h:06x}"))));
+                    b.row(68.0, sw_label, None, Ctl::Swatches(TINT_SWATCHES.iter().map(|&h| C::rgb(h)).collect(), sw_sel), Some(sw_id));
+                    if self.color_picker == Some(target) {
+                        let (h, s, v) = self.picker_hsv
+                            .filter(|p| p.0 == target)
+                            .map(|p| (p.1, p.2, p.3))
+                            .unwrap_or_else(|| crate::dock::pulse::color::to_hsv(target.read(cfg)));
+                        let preview = crate::dock::pulse::color::from_hsv(h, s, v);
+                        b.row(156.0, "", None, Ctl::ColorPicker { h, s, v, hex: pulse_page::hex_of(preview) }, Some(Id::PickerSv(target)));
+                    }
                 }
-                let tint2_sel = match cfg.glass.tint_color2.as_deref() {
-                    None | Some("") => Some(0),
-                    Some("dark") => Some(1),
-                    Some("light") => Some(2),
-                    Some("accent") => Some(3),
-                    _ => None,
-                };
-                b.row_disabled(ROW_H, "Gradient color 2", Some("Blends across the dock with Primary tint"), Ctl::Seg(vec!["Off", "Dark", "Light", "Accent"], tint2_sel), Some(Id::GlassTintColor2), glass_reason);
-                let t2_sel = tint_swatches.iter().position(|&h| cfg.glass.tint_color2.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&format!("#{h:06x}"))));
-                b.row_disabled(68.0, "Gradient color 2 swatch", None, Ctl::Swatches(tint_swatches.iter().map(|&h| C::rgb(h)).collect(), t2_sel), Some(Id::GlassTint2Swatch), glass_reason);
-                if glass_reason.is_none() && self.color_picker == Some(ColorTarget::GlassTint2) {
-                    let (h, s, v) = self.picker_hsv
-                        .filter(|p| p.0 == ColorTarget::GlassTint2)
-                        .map(|p| (p.1, p.2, p.3))
-                        .unwrap_or_else(|| crate::dock::pulse::color::to_hsv(ColorTarget::GlassTint2.read(cfg)));
-                    let preview = crate::dock::pulse::color::from_hsv(h, s, v);
-                    b.row(156.0, "", None, Ctl::ColorPicker { h, s, v, hex: pulse_page::hex_of(preview) }, Some(Id::PickerSv(ColorTarget::GlassTint2)));
-                }
+                let grad_disabled = cfg.glass.tint_color2.as_deref().unwrap_or("").is_empty().then_some("Pick a Gradient color 2 first");
                 b.row_disabled(
                     ROW_H,
                     "Gradient angle",
                     None,
                     Ctl::Slider { value: frac(Id::GlassGradientAngle, g.grad_angle), readout: format!("{}°", g.grad_angle.round() as i32) },
                     Some(Id::GlassGradientAngle),
-                    glass_reason.or_else(|| cfg.glass.tint_color2.as_deref().unwrap_or("").is_empty().then_some("Pick a Gradient color 2 first")),
+                    grad_disabled,
+                );
+                b.row_disabled(
+                    ROW_H,
+                    "Gradient X spread",
+                    Some("Higher values tighten horizontal color bands across the dock"),
+                    Ctl::Slider { value: frac(Id::GlassGradScaleX, g.grad_scale[0]), readout: format!("{:.1}x", g.grad_scale[0]) },
+                    Some(Id::GlassGradScaleX),
+                    grad_disabled,
+                );
+                b.row_disabled(
+                    ROW_H,
+                    "Gradient Y spread",
+                    Some("Higher values tighten vertical color bands and ripples"),
+                    Ctl::Slider { value: frac(Id::GlassGradScaleY, g.grad_scale[1]), readout: format!("{:.1}x", g.grad_scale[1]) },
+                    Some(Id::GlassGradScaleY),
+                    grad_disabled,
                 );
                 b.row_disabled(ROW_H, "Tint opacity", Some("How much tint blends over the backdrop"), Ctl::Slider { value: frac(Id::GlassTintOpacity, g.tint.a), readout: format!("{}%", (g.tint.a * 100.0).round() as i32) }, Some(Id::GlassTintOpacity), glass_reason);
                 b.row_disabled(ROW_H, "Backdrop vibrancy", Some("Saturation of light passing through"), Ctl::Slider { value: frac(Id::GlassSaturation, g.saturation), readout: format!("{:.2}", g.saturation) }, Some(Id::GlassSaturation), glass_reason);
@@ -2419,6 +2691,13 @@ impl Customize {
                 };
                 b.row(ROW_H, "Behavior", Some(hint), Ctl::Seg(vec!["Reserve", "Auto-hide", "Floating"], mode), Some(Id::Mode));
                 b.row(ROW_H, "Open Start at the dock", Some("Start and Search open beside the dock's Start button"), Ctl::Toggle(cfg.start_at_dock), Some(Id::StartAtDock));
+                b.row(ROW_H, "Drag edges to resize", Some("Drag left/right edges of capsules or bars; double-click an edge to reset"), Ctl::Toggle(cfg.drag_resize), Some(Id::DragResize));
+                let resize_reason = (!cfg.drag_resize).then_some("Turn on 'Drag edges to resize' first");
+                b.row_disabled(ROW_H, "Sync drag resize across monitors", Some("On = resizing updates all monitors; Off = each monitor keeps its own sizes"), Ctl::Toggle(cfg.drag_resize_sync), Some(Id::DragResizeSync), resize_reason);
+                let g_bar = theme::resolve_glass(cfg.style, env.t.dark, Some(env.t.accent), &cfg.glass);
+                let bw_reason = (g_bar.capsules || cfg.mode != DockMode::Floating).then_some("Requires Floating mode with a unified bar");
+                let bw = cfg.bar_width.unwrap_or(0.0);
+                b.row_disabled(ROW_H, "Floating bar width", Some("0 = Auto (fit content); or drag the bar's edges"), Ctl::Slider { value: frac(Id::BarWidth, bw), readout: if bw < 160.0 { "Auto".into() } else { format!("{} px", bw.round() as i32) } }, Some(Id::BarWidth), bw_reason);
                 if let Some(note) = taskbar_mismatch(self.windows_edge, cfg.edge) {
                     b.row(ROW_H, "Match the Windows taskbar", Some(note), Ctl::Button { label: "Open settings", icon: "open_in_new", danger: false }, Some(Id::TaskbarSettings));
                 }
@@ -2429,55 +2708,68 @@ impl Customize {
                 let multi_reason = (!cfg.all_monitors).then_some("Turn on 'Dock on every monitor' first");
                 b.row_disabled(ROW_H, "Other monitors show apps only", None, Ctl::Toggle(cfg.secondary_minimal), Some(Id::SecondaryMinimal), multi_reason);
                 b.row_disabled(ROW_H, "Apps: only windows on that monitor", None, Ctl::Toggle(cfg.apps_per_monitor), Some(Id::AppsPerMonitor), multi_reason);
+                b.row_disabled(ROW_H, "Pinned apps on main monitor only", Some("Secondary monitors show running apps without pinned icons"), Ctl::Toggle(cfg.pinned_primary_only), Some(Id::PinnedPrimaryOnly), multi_reason);
                 b.end();
+                let monitors = crate::sys::monitor_descs();
+                *self.monitors.borrow_mut() = monitors.clone();
+                let secondary: Vec<(usize, &crate::sys::MonitorDesc)> = monitors.iter().enumerate().filter(|(_, m)| !m.primary).collect();
+                if secondary.is_empty() {
+                    b.y += 12.0;
+                    b.card();
+                    b.row(ROW_H, "Other monitors", Some("Connect another display to choose which docks or side docks appear on it"), Ctl::Detail("None detected".into()), None);
+                    b.end();
+                } else {
+                    for (idx, m) in secondary {
+                        b.y += 12.0;
+                        b.card();
+                        let mo = cfg.monitor_opts(&m.device);
+                        b.row_disabled(ROW_H, m.label(), Some("Show dock on this monitor"), Ctl::Toggle(mo.enabled), Some(Id::MonitorEnabled(idx)), multi_reason);
+                        if mo.enabled {
+                            b.row_disabled(ROW_H, "Left side dock", Some("Show Left zone / side capsule on this monitor"), Ctl::Toggle(mo.show_left), Some(Id::MonitorLeft(idx)), multi_reason);
+                            b.row_disabled(ROW_H, "Center dock", Some("Show Center zone / capsule on this monitor"), Ctl::Toggle(mo.show_center), Some(Id::MonitorCenter(idx)), multi_reason);
+                            b.row_disabled(ROW_H, "Right side dock", Some("Show Right zone / side capsule on this monitor"), Ctl::Toggle(mo.show_right), Some(Id::MonitorRight(idx)), multi_reason);
+                        }
+                        b.end();
+                    }
+                }
                 b.section("Profiles", None);
                 b.card();
                 b.row(ROW_H, "Active profile", None, Ctl::Seg(vec!["Default", "Work", "Gaming", "Minimal"], pos(&PROFILES, &cfg.profile)), Some(Id::Profile));
                 b.row(ROW_H, "Gaming on fullscreen", Some("Switch automatically while a fullscreen app runs"), Ctl::Toggle(cfg.auto_profile_fullscreen), Some(Id::AutoProfileFs));
                 b.row(ROW_H, "Minimal on battery saver", Some("Switch automatically when Windows Battery Saver is on"), Ctl::Toggle(cfg.auto_profile_battery), Some(Id::AutoProfileBat));
                 b.end();
+                b.section("Custom docks", None);
+                b.card();
+                b.row(ROW_H, "Create custom dock", Some("Add an inline dock beside your center dock (centered together by average)"), Ctl::Button { label: "New custom dock", icon: "add", danger: false }, Some(Id::CustomDockAdd));
+                b.end();
+                for (ci, cd) in cfg.custom_docks.iter().enumerate() {
+                    b.y += 12.0;
+                    b.card();
+                    b.row(ROW_H, cd.name.clone(), Some("Enable or disable this inline custom dock"), Ctl::Toggle(cd.enabled), Some(Id::CustomDockEnabled(ci)));
+                    b.row(ROW_H, "Placement", Some("Which side of the main center dock this pill sits on"), Ctl::Seg(vec!["Left of center", "Right of center"], Some(usize::from(cd.placement == crate::config::InlineSide::Right))), Some(Id::CustomDockPlacement(ci)));
+                    b.row(ROW_H, "Content align", Some("Where widgets anchor when this dock has extra width"), Ctl::Seg(vec!["Left", "Center", "Right", "Distributed"], Some(cd.align.index())), Some(Id::CustomDockAlign(ci)));
+                    b.row(ROW_H, "Monitors", Some("Show beside the main monitor center dock only, or on every monitor"), Ctl::Seg(vec!["Main only", "All monitors"], Some(usize::from(!cd.main_only))), Some(Id::CustomDockMonitors(ci)));
+                    let cw = cd.width.unwrap_or(0.0);
+                    b.row(ROW_H, "Width", Some("0 = Auto; or drag the dock's left/right edges on screen"), Ctl::Slider { value: frac(Id::CustomDockWidth(ci), cw), readout: if cw < 80.0 { "Auto".into() } else { format!("{} px", cw.round() as i32) } }, Some(Id::CustomDockWidth(ci)));
+                    b.row(ROW_H, "Scroll on overflow", Some("Allow horizontal scrolling when widgets exceed width"), Ctl::Toggle(cd.scroll_on_overflow), Some(Id::CustomDockScroll(ci)));
+                    b.row(ROW_H, "Remove dock", None, Ctl::Button { label: "Delete", icon: "delete", danger: true }, Some(Id::CustomDockDelete(ci)));
+                    b.end();
+                }
             }
             Tab::Options => {
-                b.section("Clock", Some("schedule"));
-                b.card();
-                b.row(ROW_H, "Style", None, Ctl::Seg(vec!["Digital", "Flip", "Analog", "Minimal"], pos(&CLOCKS, &cfg.clock_style)), Some(Id::ClockStyle));
-                b.row_disabled(
-                    ROW_H,
-                    "24-hour time",
-                    None,
-                    Ctl::Toggle(cfg.clock_24h),
-                    Some(Id::Clock24),
-                    (cfg.clock_style == ClockStyle::Analog).then_some("Analog clock has no AM/PM indicator"),
-                );
-                b.row_disabled(
-                    ROW_H,
-                    "Show seconds",
-                    None,
-                    Ctl::Toggle(cfg.clock_seconds),
-                    Some(Id::ClockSeconds),
-                    (cfg.clock_style == ClockStyle::Flip).then_some("Flip clock shows hours and minutes only"),
-                );
-                if zone_of(cfg, Kind::Clock).is_some() {
-                    use crate::widgets::calendar::{CalendarCfg, DateDisplay};
-                    let cal: CalendarCfg = cfg.opt(Kind::Clock.id());
-                    let dd = match cal.show_date { DateDisplay::Off => 0, DateDisplay::Short => 1, DateDisplay::WeekdayDate => 2 };
-                    b.row(ROW_H, "Show date", None, Ctl::Seg(vec!["Off", "Short", "Weekday"], Some(dd)), Some(Id::WidgetOptSeg(Kind::Clock, 0)));
-                    b.row(ROW_H, "Show week numbers", None, Ctl::Toggle(cal.week_numbers), Some(Id::WidgetOptToggle(Kind::Clock, 0)));
-                    b.row(ROW_H, "Week starts on Sunday", None, Ctl::Toggle(cal.week_start_sunday), Some(Id::WidgetOptToggle(Kind::Clock, 1)));
+                enum OptionSection {
+                    Clock,
+                    Battery,
+                    Extras,
+                    Widget(Kind),
                 }
-                b.end();
-                b.section("Battery", Some("battery_full"));
-                b.card();
-                b.row(ROW_H, "Style", None, Ctl::Seg(vec!["Battery", "Ring", "Core", "Dots", "Gauge"], pos(&BATTERIES, &cfg.battery_style)), Some(Id::BatteryStyle));
-                b.end();
-                b.section("Extras", Some("tune"));
-                b.card();
-                b.row(ROW_H, "Focus mode", Some("Hide distractions and tint glass during Pomodoro focus"), Ctl::Toggle(cfg.focus_mode), Some(Id::FocusMode));
-                b.row(ROW_H, "Desktop peek on hover", Some("Hover Show desktop to peek at the desktop"), Ctl::Toggle(cfg.desktop_peek), Some(Id::DesktopPeek));
-                b.row(ROW_H, "App badges and progress", Some("Show unread counts and progress bars on app icons"), Ctl::Toggle(cfg.app_badges), Some(Id::AppBadges));
-                b.end();
+                let mut sections: Vec<(&'static str, OptionSection)> = vec![
+                    ("Clock", OptionSection::Clock),
+                    ("Battery", OptionSection::Battery),
+                    ("Extras", OptionSection::Extras),
+                ];
                 let mut seen: Vec<Kind> = Vec::new();
-                for id in cfg.left.iter().chain(&cfg.center).chain(&cfg.right) {
+                for id in cfg.left.iter().chain(&cfg.center).chain(&cfg.right).chain(cfg.custom_docks.iter().flat_map(|d| d.widgets.iter())) {
                     let Some(k) = Kind::from_id(id) else { continue };
                     if matches!(k, Kind::Clock | Kind::Battery) || !widget_has_settings(k) {
                         continue;
@@ -2488,10 +2780,63 @@ impl Customize {
                         continue;
                     }
                     seen.push(canonical);
-                    b.section(canonical.name(), Some(widget_icon(canonical)));
-                    b.card();
-                    Self::append_widget_settings(&mut b, canonical, env);
-                    b.end();
+                    sections.push((canonical.name(), OptionSection::Widget(canonical)));
+                }
+                sections.sort_by_key(|(name, _)| name.to_ascii_lowercase());
+
+                for (title, sec) in sections {
+                    match sec {
+                        OptionSection::Clock => {
+                            b.section(title, Some("schedule"));
+                            b.card();
+                            b.row(ROW_H, "Style", None, Ctl::Seg(vec!["Digital", "Flip", "Analog", "Minimal"], pos(&CLOCKS, &cfg.clock_style)), Some(Id::ClockStyle));
+                            b.row_disabled(
+                                ROW_H,
+                                "24-hour time",
+                                None,
+                                Ctl::Toggle(cfg.clock_24h),
+                                Some(Id::Clock24),
+                                (cfg.clock_style == ClockStyle::Analog).then_some("Analog clock has no AM/PM indicator"),
+                            );
+                            b.row_disabled(
+                                ROW_H,
+                                "Show seconds",
+                                None,
+                                Ctl::Toggle(cfg.clock_seconds),
+                                Some(Id::ClockSeconds),
+                                (cfg.clock_style == ClockStyle::Flip).then_some("Flip clock shows hours and minutes only"),
+                            );
+                            if zone_of(cfg, Kind::Clock).is_some() {
+                                use crate::widgets::calendar::{CalendarCfg, DateDisplay};
+                                let cal: CalendarCfg = cfg.opt(Kind::Clock.id());
+                                let dd = match cal.show_date { DateDisplay::Off => 0, DateDisplay::Short => 1, DateDisplay::WeekdayDate => 2 };
+                                b.row(ROW_H, "Show date", None, Ctl::Seg(vec!["Off", "Short", "Weekday"], Some(dd)), Some(Id::WidgetOptSeg(Kind::Clock, 0)));
+                                b.row(ROW_H, "Show week numbers", None, Ctl::Toggle(cal.week_numbers), Some(Id::WidgetOptToggle(Kind::Clock, 0)));
+                                b.row(ROW_H, "Week starts on Sunday", None, Ctl::Toggle(cal.week_start_sunday), Some(Id::WidgetOptToggle(Kind::Clock, 1)));
+                            }
+                            b.end();
+                        }
+                        OptionSection::Battery => {
+                            b.section(title, Some("battery_full"));
+                            b.card();
+                            b.row(ROW_H, "Style", None, Ctl::Seg(vec!["Battery", "Ring", "Core", "Dots", "Gauge"], pos(&BATTERIES, &cfg.battery_style)), Some(Id::BatteryStyle));
+                            b.end();
+                        }
+                        OptionSection::Extras => {
+                            b.section(title, Some("tune"));
+                            b.card();
+                            b.row(ROW_H, "Focus mode", Some("Hide distractions and tint glass during Pomodoro focus"), Ctl::Toggle(cfg.focus_mode), Some(Id::FocusMode));
+                            b.row(ROW_H, "Desktop peek on hover", Some("Hover Show desktop to peek at the desktop"), Ctl::Toggle(cfg.desktop_peek), Some(Id::DesktopPeek));
+                            b.row(ROW_H, "App badges and progress", Some("Show unread counts and progress bars on app icons"), Ctl::Toggle(cfg.app_badges), Some(Id::AppBadges));
+                            b.end();
+                        }
+                        OptionSection::Widget(canonical) => {
+                            b.section(title, Some(widget_icon(canonical)));
+                            b.card();
+                            Self::append_widget_settings(&mut b, canonical, env);
+                            b.end();
+                        }
+                    }
                 }
             }
             Tab::Bar => bar_rows(&mut b, cfg),
@@ -2771,8 +3116,9 @@ impl Customize {
             let Item::WidgetRow { r: row, cols, cards } = it else { return None };
             cards.into_iter().enumerate().find_map(|(ci, k)| {
                 let card = card_rect(row, cols, ci);
-                        let button = (widget_has_settings(k) && card_settings_rect(card, zone_of(env.cfg, k).is_some()).contains(p))
-                            || (zone_of(env.cfg, k).is_some() && (card_remove_rect(card).contains(p) || card_zone_rect(card).contains(p)));
+                        let on = on_any_dock(env.cfg, k);
+                        let button = (widget_has_settings(k) && card_settings_rect(card, on).contains(p))
+                            || (on && (card_remove_rect(card).contains(p) || card_zone_rect(card).contains(p)));
                         (card.contains(p) && !button).then_some(k)
             })
         })
@@ -2799,11 +3145,16 @@ impl Customize {
         let frac = |v: f32, min: f32, max: f32| ((v - min) / (max - min)).clamp(0.0, 1.0);
         match k {
             Kind::Apps => {
-                use crate::widgets::apps::{IndicatorStyle, LabelMode, MiddleAction, Opts};
+                use crate::widgets::apps::{AppSort, IndicatorStyle, LabelMode, MiddleAction, Opts};
                 let o: Opts = cfg.opt(k.id());
                 let ind = match o.indicator { IndicatorStyle::Dot => 0, IndicatorStyle::Pill => 1, IndicatorStyle::Glow => 2, IndicatorStyle::None => 3 };
                 let lbl = match o.labels { LabelMode::Never => 0, LabelMode::Active => 1, LabelMode::All => 2 };
                 let mid = match o.middle_click { MiddleAction::NewInstance => 0, MiddleAction::CloseWindow => 1 };
+                let sort = match o.sort { AppSort::Default => 0, AppSort::Name => 1, AppSort::Color => 2, AppSort::RunningFirst => 3, AppSort::Recent => 4 };
+                b.row(ROW_H, "Sort apps", Some("Order dock app icons automatically"), Ctl::Seg(vec!["Default", "Name", "Color", "Running", "Recent"], Some(sort)), Some(Id::WidgetOptSeg(k, 3)));
+                if o.sort != AppSort::Default {
+                    b.row(ROW_H, "Keep pinned apps first", Some("Sort within pinned and running groups separately"), Ctl::Toggle(o.keep_pinned_first), Some(Id::WidgetOptToggle(k, 3)));
+                }
                 b.row(ROW_H, "Running indicator", None, Ctl::Seg(vec!["Dot", "Pill", "Glow", "None"], Some(ind)), Some(Id::WidgetOptSeg(k, 0)));
                 b.row(ROW_H, "Window labels", None, Ctl::Seg(vec!["Never", "Active", "All"], Some(lbl)), Some(Id::WidgetOptSeg(k, 1)));
                 b.row(ROW_H, "Middle-click", None, Ctl::Seg(vec!["New app", "Close"], Some(mid)), Some(Id::WidgetOptSeg(k, 2)));
@@ -2837,7 +3188,10 @@ impl Customize {
             Kind::Volume => {
                 let o: crate::widgets::volume::Opts = cfg.opt(k.id());
                 let st = [1u32, 2, 5, 10].iter().position(|&x| x == o.wheel_step);
+                let dir = Some(usize::from(o.vertical_bar));
                 b.row(ROW_H, "Show percentage", None, Ctl::Toggle(o.show_percent), Some(Id::WidgetOptToggle(k, 0)));
+                b.row(ROW_H, "Show level bar", Some("Display the volume bar beside the speaker icon"), Ctl::Toggle(o.show_bar), Some(Id::WidgetOptToggle(k, 2)));
+                b.row_disabled(ROW_H, "Level bar", Some("Orientation of the volume bar beside the icon"), Ctl::Seg(vec!["Horizontal", "Vertical"], dir), Some(Id::WidgetOptSeg(k, 1)), (!o.show_bar).then_some("Enable level bar first"));
                 b.row(ROW_H, "Wheel step", None, Ctl::Seg(vec!["1%", "2%", "5%", "10%"], st), Some(Id::WidgetOptSeg(k, 0)));
                 b.row(ROW_H, "Middle-click mutes", None, Ctl::Toggle(o.middle_mute), Some(Id::WidgetOptToggle(k, 1)));
             }
@@ -2978,6 +3332,29 @@ impl Customize {
                 b.row(ROW_H, "Intercept tray icons", Some("Capture Windows notification icons into the dock"), Ctl::Toggle(!o.no_intercept), Some(Id::WidgetOptToggle(k, 0)));
                 b.row(ROW_H, "Show pin indicators", Some("Accent dot or bar under pinned icons in the popup"), Ctl::Toggle(o.show_pin_dots), Some(Id::WidgetOptToggle(k, 1)));
                 b.row(ROW_H, "Compact icon spacing", Some("Tighter padding in the tray bar, pins, and popup"), Ctl::Toggle(o.compact), Some(Id::WidgetOptToggle(k, 2)));
+                b.row(ROW_H, "Custom tray styling", Some("Override default tray bar, pins, and popup appearance"), Ctl::Toggle(o.custom_style), Some(Id::WidgetOptToggle(k, 3)));
+                if o.custom_style {
+                    let bar_px = o.clamped_bar_icon_size();
+                    let pop_px = o.clamped_popup_icon_size();
+                    let frost = o.clamped_popup_frost();
+                    let tint = o.clamped_popup_tint_opacity();
+                    let rad = o.clamped_popup_radius();
+                    let glass_reason = if !cfg.panel_glass {
+                        Some("Dock panel glass is off")
+                    } else if !o.popup_glass {
+                        Some("Popup glass is off")
+                    } else {
+                        None
+                    };
+                    b.row(ROW_H, "Bar icon size", Some("Icon size in the tray bar and pins"), Ctl::Slider { value: frac(bar_px, 12.0, 28.0), readout: format!("{} px", bar_px.round() as i32) }, Some(Id::TrayBarIconSize));
+                    b.row(ROW_H, "Popup icon size", Some("Icon size inside the tray popup grid"), Ctl::Slider { value: frac(pop_px, 14.0, 32.0), readout: format!("{} px", pop_px.round() as i32) }, Some(Id::TrayPopupIconSize));
+                    b.row(ROW_H, "Tray bar backdrop", Some("Subtle rounded pill behind tray icons on the dock"), Ctl::Toggle(o.bar_pill), Some(Id::WidgetOptToggle(k, 4)));
+                    b.row(ROW_H, "Icon background tiles", Some("Subtle rounded tile behind each popup icon"), Ctl::Toggle(o.icon_tiles), Some(Id::WidgetOptToggle(k, 5)));
+                    b.row(ROW_H, "Popup glass", Some("Use glass or live glass backdrop on the tray popup"), Ctl::Toggle(o.popup_glass), Some(Id::WidgetOptToggle(k, 6)));
+                    b.row_disabled(ROW_H, "Popup frosting", Some("Backdrop blur strength on the tray popup"), Ctl::Slider { value: frac(frost, 0.0, 5.0), readout: format!("{:.1}", frost) }, Some(Id::TrayPopupFrost), glass_reason);
+                    b.row_disabled(ROW_H, "Popup tint opacity", Some("Surface tint strength over the frosted backdrop"), Ctl::Slider { value: frac(tint, 0.0, 0.85), readout: format!("{}%", (tint * 100.0).round() as i32) }, Some(Id::TrayPopupTintOpacity), glass_reason);
+                    b.row(ROW_H, "Popup corner radius", Some("Roundness of the tray popup window"), Ctl::Slider { value: frac(rad, 4.0, 24.0), readout: format!("{} px", rad.round() as i32) }, Some(Id::TrayPopupRadius));
+                }
             }
             _ => {
                 for item in crate::widgets::create(k).menu(env) {
@@ -2998,9 +3375,13 @@ impl Customize {
         Self::append_widget_settings(&mut b, k, env);
         b.end();
         let mh = (header_h + b.height() + pad).min(r.h - 48.0);
+        let view_h = (mh - header_h - pad).max(0.0);
+        let max_scroll = (b.height() - view_h).max(0.0);
+        let scroll = self.modal_scroll.get().clamp(0.0, max_scroll);
+        self.modal_scroll.set(scroll);
         let card = Rect::new(r.x + (r.w - mw) / 2.0, r.y + (r.h - mh) / 2.0, mw, mh);
         let dx = card.x + pad;
-        let dy = card.y + header_h;
+        let dy = card.y + header_h - scroll;
         for it in &mut b.items {
             match it {
                 Item::Card { r: cr } | Item::Divider { r: cr } | Item::Row { r: cr, .. } => {
@@ -3077,6 +3458,7 @@ impl Customize {
                             Ctl::Seg(labels, _) => ui::segmented_hit(seg_rect(row, &labels, row.right() - 16.0, env), labels.len(), p).map(|i| Hit::Seg(id, i)),
                             Ctl::Toggle(_) | Ctl::Dropdown { .. } => Some(Hit::Toggle(id)),
                             Ctl::Slider { .. } if slider_readout_rect(row).contains(p) => Some(Hit::Readout(id)),
+                            Ctl::Slider { .. } if slider_reset_rect(row).contains(p) => Some(Hit::SliderReset(id)),
                             Ctl::Slider { .. } => slider_rect(row).contains(p).then_some(Hit::Slider(id)),
                             Ctl::Button { label, .. } => button_rect(row, label, env).contains(p).then_some(Hit::Button(id)),
                             Ctl::Chips(..) | Ctl::Swatches(..) | Ctl::ColorPicker { .. } | Ctl::NameField | Ctl::Detail(_) => None,
@@ -3128,7 +3510,7 @@ impl Customize {
                         if !card.contains(p) {
                             return None;
                         }
-                        let on_dock = zone_of(env.cfg, k).is_some();
+                        let on_dock = on_any_dock(env.cfg, k);
                         if widget_has_settings(k) && card_settings_rect(card, on_dock).contains(p) {
                             return Some(Hit::WidgetSettings(k));
                         }
@@ -3161,6 +3543,7 @@ impl Customize {
                         Ctl::Seg(labels, _) => ui::segmented_hit(seg_rect(row, &labels, row.right() - 16.0, env), labels.len(), p).map(|i| Hit::Seg(id, i)),
                         Ctl::Toggle(_) | Ctl::Dropdown { .. } => Some(Hit::Toggle(id)),
                         Ctl::Slider { .. } if slider_readout_rect(row).contains(p) => Some(Hit::Readout(id)),
+                        Ctl::Slider { .. } if slider_reset_rect(row).contains(p) => Some(Hit::SliderReset(id)),
                         Ctl::Slider { .. } => slider_rect(row).contains(p).then_some(Hit::Slider(id)),
                         Ctl::Button { label, .. } => button_rect(row, label, env).contains(p).then_some(Hit::Button(id)),
                         Ctl::ColorPicker { .. } => {
@@ -3286,6 +3669,7 @@ impl Customize {
             }
             Hit::ModalClose | Hit::ModalBackdrop => {
                 self.modal = None;
+                self.modal_scroll.set(0.0);
                 sync_tray_modal_open(None);
                 self.dragging = None;
                 self.edit = None;
@@ -3317,12 +3701,15 @@ impl Customize {
             }
             Hit::Style(i) => {
                 self.last_glass_preset = None;
-                app::update_config(move |c| c.style = STYLES[i].0);
+                app::update_config(move |c| {
+                    c.style = STYLES[i].0;
+                    c.text_shadow.enabled = c.style == Style::LiquidGlass;
+                });
             }
             Hit::Seg(id, i) if ColorTarget::from_swatch_id(id).is_some_and(|t| {
                 let n = match t {
                     ColorTarget::Pulse(_) => 12,
-                    ColorTarget::DockText | ColorTarget::TextShadow | ColorTarget::GlassTint | ColorTarget::GlassTint2 => 8,
+                    ColorTarget::DockText | ColorTarget::TextShadow | ColorTarget::GlassTint | ColorTarget::GlassTint2 | ColorTarget::GlassTint3 | ColorTarget::GlassTint4 => 8,
                 };
                 i == n
             }) => {
@@ -3393,6 +3780,21 @@ impl Customize {
                     c.mode = MODES[i];
                     c.minimal = false;
                 }
+                Id::CustomDockPlacement(idx) => {
+                    if let Some(cd) = c.custom_docks.get_mut(idx) {
+                        cd.placement = if i == 0 { crate::config::InlineSide::Left } else { crate::config::InlineSide::Right };
+                    }
+                }
+                Id::CustomDockAlign(idx) => {
+                    if let Some(cd) = c.custom_docks.get_mut(idx) {
+                        cd.align = crate::config::ContentAlign::from_index(i);
+                    }
+                }
+                Id::CustomDockMonitors(idx) => {
+                    if let Some(cd) = c.custom_docks.get_mut(idx) {
+                        cd.main_only = i == 0;
+                    }
+                }
                 Id::Shape => set_shape(c, SHAPES[i]),
                 Id::Profile => c.profile = PROFILES[i],
                 Id::Renderer => {
@@ -3424,67 +3826,32 @@ impl Customize {
                     }
                 }
                 Id::GlassPreset => apply_glass_preset(c, GLASS_PRESETS[i]),
-                Id::GlassGradientPreset => mutate_glass(c, |c| match i {
-                    0 => {
-                        c.glass.tint_color = None;
-                        c.glass.tint_color2 = None;
-                    }
-                    1 => {
-                        c.glass.tint_color = Some("#0ea5e9".into());
-                        c.glass.tint_color2 = Some("#6366f1".into());
-                        c.glass.tint_opacity = Some(c.glass.tint_opacity.unwrap_or(0.28).max(0.22));
-                    }
-                    2 => {
-                        c.glass.tint_color = Some("#f97316".into());
-                        c.glass.tint_color2 = Some("#ec4899".into());
-                        c.glass.tint_opacity = Some(c.glass.tint_opacity.unwrap_or(0.28).max(0.22));
-                    }
-                    3 => {
-                        c.glass.tint_color = Some("#10b981".into());
-                        c.glass.tint_color2 = Some("#3b82f6".into());
-                        c.glass.tint_opacity = Some(c.glass.tint_opacity.unwrap_or(0.28).max(0.22));
-                    }
-                    4 => {
-                        c.glass.tint_color = Some("#8b5cf6".into());
-                        c.glass.tint_color2 = Some("#ec4899".into());
-                        c.glass.tint_opacity = Some(c.glass.tint_opacity.unwrap_or(0.28).max(0.22));
-                    }
-                    _ => {}
-                }),
-                Id::GlassTintColor => mutate_glass(c, |c| {
-                    c.glass.tint_color = match i {
-                        0 => None,
+                Id::GlassGradientPreset => apply_gradient_preset(c, i),
+                Id::GlassGradientPreset2 => apply_gradient_preset(c, 5 + i),
+                Id::GlassTintColor | Id::GlassTintColor2 | Id::GlassTintColor3 | Id::GlassTintColor4 => mutate_glass(c, |c| {
+                    let stop = match id {
+                        Id::GlassTintColor => 0,
+                        Id::GlassTintColor2 => 1,
+                        Id::GlassTintColor3 => 2,
+                        _ => 3,
+                    };
+                    let val = match i {
                         1 => Some("dark".into()),
                         2 => Some("light".into()),
                         3 => Some("accent".into()),
                         _ => None,
                     };
+                    set_tint_stop(c, stop, val);
                 }),
-                Id::GlassTintSwatch => mutate_glass(c, |c| {
-                    let tint_swatches = [0x101114, 0xffffff, 0x3ba7ff, 0x06b6d4, 0x8b5cf6, 0xec4899, 0x10b981, 0xf59e0b];
-                    if let Some(&hex) = tint_swatches.get(i) {
-                        c.glass.tint_color = Some(format!("#{hex:06x}"));
-                        if c.glass.tint_opacity.is_none() {
-                            c.glass.tint_opacity = Some(0.24);
-                        }
-                    }
-                }),
-                Id::GlassTintColor2 => mutate_glass(c, |c| {
-                    c.glass.tint_color2 = match i {
-                        0 => None,
-                        1 => Some("dark".into()),
-                        2 => Some("light".into()),
-                        3 => Some("accent".into()),
-                        _ => None,
+                Id::GlassTintSwatch | Id::GlassTint2Swatch | Id::GlassTint3Swatch | Id::GlassTint4Swatch => mutate_glass(c, |c| {
+                    let stop = match id {
+                        Id::GlassTintSwatch => 0,
+                        Id::GlassTint2Swatch => 1,
+                        Id::GlassTint3Swatch => 2,
+                        _ => 3,
                     };
-                }),
-                Id::GlassTint2Swatch => mutate_glass(c, |c| {
-                    let tint_swatches = [0x101114, 0xffffff, 0x3ba7ff, 0x06b6d4, 0x8b5cf6, 0xec4899, 0x10b981, 0xf59e0b];
-                    if let Some(&hex) = tint_swatches.get(i) {
-                        c.glass.tint_color2 = Some(format!("#{hex:06x}"));
-                        if c.glass.tint_opacity.is_none() {
-                            c.glass.tint_opacity = Some(0.24);
-                        }
+                    if let Some(&hex) = TINT_SWATCHES.get(i) {
+                        set_tint_stop(c, stop, Some(format!("#{hex:06x}")));
                     }
                 }),
                 Id::GlassCapsules => mutate_glass(c, |c| {
@@ -3495,6 +3862,10 @@ impl Customize {
                         _ => None,
                     };
                 }),
+                Id::CapsWheelPriority => c.capsules.wheel_priority = if i == 0 { crate::config::WheelMode::ScrollFirst } else { crate::config::WheelMode::AppCycleFirst },
+                Id::CapsLeftAlign => c.capsules.left_align = crate::config::ContentAlign::from_index(i),
+                Id::CapsCenterAlign => c.capsules.center_align = crate::config::ContentAlign::from_index(i),
+                Id::CapsRightAlign => c.capsules.right_align = crate::config::ContentAlign::from_index(i),
                 Id::ClockStyle => c.clock_style = CLOCKS[i],
                 Id::BatteryStyle => c.battery_style = BATTERIES[i],
                 Id::UpdateMode => c.update_mode = i.min(crate::update::MODE_LABELS.len() - 1),
@@ -3579,7 +3950,14 @@ impl Customize {
                 crate::set_trace(!crate::trace());
                 return Reply::Redraw;
             }
-            Hit::Toggle(id) => app::update_config(move |c| match id {
+            Hit::Toggle(id) => {
+                let mon_dev = match id {
+                    Id::MonitorEnabled(idx) | Id::MonitorLeft(idx) | Id::MonitorCenter(idx) | Id::MonitorRight(idx) => {
+                        self.monitors.borrow().get(idx).map(|m| m.device.clone())
+                    }
+                    _ => None,
+                };
+                app::update_config(move |c| match id {
                 Id::Guard => c.guard = !c.guard,
                 Id::BgScreenTime => c.background_screen_time = !c.background_screen_time,
                 Id::BgClipboard => c.background_clipboard = !c.background_clipboard,
@@ -3607,6 +3985,33 @@ impl Customize {
                 Id::AllMonitors => c.all_monitors = !c.all_monitors,
                 Id::SecondaryMinimal => c.secondary_minimal = !c.secondary_minimal,
                 Id::AppsPerMonitor => c.apps_per_monitor = !c.apps_per_monitor,
+                Id::PinnedPrimaryOnly => c.pinned_primary_only = !c.pinned_primary_only,
+                Id::DragResize => c.drag_resize = !c.drag_resize,
+                Id::DragResizeSync => c.drag_resize_sync = !c.drag_resize_sync,
+                Id::GlassGradAnim => mutate_glass(c, |c| c.glass.gradient_animated = !c.glass.gradient_animated),
+                Id::CustomDockEnabled(idx) => {
+                    if let Some(cd) = c.custom_docks.get_mut(idx) {
+                        cd.enabled = !cd.enabled;
+                    }
+                }
+                Id::CustomDockScroll(idx) => {
+                    if let Some(cd) = c.custom_docks.get_mut(idx) {
+                        cd.scroll_on_overflow = !cd.scroll_on_overflow;
+                    }
+                }
+                Id::MonitorEnabled(_) | Id::MonitorLeft(_) | Id::MonitorCenter(_) | Id::MonitorRight(_) => {
+                    if let Some(dev) = mon_dev {
+                        let mut mo = c.monitor_opts(&dev);
+                        match id {
+                            Id::MonitorEnabled(_) => mo.enabled = !mo.enabled,
+                            Id::MonitorLeft(_) => mo.show_left = !mo.show_left,
+                            Id::MonitorCenter(_) => mo.show_center = !mo.show_center,
+                            Id::MonitorRight(_) => mo.show_right = !mo.show_right,
+                            _ => {}
+                        }
+                        c.set_monitor_opts(dev, mo);
+                    }
+                }
                 Id::PanelGlass => c.panel_glass = !c.panel_glass,
                 Id::Clock24 => c.clock_24h = !c.clock_24h,
                 Id::ClockSeconds => c.clock_seconds = !c.clock_seconds,
@@ -3615,21 +4020,60 @@ impl Customize {
                 Id::AppBadges => c.app_badges = !c.app_badges,
                 Id::TextShadowEnabled => c.text_shadow.enabled = !c.text_shadow.enabled,
                 Id::TextShadowIcons => c.text_shadow.icons = !c.text_shadow.icons,
+                Id::CapsCustom => c.capsules.custom_caps = !c.capsules.custom_caps,
+                Id::CapsScroll => c.capsules.scroll_enabled = !c.capsules.scroll_enabled,
+                Id::CapsLoop => c.capsules.scroll_loop = !c.capsules.scroll_loop,
+                Id::CapsSnap => c.capsules.scroll_snap = !c.capsules.scroll_snap,
+                Id::CapsEdgeFade => c.capsules.scroll_edge_fade = !c.capsules.scroll_edge_fade,
+                Id::CapsIndicator => c.capsules.scroll_indicator = !c.capsules.scroll_indicator,
+                Id::CapsEdgePan => c.capsules.scroll_edge_pan = !c.capsules.scroll_edge_pan,
+                Id::CapsCenterLock => c.capsules.center_lock = !c.capsules.center_lock,
+                Id::CapsDimInactive => c.capsules.dim_inactive = !c.capsules.dim_inactive,
+                Id::CapsTaper => c.capsules.carousel_taper = !c.capsules.carousel_taper,
                 _ => {}
-            }),
+            });
+            }
             // `click` handles readouts, which need a double-click.
             Hit::Slider(_) | Hit::Readout(_) => return Reply::None,
+            Hit::SliderReset(id) => {
+                self.pending_slider = None;
+                self.slider_drag_raw = None;
+                self.reset_slider(id, env);
+                return Reply::Redraw;
+            }
             Hit::Zone(k, z) => app::update_config(move |c| {
                 if zone_of(c, k) == Some(z) {
                     return;
                 }
-                for zone in [&mut c.left, &mut c.center, &mut c.right] {
-                    zone.retain(|id| id != k.id());
-                }
-                [&mut c.left, &mut c.center, &mut c.right][z].push(k.id().to_string());
+                super::dnd::move_widget(c, k, z, None);
             }),
             // Customize stays open: its note goes once the two taskbars agree.
             Hit::Button(Id::TaskbarSettings) => app::defer(|| crate::sys::open("ms-settings:taskbar")),
+            Hit::Button(Id::CustomDockAdd) => {
+                app::update_config(|c| {
+                    let n = c.custom_docks.len() + 1;
+                    let mut id = format!("custom-{n}");
+                    let mut k = n;
+                    while c.custom_docks.iter().any(|d| d.id == id) {
+                        k += 1;
+                        id = format!("custom-{k}");
+                    }
+                    c.custom_docks.push(crate::config::CustomDockCfg {
+                        id,
+                        name: format!("Custom Dock {n}"),
+                        ..Default::default()
+                    });
+                });
+                return Reply::Redraw;
+            }
+            Hit::Button(Id::CustomDockDelete(idx)) => {
+                app::update_config(move |c| {
+                    if idx < c.custom_docks.len() {
+                        c.custom_docks.remove(idx);
+                    }
+                });
+                return Reply::Redraw;
+            }
             Hit::Button(Id::SupportEmail) => app::defer(|| crate::sys::open("mailto:support@cafetako.com")),
             Hit::Button(Id::SupportCoffee) => app::defer(|| crate::sys::open("https://buymeacoffee.com/cafetako")),
             Hit::Button(Id::AdvRebuildGpu) => app::defer(app::recover_gpu),
@@ -3876,6 +4320,25 @@ impl Customize {
         Some(segs[i].1.pill())
     }
 
+    /// Animated visual state for a slider, creating or updating its spring entry.
+    fn slider_state(&self, id: Option<Id>, value: f32, hovered: bool, active: bool) -> ui::SliderState {
+        let Some(id) = id else {
+            return ui::SliderState::at(value);
+        };
+        let mut sliders = self.sliders.borrow_mut();
+        let animated = crate::sys::animations_enabled();
+        if let Some((_, anim)) = sliders.iter_mut().find(|(k, _)| *k == id) {
+            anim.aim(value, hovered, active, animated);
+            anim.state()
+        } else {
+            let mut anim = ui::SliderAnim::new(value);
+            anim.aim(value, hovered, active, animated);
+            let state = anim.state();
+            sliders.push((id, anim));
+            state
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_row(&self, cv: &mut Canvas, row: Rect, label: &str, hint: Option<&str>, ctl: &Ctl, id: Option<Id>, disabled: bool, env: &Env) {
         let t = env.t;
@@ -3889,7 +4352,7 @@ impl Customize {
         let reserve = match ctl {
             Ctl::Seg(labels, _) => row.right() - seg_rect(row, labels, row.right() - 16.0, env).x,
             Ctl::Button { label, .. } => row.right() - button_rect(row, label, env).x,
-            Ctl::Slider { .. } => row.right() - slider_rect(row).x,
+            Ctl::Slider { .. } => row.right() - slider_reset_rect(row).x,
             Ctl::Toggle(_) => 68.0,
             Ctl::Chips(..) | Ctl::Swatches(..) | Ctl::ColorPicker { .. } => 0.0,
             Ctl::NameField => 316.0,
@@ -4033,7 +4496,36 @@ impl Customize {
                 cv.icon(if *open { "expand_less" } else { "expand_more" }, field.right() - 16.0, field.cy(), 18.0, t.text2, false);
             }
             Ctl::Slider { value, readout } => {
-                ui::slider(cv, slider_rect(row), *value, None, env);
+                let reset_r = slider_reset_rect(row);
+                let reset_hovered = !disabled && id.is_some_and(|id| self.hover == Some(Hit::SliderReset(id)));
+                if reset_hovered {
+                    cv.fill_rrect(reset_r, theme::RADIUS_SM, t.surface3);
+                }
+                cv.icon("restart_alt", reset_r.cx(), reset_r.cy(), 15.0, if reset_hovered { t.text } else { t.text3 }, false);
+                let hovered = !disabled && id.is_some_and(|id| self.hover == Some(Hit::Slider(id)));
+                let active = !disabled && id.is_some_and(|id| self.dragging == Some(id));
+                let pending = self.pending_slider.filter(|(k, _)| Some(*k) == id).and_then(|(k, v)| range(k).map(|rg| (rg, v)));
+                let base_val = pending.map_or(*value, |(rg, v)| rg.frac(v));
+                let draw_val = if active {
+                    self.slider_drag_raw.filter(|(k, _)| Some(*k) == id).map_or(base_val, |(_, raw)| raw)
+                } else {
+                    base_val
+                };
+                let state = self.slider_state(id, draw_val, hovered, active);
+                ui::slider_styled(cv, slider_rect(row), state, None, env);
+                let live_readout;
+                let shown_readout: &str = match pending {
+                    Some((rg, v)) => {
+                        let d = rg.decimals as usize;
+                        live_readout = if rg.percent {
+                            format!("{}%", (v * 100.0).round() as i32)
+                        } else {
+                            format!("{:.d$}", v)
+                        };
+                        &live_readout
+                    }
+                    None => readout,
+                };
                 let rr = slider_readout_rect(row);
                 let field = Rect::new(rr.x, rr.cy() - 13.0, rr.w, 26.0);
                 match editing {
@@ -4044,7 +4536,7 @@ impl Customize {
                             cv.fill_rrect(field, theme::RADIUS_SM, t.surface3);
                         }
                         let text = Rect { w: rr.w - 6.0, ..rr };
-                        cv.text_font(readout, text, Font::Mono, ui::SMALL + 0.5, 500, if hovered { t.text } else { t.text2 }, Align::Trailing);
+                        cv.text_font(shown_readout, text, Font::Mono, ui::SMALL + 0.5, 500, if hovered { t.text } else { t.text2 }, Align::Trailing);
                     }
                 }
             }
@@ -4129,7 +4621,7 @@ impl Customize {
     fn draw_styles(&self, cv: &Canvas, r: Rect, sel: Option<usize>, env: &Env) {
         self.styles_visible.set(true);
         let t = env.t;
-        let motion = crate::sys::animations_enabled();
+        let motion = self.win_motion;
         let phase = if motion { self.style_epoch.elapsed().as_secs_f32() } else { 0.0 };
         let app_colors = [t.accent, C::rgb(0x38bdf8), C::rgb(0xa78bfa), C::rgb(0x34d399)];
 
@@ -4300,7 +4792,7 @@ impl Customize {
     fn draw_widget_card(&self, cv: &Canvas, card: Rect, k: Kind, env: &Env) {
         let t = env.t;
         let zone = zone_of(env.cfg, k);
-        let on = zone.is_some();
+        let on = on_any_dock(env.cfg, k);
         let card_hover = self.hover == Some(Hit::Card(k));
         let bg = if !on && card_hover { t.surface3 } else { t.surface2 };
         cv.fill_rrect(card, theme::RADIUS_MD, bg);
@@ -4396,7 +4888,28 @@ impl Customize {
         self.slider_row_info(id, r, env).map(|(sr, _)| sr)
     }
 
+    fn prune_slider_initials(&mut self) {
+        self.slider_initials.retain(|(_, _, t)| t.elapsed() < SLIDER_INITIAL_TTL);
+    }
+
+    fn record_slider_initial(&mut self, id: Id, val: f32) {
+        self.prune_slider_initials();
+        if !self.slider_initials.iter().any(|(k, _, _)| *k == id) {
+            self.slider_initials.push((id, val, Instant::now()));
+        }
+    }
+
+    fn take_slider_initial(&mut self, id: Id) -> Option<f32> {
+        self.prune_slider_initials();
+        let idx = self.slider_initials.iter().position(|(k, _, _)| *k == id)?;
+        Some(self.slider_initials.swap_remove(idx).1)
+    }
+
     fn reset_slider(&mut self, id: Id, env: &Env) {
+        if let Some(init_val) = self.take_slider_initial(id) {
+            self.commit_slider_value(id, init_val);
+            return;
+        }
         if matches!(id, Id::PulseKnob(_) | Id::PulseHsv(..)) {
             pulse_page::reset_slider(&self.pulse, id, env.cfg);
             return;
@@ -4418,6 +4931,34 @@ impl Customize {
             return true;
         }
         false
+    }
+
+    fn commit_slider_value(&self, id: Id, val: f32) {
+        if let Id::MonitorWarnThreshold(k) = id {
+            app::update_config(move |c| {
+                let mut o = c.opt::<crate::widgets::monitors::Opts>(k.id());
+                o.warn_threshold = val;
+                c.set_opt(k.id(), &o);
+            });
+            return;
+        }
+        if let Id::FilesMaxItems(k) = id {
+            app::update_config(move |c| {
+                let mut o = c.opt::<crate::widgets::files::Opts>(k.id());
+                o.max_items = val.round() as usize;
+                c.set_opt(k.id(), &o);
+            });
+            return;
+        }
+        set_slider(id, val);
+    }
+
+    fn commit_slider(&mut self) -> bool {
+        let Some((id, val)) = self.pending_slider.take() else {
+            return false;
+        };
+        self.commit_slider_value(id, val);
+        true
     }
 
     fn apply_slider(&mut self, id: Id, at: Pt, r: Rect, env: &Env) -> Reply {
@@ -4447,39 +4988,32 @@ impl Customize {
             self.picker_dirty = true;
             return Reply::Redraw;
         }
-        let Some(sr) = self.slider_row_rect(id, r, env) else {
+        let Some((sr, cur_frac)) = self.slider_row_info(id, r, env) else {
             return Reply::None;
         };
         let Some(range) = range(id) else {
             return Reply::None;
         };
-        let raw = range.min + ui::slider_value(sr, at, false) * (range.max - range.min);
+        let cur_val = range.min + cur_frac * (range.max - range.min);
+        self.record_slider_initial(id, cur_val);
+        let raw_norm = ui::slider_raw_value(sr, at, false);
+        let prev_raw = self.slider_drag_raw;
+        let prev_pending = self.pending_slider;
+        self.slider_drag_raw = Some((id, raw_norm));
+        let raw = range.min + raw_norm.clamp(0.0, 1.0) * (range.max - range.min);
         let val = ((raw / range.step).round() * range.step).clamp(range.min, range.max);
-        if id == Id::CustomSize && env.cfg.custom_size == Some(val) {
-            return Reply::None;
-        }
-        if let Id::MonitorWarnThreshold(k) = id {
-            app::update_config(move |c| {
-                let mut o = c.opt::<crate::widgets::monitors::Opts>(k.id());
-                o.warn_threshold = val;
-                c.set_opt(k.id(), &o);
-            });
-            return Reply::Redraw;
-        }
-        if let Id::FilesMaxItems(k) = id {
-            app::update_config(move |c| {
-                let mut o = c.opt::<crate::widgets::files::Opts>(k.id());
-                o.max_items = val.round() as usize;
-                c.set_opt(k.id(), &o);
-            });
-            return Reply::Redraw;
-        }
-        set_slider(id, val);
-        Reply::Redraw
+        self.pending_slider = Some((id, val));
+        Reply::redraw(prev_raw != self.slider_drag_raw || prev_pending != self.pending_slider)
     }
 
     /// Opens the number editor over a slider's readout.
     fn start_edit(&mut self, id: Id, r: Rect, env: &Env) -> Reply {
+        if let Some((_, cur_frac)) = self.slider_row_info(id, r, env) {
+            if let Some(rg) = range(id) {
+                let cur_val = rg.min + cur_frac * (rg.max - rg.min);
+                self.record_slider_initial(id, cur_val);
+            }
+        }
         let readout = self.active_items(r, env).into_iter().find_map(|it| match it {
             Item::Row { ctl: Ctl::Slider { readout, .. }, id: Some(row_id), disabled: false, .. } if row_id == id => Some(readout),
             _ => None,
@@ -4622,6 +5156,8 @@ fn sample_dev_release() -> crate::update::Release {
         let cr = Self::modal_close_rect(card);
         ui::icon_button(cv, cr, "close", false, self.hover == Some(Hit::ModalClose), env);
 
+        let body = Rect::new(card.x + 12.0, card.y + 68.0, card.w - 24.0, (card.h - 68.0 - 20.0).max(0.0));
+        cv.clip(body);
         for it in &b.items {
             match it {
                 Item::Card { r: cr } => {
@@ -4635,6 +5171,7 @@ fn sample_dev_release() -> crate::update::Release {
                 _ => {}
             }
         }
+        cv.unclip();
     }
 
     /// Closes the number editor, keeping what was typed. True when it was open.
@@ -4643,7 +5180,7 @@ fn sample_dev_release() -> crate::update::Release {
             return false;
         };
         if let Some(v) = range(id).and_then(|range| range.typed(&edit)) {
-            set_slider(id, v);
+            self.commit_slider_value(id, v);
         }
         true
     }
@@ -4743,7 +5280,7 @@ impl Panel for Customize {
                     if let Some((label, id)) = action {
                         let btn_r = button_rect(*br, label, env);
                         let hovered = self.hover == Some(Hit::Button(*id));
-                        ui::button(cv, btn_r, label, Some("auto_awesome"), true, hovered, env);
+                        ui::button(cv, btn_r, label, Some("palette"), true, hovered, env);
                     }
                 }
                 Item::Card { r: cr } if cr.bottom() >= v.y && cr.y <= v.bottom() => {
@@ -4845,14 +5382,18 @@ impl Panel for Customize {
                 if self.slider_clicks.click(id) {
                     self.dragging = None;
                     self.slider_drag_start = None;
+                    self.slider_drag_raw = None;
+                    self.pending_slider = None;
                     self.reset_slider(id, env);
                     return Reply::Redraw;
                 }
-            } else {
-                self.slider_clicks.reset();
+                self.dragging = Some(id);
+                self.slider_drag_start = Some(at);
+                return Reply::None;
             }
+            self.slider_clicks.reset();
             self.dragging = Some(id);
-            self.slider_drag_start = Some(at);
+            self.slider_drag_start = None;
             return self.apply_slider(id, at, r, env);
         }
         if let Some(Hit::GlobalQuery) = self.hit(at, r, env) {
@@ -4893,10 +5434,18 @@ impl Panel for Customize {
             return Reply::redraw(started);
         }
         if let Some(id) = self.dragging {
-            if self.slider_drag_start.is_some_and(|s| (at.x - s.x).hypot(at.y - s.y) > 3.0) {
+            if let Some(s) = self.slider_drag_start {
+                if (at.x - s.x).hypot(at.y - s.y) <= 8.0 {
+                    return Reply::None;
+                }
+                self.slider_drag_start = None;
                 self.slider_clicks.reset();
             }
-            return self.apply_slider(id, at, r, env);
+            let reply = self.apply_slider(id, at, r, env);
+            if reply == Reply::None && self.slider_drag_raw.is_some_and(|(_, raw)| raw < 0.0 || raw > 1.0) {
+                return Reply::Redraw;
+            }
+            return reply;
         }
         if !self.scroll.drag(at) {
             return Reply::None;
@@ -4919,7 +5468,9 @@ impl Panel for Customize {
         if self.dragging.is_some() && !r.contains(at) {
             self.dragging = None;
             self.slider_drag_start = None;
-            return Reply::redraw(self.commit_picker() || self.scroll.release());
+            self.slider_drag_raw = None;
+            let committed = self.commit_slider() || self.commit_picker();
+            return Reply::redraw(committed || self.scroll.release());
         }
         Reply::redraw(self.scroll.release())
     }
@@ -4927,7 +5478,8 @@ impl Panel for Customize {
     fn cancel(&mut self, _env: &Env) -> Reply {
         self.dragging = None;
         self.slider_drag_start = None;
-        let committed = self.commit_picker();
+        self.slider_drag_raw = None;
+        let committed = self.commit_slider() || self.commit_picker();
         self.scroll.release();
         Reply::redraw(self.drop_card_drag() || committed)
     }
@@ -4941,6 +5493,8 @@ impl Panel for Customize {
     }
 
     fn closed(&mut self, _env: &Env) {
+        let _ = self.commit_slider();
+        let _ = self.commit_picker();
         sync_tray_modal_open(None);
         // The preview must not go on listening.
         self.pulse.stop();
@@ -4952,7 +5506,13 @@ impl Panel for Customize {
             return Reply::None;
         }
         self.slider_drag_start = None;
-        if self.dragging.take().is_some() || (btn == Btn::Left && self.scroll.take_dragged()) {
+        self.slider_drag_raw = None;
+        if self.dragging.take().is_some() {
+            let _ = self.commit_slider();
+            let _ = self.commit_picker();
+            return Reply::Redraw;
+        }
+        if btn == Btn::Left && self.scroll.take_dragged() {
             return Reply::redraw(self.commit_picker());
         }
         if btn != Btn::Left {
@@ -4978,7 +5538,15 @@ impl Panel for Customize {
     }
 
     fn wheel(&mut self, delta: f32, _at: Pt, r: Rect, env: &Env) -> Reply {
-        if self.modal.is_some() || self.update_modal.is_some() {
+        if let Some(k) = self.modal {
+            let (card, b) = self.build_modal(k, r, env);
+            let max_scroll = (b.height() - (card.h - 88.0).max(0.0)).max(0.0);
+            let cur = self.modal_scroll.get();
+            let to = (cur - delta * 36.0).clamp(0.0, max_scroll);
+            self.modal_scroll.set(to);
+            return Reply::redraw((to - cur).abs() > 0.01);
+        }
+        if self.update_modal.is_some() {
             return Reply::None;
         }
         // While the list is open the wheel is its own; the page stays put under it.
@@ -5004,9 +5572,14 @@ impl Panel for Customize {
             moved |= a.step(dt);
             sliding |= a.animating();
         }
-        let styles_active = self.styles_visible.get() && crate::sys::animations_enabled();
+        for (_, a) in self.sliders.get_mut() {
+            moved |= a.step(dt);
+            sliding |= a.animating();
+        }
+        let styles_active = self.styles_visible.get() && self.win_motion;
         let sel = STYLES.iter().position(|s| s.0 == env.cfg.style);
         let rate = (dt * 10.0).min(1.0);
+        let mut hover_moving = false;
         for (i, v) in self.style_hover.iter_mut().enumerate() {
             let target = if self.hover == Some(Hit::Style(i)) {
                 1.0
@@ -5019,11 +5592,13 @@ impl Panel for Customize {
             if delta.abs() > 0.001 {
                 *v += delta;
                 moved = true;
+                hover_moving = true;
             } else if (*v - target).abs() > 0.0001 {
                 *v = target;
                 moved = true;
             }
         }
+        self.style_hover_moving = hover_moving;
         self.seg_frame = (sliding || styles_active).then_some(now);
         scrolled || moved || styles_active
     }
@@ -5031,7 +5606,17 @@ impl Panel for Customize {
     fn animating(&self) -> bool {
         self.scroll.animating()
             || self.segs.borrow().iter().any(|s| s.1.animating())
-            || (self.styles_visible.get() && crate::sys::animations_enabled())
+            || self.sliders.borrow().iter().any(|s| s.1.animating())
+            || (self.styles_visible.get() && self.win_motion)
+    }
+
+    fn ambient_only(&self) -> bool {
+        self.styles_visible.get()
+            && self.win_motion
+            && !self.style_hover_moving
+            && !self.scroll.animating()
+            && !self.segs.borrow().iter().any(|s| s.1.animating())
+            && !self.sliders.borrow().iter().any(|s| s.1.animating())
     }
 
     fn key(&mut self, vk: u16, mods: Mods, env: &Env) -> Reply {
@@ -5212,9 +5797,11 @@ mod tests {
             hover: None,
             scroll: ui::Scroll::default(),
             segs: RefCell::default(),
+            sliders: RefCell::default(),
             seg_frame: None,
             styles_visible: std::cell::Cell::new(false),
             style_hover: [0.0; 4],
+            style_hover_moving: false,
             style_epoch: Instant::now(),
             diag: Rc::new(RefCell::new(String::new())),
             widget_cat: 0,
@@ -5224,11 +5811,15 @@ mod tests {
             readout_clicks: Default::default(),
             slider_clicks: Default::default(),
             slider_drag_start: None,
+            slider_drag_raw: None,
+            pending_slider: None,
+            slider_initials: Vec::new(),
             last_hover_preset: None,
             last_glass_preset: None,
             card_drag: None,
             swallow_click: false,
             modal: None,
+            modal_scroll: std::cell::Cell::new(0.0),
             win_size: (W, H),
             startup: false,
             outputs: Vec::new(),
@@ -5249,6 +5840,7 @@ mod tests {
             global_query: ui::TextField::new(false),
             search_focused: false,
             adv_reset_armed: None,
+            monitors: RefCell::new(Vec::new()),
         }
     }
 
@@ -5359,10 +5951,14 @@ mod tests {
 
     #[test]
     fn zone_lookup() {
-        let cfg = Config { left: vec![], center: vec!["clock".into()], right: vec!["tray".into()], ..Config::default() };
+        let mut cfg = Config { left: vec![], center: vec!["clock".into()], right: vec!["tray".into()], ..Config::default() };
         assert_eq!(zone_of(&cfg, Kind::Clock), Some(1));
         assert_eq!(zone_of(&cfg, Kind::Tray), Some(2));
         assert_eq!(zone_of(&cfg, Kind::Notes), None);
+        cfg.custom_docks.push(crate::config::CustomDockCfg { id: "c1".into(), widgets: vec!["notes".into()], ..Default::default() });
+        assert!(on_any_dock(&cfg, Kind::Notes));
+        remove_widget(&mut cfg, Kind::Notes);
+        assert!(!on_any_dock(&cfg, Kind::Notes));
     }
 
     #[test]
@@ -5520,7 +6116,8 @@ mod tests {
         let cfg = Config { style: Style::Black, ..Config::default() };
         assert!(row_disabled_state(&c, &cfg, Id::LiveMode));
         assert!(row_disabled_state(&c, &cfg, Id::GlassFrost));
-        assert!(row_disabled_state(&c, &cfg, Id::GlassTintColor));
+        assert!(row_disabled_state(&c, &cfg, Id::GlassSaturation));
+        assert!(!row_disabled_state(&c, &cfg, Id::GlassTintColor));
         assert!(!row_disabled_state(&c, &cfg, Id::GlassShadow));
 
         let tk = theme::resolve(cfg.style, cfg.theme, true, None, None);
@@ -5731,5 +6328,40 @@ mod tests {
         c.update_status.receive(crate::update::Status::Available(rel));
         assert!(c.update_modal.is_some());
         assert!(matches!(c.update_status, crate::update::Status::Available(_)));
+    }
+
+    #[test]
+    fn widget_options_sections_are_sorted_alphabetically() {
+        let cfg = Config::default();
+        let tk = theme::resolve(cfg.style, cfg.theme, true, None, None);
+        let env = Env {
+            t: &tk,
+            cfg: &cfg,
+            now: chrono::Local::now(),
+            hwnd: Default::default(),
+            scale: 1.0,
+            bar: cfg.bar_height(),
+            icon: cfg.icon_size(),
+            edge: cfg.edge,
+            monitor: Default::default(),
+            window: Default::default(),
+            primary: true,
+            multi: false,
+        };
+        let mut c = test_customize();
+        c.tab = Tab::Options;
+        let b = c.build(Rect::new(0.0, 0.0, W, H), &env);
+        let titles: Vec<&str> = b
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Section { title, .. } => Some(*title),
+                _ => None,
+            })
+            .collect();
+        assert!(!titles.is_empty());
+        let mut sorted = titles.clone();
+        sorted.sort_by_key(|s| s.to_ascii_lowercase());
+        assert_eq!(titles, sorted);
     }
 }

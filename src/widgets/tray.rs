@@ -16,6 +16,7 @@ use crate::config::Edge;
 use crate::dock::menu;
 use crate::dock::panel::{self, Panel, Reply};
 use crate::events::Event;
+use crate::theme;
 use crate::render::text::Align;
 use crate::render::{Canvas, Pt, Rect};
 use crate::shell::tray::{self, Click, IconId, TrayIcon};
@@ -53,6 +54,21 @@ fn default_cols() -> u8 {
 fn default_max_bar_pins() -> u8 {
     6
 }
+fn default_bar_icon_size() -> f32 {
+    16.0
+}
+fn default_popup_icon_size() -> f32 {
+    18.0
+}
+fn default_popup_frost() -> f32 {
+    3.5
+}
+fn default_popup_tint_opacity() -> f32 {
+    0.25
+}
+fn default_popup_radius() -> f32 {
+    theme::RADIUS
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -67,6 +83,22 @@ pub struct Opts {
     #[serde(default = "default_true")]
     pub show_pin_dots: bool,
     pub compact: bool,
+    /// Master switch: when true, the styling overrides below replace the default tray look.
+    pub custom_style: bool,
+    #[serde(default = "default_bar_icon_size")]
+    pub bar_icon_size: f32,
+    #[serde(default = "default_popup_icon_size")]
+    pub popup_icon_size: f32,
+    #[serde(default = "default_true")]
+    pub popup_glass: bool,
+    #[serde(default = "default_popup_frost")]
+    pub popup_frost: f32,
+    #[serde(default = "default_popup_tint_opacity")]
+    pub popup_tint_opacity: f32,
+    #[serde(default = "default_popup_radius")]
+    pub popup_radius: f32,
+    pub bar_pill: bool,
+    pub icon_tiles: bool,
 }
 
 impl Default for Opts {
@@ -78,6 +110,15 @@ impl Default for Opts {
             max_bar_pins: 6,
             show_pin_dots: true,
             compact: false,
+            custom_style: false,
+            bar_icon_size: default_bar_icon_size(),
+            popup_icon_size: default_popup_icon_size(),
+            popup_glass: true,
+            popup_frost: default_popup_frost(),
+            popup_tint_opacity: default_popup_tint_opacity(),
+            popup_radius: default_popup_radius(),
+            bar_pill: false,
+            icon_tiles: false,
         }
     }
 }
@@ -89,6 +130,26 @@ impl Opts {
 
     pub fn clamped_max_bar_pins(&self) -> usize {
         (self.max_bar_pins as usize).clamp(0, 12)
+    }
+
+    pub fn clamped_bar_icon_size(&self) -> f32 {
+        self.bar_icon_size.clamp(12.0, 28.0)
+    }
+
+    pub fn clamped_popup_icon_size(&self) -> f32 {
+        self.popup_icon_size.clamp(14.0, 32.0)
+    }
+
+    pub fn clamped_popup_frost(&self) -> f32 {
+        self.popup_frost.clamp(0.0, 5.0)
+    }
+
+    pub fn clamped_popup_tint_opacity(&self) -> f32 {
+        self.popup_tint_opacity.clamp(0.0, 0.85)
+    }
+
+    pub fn clamped_popup_radius(&self) -> f32 {
+        self.popup_radius.clamp(4.0, 24.0)
     }
 }
 
@@ -216,11 +277,10 @@ fn icon_name_key(ic: &TrayIcon) -> String {
 }
 
 /// Color sort key: chromatic icons first sorted by hue/saturation, then grayscale by luminance,
-/// then icons without pixels; tie-broken by name.
-fn icon_color_key(ic: &TrayIcon) -> (u8, i32, i32, String) {
-    let name = icon_name_key(ic);
-    let Some(px) = &ic.pixels else {
-        return (2, 0, 0, name);
+/// then icons without pixels.
+pub(crate) fn pixels_color_key(px: Option<&crate::render::image::Pixels>) -> (u8, i32, i32) {
+    let Some(px) = px else {
+        return (2, 0, 0);
     };
     if let Some(c) = px.accent() {
         let max = c.r.max(c.g).max(c.b);
@@ -236,7 +296,7 @@ fn icon_color_key(ic: &TrayIcon) -> (u8, i32, i32, String) {
             };
             h *= 60.0;
             let sat = if max > 0.0 { d / max } else { 0.0 };
-            return (0, (h * 100.0) as i32, -((sat * 1000.0) as i32), name);
+            return (0, (h * 100.0) as i32, -((sat * 1000.0) as i32));
         }
     }
     let (mut lsum, mut wsum) = (0.0f32, 0.0f32);
@@ -249,7 +309,12 @@ fn icon_color_key(ic: &TrayIcon) -> (u8, i32, i32, String) {
         }
     }
     let lum = if wsum > 0.0 { lsum / wsum } else { 0.0 };
-    (1, (lum * 1000.0) as i32, 0, name)
+    (1, (lum * 1000.0) as i32, 0)
+}
+
+fn icon_color_key(ic: &TrayIcon) -> (u8, i32, i32, String) {
+    let (band, p, s) = pixels_color_key(ic.pixels.as_deref());
+    (band, p, s, icon_name_key(ic))
 }
 
 fn sort_icons(icons: &mut [TrayIcon], sort: TraySort, prefs: &Prefs) {
@@ -326,12 +391,29 @@ fn classify(st: &St, id: IconId) -> Click {
 }
 
 fn bar_icon_size(env: &Env) -> f32 {
-    (env.icon * 0.72).clamp(13.0, 20.0)
+    let o = opts(env);
+    if o.custom_style {
+        o.clamped_bar_icon_size()
+    } else {
+        (env.icon * 0.78).clamp(13.0, 28.0)
+    }
 }
 
 fn bar_cell_size(env: &Env) -> f32 {
     let icon = bar_icon_size(env);
-    if opts(env).compact { (icon + 5.0).max(19.0) } else { (icon + 8.0).max(22.0) }
+    if opts(env).compact { (icon + 5.0).max(19.0) } else { (icon + 10.0).max(22.0) }
+}
+
+fn draw_bar_pill(cv: &mut Canvas, r: Rect, env: &Env) {
+    let o = opts(env);
+    if !o.custom_style || !o.bar_pill || r.w <= 2.0 || r.h <= 4.0 {
+        return;
+    }
+    let pill = r.inset(1.0, 3.0);
+    let rad = (pill.h / 2.0).min(theme::RADIUS_SM);
+    let fill = if env.t.dark { theme::C::rgba(0xffffff, 0.08) } else { theme::C::rgba(0x000000, 0.06) };
+    cv.fill_rrect(pill, rad, fill);
+    cv.stroke_rrect(pill.inset(0.5, 0.5), rad, env.t.line, 1.0);
 }
 
 fn draw_icon(cv: &Canvas, ic: &TrayIcon, cx: f32, cy: f32, size: f32, env: &Env) {
@@ -390,6 +472,7 @@ impl Widget for Tray {
     }
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
+        draw_bar_pill(cv, r, env);
         let cell = Self::cell(env);
         let shown = self.shown(env, r.w);
         for (i, ic) in shown.iter().enumerate() {
@@ -516,6 +599,7 @@ impl Widget for TrayPins {
     }
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
+        draw_bar_pill(cv, r, env);
         let cell = Self::cell(env);
         for (i, ic) in self.shown(env, r.w).iter().enumerate() {
             draw_icon(cv, ic, r.x + cell * (i as f32 + 0.5), r.cy(), bar_icon_size(env), env);
@@ -611,7 +695,10 @@ impl TrayPanel {
 
     fn cell_size(env: &Env) -> f32 {
         let ic = Self::icon_size(env);
-        if opts(env).compact {
+        let o = opts(env);
+        if o.custom_style {
+            if o.compact { (ic + 10.0).clamp(24.0, 44.0) } else { (ic + 14.0).clamp(28.0, 48.0) }
+        } else if o.compact {
             (ic + 10.0).clamp(24.0, 36.0)
         } else {
             (ic + 14.0).clamp(28.0, 42.0)
@@ -619,7 +706,12 @@ impl TrayPanel {
     }
 
     fn icon_size(env: &Env) -> f32 {
-        (env.icon * 0.78).clamp(14.0, 22.0)
+        let o = opts(env);
+        if o.custom_style {
+            o.clamped_popup_icon_size()
+        } else {
+            (env.icon * 0.80).clamp(14.0, 28.0)
+        }
     }
 
     fn rows(n: usize, cols: usize) -> usize {
@@ -659,6 +751,28 @@ impl Panel for TrayPanel {
         true
     }
 
+    fn force_solid(&self, env: &Env) -> bool {
+        let o = opts(env);
+        o.custom_style && !o.popup_glass
+    }
+
+    fn glass_override(&self, env: &Env) -> Option<crate::config::GlassOverrides> {
+        let o = opts(env);
+        if !o.custom_style {
+            return None;
+        }
+        Some(crate::config::GlassOverrides {
+            frost: Some(o.clamped_popup_frost()),
+            tint_opacity: Some(o.clamped_popup_tint_opacity()),
+            ..Default::default()
+        })
+    }
+
+    fn corner_radius(&self, env: &Env) -> f32 {
+        let o = opts(env);
+        if o.custom_style { o.clamped_popup_radius() } else { theme::RADIUS }
+    }
+
     fn size(&self, env: &Env) -> (f32, f32) {
         let cols = Self::cols(env);
         let n = tray::icons().len();
@@ -675,6 +789,11 @@ impl Panel for TrayPanel {
         let icon = Self::icon_size(env);
         for (i, ic) in icons.iter().enumerate() {
             let c = Self::cell_rect(i, r, env);
+            if o.custom_style && o.icon_tiles {
+                let tile = c.inset(2.0, 2.0);
+                let fill = if env.t.dark { theme::C::rgba(0xffffff, 0.07) } else { theme::C::rgba(0x000000, 0.05) };
+                cv.fill_rrect(tile, theme::RADIUS_SM, fill);
+            }
             ui::hover_fill(cv, c.inset(2.0, 2.0), self.hover == Some(i), env);
             draw_icon(cv, ic, c.cx(), c.cy(), icon, env);
             if o.show_pin_dots {
@@ -1075,5 +1194,54 @@ mod tests {
         let mut by_pin = vec![gray, green, red, blue];
         sort_icons(&mut by_pin, TraySort::PinnedFirst, &prefs);
         assert_eq!(by_pin.iter().map(|i| i.tip.as_str()).collect::<Vec<_>>(), vec!["Blue", "Red", "Alpha", "White"]);
+    }
+
+    #[test]
+    fn custom_style_overrides_apply_only_when_enabled() {
+        let mut cfg = crate::config::Config::default();
+        let t = crate::theme::resolve(cfg.style, cfg.theme, true, None, None);
+        let mut o = Opts::default();
+        assert!(!o.custom_style);
+        o.bar_icon_size = 24.0;
+        o.popup_icon_size = 28.0;
+        o.popup_glass = false;
+        o.popup_frost = 4.5;
+        o.popup_tint_opacity = 0.6;
+        o.popup_radius = 20.0;
+        cfg.set_opt(Kind::Tray.id(), &o);
+
+        let panel = TrayPanel { st: Default::default(), hover: None, hover_settings: false, enabled: true, suppress_deactivate_until: None, drag: None, suppress_click: false };
+        fn make_env<'a>(t: &'a crate::theme::Tokens, c: &'a crate::config::Config) -> Env<'a> {
+            Env {
+                t,
+                cfg: c,
+                now: chrono::Local::now(),
+                hwnd: Default::default(),
+                scale: 1.0,
+                bar: c.bar_height(),
+                icon: c.icon_size(),
+                edge: c.edge,
+                monitor: Default::default(),
+                window: Default::default(),
+                primary: true,
+                multi: false,
+            }
+        }
+        let env_off = make_env(&t, &cfg);
+        assert!(panel.glass_override(&env_off).is_none());
+        assert!(!panel.force_solid(&env_off));
+        assert_eq!(panel.corner_radius(&env_off), theme::RADIUS);
+        assert_ne!(bar_icon_size(&env_off), 24.0);
+
+        o.custom_style = true;
+        cfg.set_opt(Kind::Tray.id(), &o);
+        let env_on = make_env(&t, &cfg);
+        let ov = panel.glass_override(&env_on).expect("custom_style enables glass_override");
+        assert_eq!(ov.frost, Some(4.5));
+        assert_eq!(ov.tint_opacity, Some(0.6));
+        assert!(panel.force_solid(&env_on));
+        assert_eq!(panel.corner_radius(&env_on), 20.0);
+        assert_eq!(bar_icon_size(&env_on), 24.0);
+        assert_eq!(TrayPanel::icon_size(&env_on), 28.0);
     }
 }

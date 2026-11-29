@@ -104,6 +104,11 @@ pub trait Panel {
     fn animating(&self) -> bool {
         false
     }
+    /// True when the panel's active animations are purely ambient (e.g. style preview cards),
+    /// allowing a gentler frame cadence without affecting interactive responsiveness.
+    fn ambient_only(&self) -> bool {
+        false
+    }
     /// Advance per-frame animations (called at ~60 fps while `animating()`). Return true to redraw.
     fn step(&mut self, _env: &Env) -> bool {
         false
@@ -123,6 +128,18 @@ pub trait Panel {
     /// True when the popover should render with the dock's liquid glass shader and backdrop refraction.
     fn glass(&self) -> bool {
         false
+    }
+    /// True when this panel wants a solid surface even when `panel_glass` is enabled.
+    fn force_solid(&self, _env: &Env) -> bool {
+        false
+    }
+    /// Optional per-panel glass overrides applied on top of the dock's resolved glass.
+    fn glass_override(&self, _env: &Env) -> Option<crate::config::GlassOverrides> {
+        None
+    }
+    /// Corner radius of the popover in DIPs.
+    fn corner_radius(&self, _env: &Env) -> f32 {
+        theme::RADIUS
     }
     /// Minimum content size in DIPs when resizable as a standalone window (`None` = fixed size).
     fn min_size(&self) -> Option<(f32, f32)> {
@@ -242,7 +259,7 @@ struct Cur {
     tracking: bool,
     down: bool,
     tick_due: Option<u32>,
-    frame_timer: bool,
+    frame_timer_ms: Option<u32>,
     user_placed: bool,
     dpi_scale: Option<f32>,
 }
@@ -664,7 +681,7 @@ impl Host {
                         tracking: false,
                         down: false,
                         tick_due: None,
-                        frame_timer: false,
+                        frame_timer_ms: None,
                         user_placed,
                         dpi_scale,
                     });
@@ -875,10 +892,14 @@ impl Host {
         let (Some(cur), Some(sf)) = (self.cur.as_ref(), self.surface.as_mut()) else { return };
         let r = content(cur.size);
         let t = &tk;
-        if !self.standalone && base.cfg.panel_glass && cur.p.glass() {
+        let radius = cur.p.corner_radius(&env);
+        if !self.standalone && base.cfg.panel_glass && cur.p.glass() && !cur.p.force_solid(&env) {
             let cfg = base.cfg;
             let mut g = theme::resolve_glass(cfg.style, t.dark, Some(t.accent), &cfg.glass);
-            let remote = unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0;
+            if let Some(ov) = cur.p.glass_override(&env) {
+                g = theme::apply_glass_overrides(g, &ov, Some(t.accent));
+            }
+            let remote = crate::sys::remote_session();
             if remote || !crate::sys::transparency_enabled() {
                 g.solid = true;
                 if !matches!(cfg.style, crate::config::Style::Black | crate::config::Style::White | crate::config::Style::Midnight) {
@@ -888,7 +909,7 @@ impl Host {
             let s = cur.dpi_scale.unwrap_or(base.scale) * cur.zoom;
             self.params.set_style(&g, s, cfg.light_angle);
             self.params.clear_shapes();
-            self.params.push_shape(r.x * s, r.y * s, r.w * s, r.h * s, theme::RADIUS * s, 1.0);
+            self.params.push_shape(r.x * s, r.y * s, r.w * s, r.h * s, radius * s, 1.0);
             let cap_rect = Self::capture_rect(cur.window);
             self.params.valid = match self.live.as_ref().filter(|l| l.filled) {
                 Some(l) => valid_uv(cap_rect, l.monitor),
@@ -897,7 +918,7 @@ impl Host {
             let bd = self.live.as_ref().filter(|l| l.filled).map(|l| &l.backdrop).or(self.backdrop.as_ref()).unwrap_or(&gpu.blank);
             let mut cv = sf.begin(gpu, Some((&self.params, bd)));
             if g.solid {
-                cv.stroke_rrect(r.inset(0.5, 0.5), theme::RADIUS, t.line, 1.0);
+                cv.stroke_rrect(r.inset(0.5, 0.5), radius, t.line, 1.0);
             } else {
                 cv.set_text_shadow(crate::render::canvas::TextShadow::from_config(&cfg.text_shadow));
             }
@@ -908,10 +929,10 @@ impl Host {
             // Soft shadow: a few widening low-alpha rounded rects under the card.
             for i in 1..=4 {
                 let g = i as f32 * 3.0;
-                cv.fill_rrect(Rect::new(r.x - g, r.y - g + 4.0, r.w + 2.0 * g, r.h + 2.0 * g), theme::RADIUS + g, theme::C::rgba(0x000000, if t.dark { 0.07 } else { 0.035 }));
+                cv.fill_rrect(Rect::new(r.x - g, r.y - g + 4.0, r.w + 2.0 * g, r.h + 2.0 * g), radius + g, theme::C::rgba(0x000000, if t.dark { 0.07 } else { 0.035 }));
             }
-            cv.fill_rrect(r, theme::RADIUS, t.surface_solid);
-            cv.stroke_rrect(r.inset(0.5, 0.5), theme::RADIUS, t.line_strong, 1.0);
+            cv.fill_rrect(r, radius, t.surface_solid);
+            cv.stroke_rrect(r.inset(0.5, 0.5), radius, t.line_strong, 1.0);
             cur.p.draw(&mut cv, r, &env);
             drop(cv);
         }
@@ -966,7 +987,12 @@ impl Host {
         minimised || away::hidden((monitor.left, monitor.top)) || away::cloaked(h) || away::covered(h, |w| super::monitor_of(Some(w)))
     }
 
+    fn should_pause_anim(&self) -> bool {
+        self.out_of_sight() || super::pulse::away::game_or_fullscreen_active() || super::pulse::away::locked()
+    }
+
     fn schedule(&mut self, env: &Env) {
+        let pause = self.should_pause_anim();
         let (Some(cur), Some(h)) = (self.cur.as_mut(), self.hwnd) else { return };
         let due = cur.p.tick_ms(env);
         let keep = cur.p.steady_tick() && due == cur.tick_due;
@@ -982,14 +1008,28 @@ impl Host {
                 None => {}
             }
             cur.tick_due = due;
-            let anim = cur.p.animating();
-            if anim && !cur.frame_timer {
-                // 10 ms avoids Windows's 15.6 ms timer colliding with 60 Hz vsync; Present(1, 0) paces the rate.
-                let _ = SetTimer(Some(h), T_FRAME, 10, None);
-            } else if !anim && cur.frame_timer {
-                let _ = KillTimer(Some(h), T_FRAME);
+            let want_ms = if cur.p.animating() && !pause {
+                let cpu = crate::render::running_on_cpu();
+                Some(if cur.p.ambient_only() {
+                    if cpu { 66 } else { 33 }
+                } else if cpu {
+                    33
+                } else {
+                    12
+                })
+            } else {
+                None
+            };
+            match want_ms {
+                Some(ms) if cur.frame_timer_ms != Some(ms) => {
+                    let _ = SetTimer(Some(h), T_FRAME, ms, None);
+                    cur.frame_timer_ms = Some(ms);
+                }
+                None if cur.frame_timer_ms.take().is_some() => {
+                    let _ = KillTimer(Some(h), T_FRAME);
+                }
+                _ => {}
             }
-            cur.frame_timer = anim;
         }
     }
 
@@ -1170,6 +1210,8 @@ impl Host {
                     if should_close {
                         self.close(base);
                     }
+                } else if self.standalone && (wp.0 & 0xffff) as u32 != WA_INACTIVE {
+                    self.schedule(&env);
                 }
                 return Some(LRESULT(0));
             }
@@ -1305,12 +1347,24 @@ impl Host {
                     }
                     T_TICK => self.cur.as_mut()?.p.notify(&Note::Tick, &env),
                     T_FRAME => {
-                        let moved = self.cur.as_mut()?.p.step(&env);
-                        if moved {
-                            Reply::Redraw
-                        } else {
-                            self.schedule(&env);
+                        if self.should_pause_anim() {
+                            if let Some(cur) = self.cur.as_mut() {
+                                if cur.frame_timer_ms.take().is_some() {
+                                    unsafe {
+                                        let _ = KillTimer(Some(hwnd), T_FRAME);
+                                    }
+                                }
+                            }
+                            self.pause();
                             Reply::None
+                        } else {
+                            let moved = self.cur.as_mut()?.p.step(&env);
+                            if moved {
+                                Reply::Redraw
+                            } else {
+                                self.schedule(&env);
+                                Reply::None
+                            }
                         }
                     }
                     T_LIVE => {

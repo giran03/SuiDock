@@ -1,11 +1,9 @@
 //! Start button: opens the Windows Start menu; right click shows the power menu.
-use windows::core::{w, HSTRING};
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_LWIN;
-use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::system::send_keys;
-use super::{icon_cell, Btn, Env, Kind, Mods, Widget};
+use super::{icon_cell, ui, Btn, Env, Kind, Mods, Widget};
 use crate::dock::menu;
 use crate::render::{Canvas, Pt, Rect};
 use crate::sys;
@@ -74,14 +72,15 @@ fn run_power(cmd: u32) {
         SLEEP => unsafe {
             let _ = SetSuspendState(false, false, false);
         },
-        SIGN_OUT if confirm("Sign out of Windows?") => sys::open_args("shutdown.exe", "/l"),
-        RESTART if confirm("Restart the computer?") => sys::open_args("shutdown.exe", "/r /t 0"),
-        SHUT_DOWN if confirm("Shut down the computer?") => sys::open_args("shutdown.exe", "/s /t 0"),
+        SIGN_OUT => ui::confirm_dialog("Sign out", "Sign out of Windows?", "logout", "Sign out", false, || {
+            sys::open_args("shutdown.exe", "/l");
+        }),
+        RESTART => ui::confirm_dialog("Restart", "Restart the computer?", "restart_alt", "Restart", true, || {
+            sys::open_args("shutdown.exe", "/r /t 0");
+        }),
+        SHUT_DOWN => ui::confirm_dialog("Shut down", "Shut down the computer?", "power_settings_new", "Shut down", true, || {
+            sys::open_args("shutdown.exe", "/s /t 0");
+        }),
         _ => {}
     }
-}
-
-fn confirm(question: &str) -> bool {
-    let q = HSTRING::from(question);
-    unsafe { MessageBoxW(None, &q, w!("SuiDock"), MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) == IDYES }
 }

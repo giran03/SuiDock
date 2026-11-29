@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_ESCAPE, VK_RETURN, VK_TAB};
@@ -16,6 +17,9 @@ use crate::sensors::display::{self, DisplaySnap, MonInfo};
 use crate::widgets::{icon_cell, ui, Btn, Env, Kind, MenuItem, Mods, Note, Widget};
 
 const STEP: i32 = 5;
+const DEFAULT_PCT: u8 = 50;
+/// How long a slider's pre-edit initial value is kept for quick reset before expiring.
+const INITIAL_TTL: Duration = Duration::from_secs(5 * 60);
 const PANEL_W: f32 = 320.0;
 const LABEL_H: f32 = 20.0;
 const BLOCK: f32 = LABEL_H + ui::ROW + 6.0;
@@ -102,7 +106,20 @@ impl Widget for Brightness {
     fn click(&mut self, _at: Pt, _r: Rect, btn: Btn, _mods: Mods, _env: &Env) -> bool {
         if btn == Btn::Left {
             display::query();
-            panel::open(Kind::Brightness, Box::new(BrightnessPanel { mons: self.mons.clone(), hover: None, drag: None, edit: None, value_clicks: Default::default() }));
+            panel::open(Kind::Brightness, Box::new(BrightnessPanel {
+                mons: self.mons.clone(),
+                hover: None,
+                hover_reset: None,
+                drag: None,
+                drag_raw: None,
+                edit: None,
+                value_clicks: Default::default(),
+                slider_clicks: Default::default(),
+                slider_drag_start: None,
+                initials: Vec::new(),
+                sliders: RefCell::default(),
+                anim_frame: None,
+            }));
         }
         false
     }
@@ -173,15 +190,31 @@ impl Widget for Brightness {
 struct BrightnessPanel {
     mons: Shared,
     hover: Option<usize>,
+    hover_reset: Option<usize>,
     drag: Option<usize>,
+    drag_raw: Option<(usize, f32)>,
     /// The monitor whose percentage is being typed.
     edit: Option<(usize, ui::NumberEdit)>,
     value_clicks: ui::DoubleClick<usize>,
+    slider_clicks: ui::DoubleClick<usize>,
+    slider_drag_start: Option<Pt>,
+    initials: Vec<(usize, u8, Instant)>,
+    sliders: RefCell<Vec<ui::SliderAnim>>,
+    anim_frame: Option<Instant>,
 }
 
 impl BrightnessPanel {
+    fn reset_rect(r: Rect, i: usize) -> Rect {
+        let y = r.y + ui::PAD + i as f32 * BLOCK + LABEL_H + (ui::ROW - 24.0) / 2.0;
+        Rect::new(r.x + ui::PAD, y, 24.0, 24.0)
+    }
+
     fn slider_rect(r: Rect, i: usize) -> Rect {
-        Rect::new(r.x + ui::PAD, r.y + ui::PAD + i as f32 * BLOCK + LABEL_H, r.w - 2.0 * ui::PAD, ui::ROW)
+        Rect::new(r.x + ui::PAD + 28.0, r.y + ui::PAD + i as f32 * BLOCK + LABEL_H, r.w - 2.0 * ui::PAD - 28.0, ui::ROW)
+    }
+
+    fn reset_hit(&self, r: Rect, at: Pt) -> Option<usize> {
+        (0..self.mons.borrow().len()).find(|&i| Self::reset_rect(r, i).contains(at))
     }
 
     /// The percentage above a slider; double-click it to type one.
@@ -201,9 +234,64 @@ impl BrightnessPanel {
         })
     }
 
+    fn prune_initials(&mut self) {
+        self.initials.retain(|(_, _, t)| t.elapsed() < INITIAL_TTL);
+    }
+
+    fn record_initial(&mut self, i: usize, pct: u8) {
+        self.prune_initials();
+        if !self.initials.iter().any(|(idx, _, _)| *idx == i) {
+            self.initials.push((i, pct, Instant::now()));
+        }
+    }
+
+    fn take_initial(&mut self, i: usize) -> Option<u8> {
+        self.prune_initials();
+        let idx = self.initials.iter().position(|(k, _, _)| *k == i)?;
+        Some(self.initials.swap_remove(idx).1)
+    }
+
+    fn reset_slider(&mut self, i: usize) {
+        let target = self.take_initial(i).unwrap_or(DEFAULT_PCT);
+        let _ = self.set(i, target);
+    }
+
     fn apply(&mut self, i: usize, r: Rect, at: Pt) -> Reply {
-        let pct = (ui::slider_value(Self::slider_rect(r, i), at, true) * 100.0).round() as u8;
-        self.set(i, pct)
+        let cur = self.mons.borrow().get(i).map(|m| m.pct);
+        if let Some(cur) = cur {
+            self.record_initial(i, cur);
+        }
+        let raw = ui::slider_raw_value(Self::slider_rect(r, i), at, true);
+        let prev = self.drag_raw;
+        self.drag_raw = Some((i, raw));
+        let pct = (raw.clamp(0.0, 1.0) * 100.0).round() as u8;
+        match self.set_preview(i, pct) {
+            Reply::None if prev != self.drag_raw => Reply::Redraw,
+            reply => reply,
+        }
+    }
+
+    /// Updates the in-memory percentage for live UI feedback without sending DDC/CI commands mid-drag.
+    fn set_preview(&mut self, i: usize, pct: u8) -> Reply {
+        let mut mons = self.mons.borrow_mut();
+        let Some(m) = mons.get_mut(i) else { return Reply::None };
+        if m.pct == pct {
+            return Reply::None;
+        }
+        m.pct = pct;
+        Reply::Redraw
+    }
+
+    fn commit_drag(&mut self) -> bool {
+        self.drag_raw = None;
+        self.slider_drag_start = None;
+        let Some(i) = self.drag.take() else {
+            return false;
+        };
+        if let Some(m) = self.mons.borrow().get(i) {
+            display::set(i, m.pct);
+        }
+        true
     }
 
     fn set(&mut self, i: usize, pct: u8) -> Reply {
@@ -221,6 +309,10 @@ impl BrightnessPanel {
     fn commit_edit(&mut self) {
         if let Some((i, edit)) = self.edit.take() {
             if let Some(v) = edit.value(0.0, 100.0, 0) {
+                let cur = self.mons.borrow().get(i).map(|m| m.pct);
+                if let Some(cur) = cur {
+                    self.record_initial(i, cur);
+                }
                 self.set(i, v as u8);
             }
         }
@@ -234,6 +326,13 @@ impl Panel for BrightnessPanel {
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
         let mons = self.mons.borrow();
+        let mut sliders = self.sliders.borrow_mut();
+        while sliders.len() < mons.len() {
+            let v = mons[sliders.len()].pct as f32 / 100.0;
+            sliders.push(ui::SliderAnim::new(v));
+        }
+        sliders.truncate(mons.len());
+        let animated = crate::sys::animations_enabled();
         for (i, m) in mons.iter().enumerate() {
             let s = Self::slider_rect(r, i);
             ui::caption(cv, Rect::new(s.x + 4.0, s.y - LABEL_H, s.w - VALUE_W - 12.0, LABEL_H), &m.name, env);
@@ -245,7 +344,20 @@ impl Panel for BrightnessPanel {
                 }
                 None => cv.text(&format!("{}%", m.pct), Rect { w: vr.w - 4.0, ..vr }, ui::SMALL, 500, env.t.text3, Align::Trailing),
             }
-            ui::slider(cv, s, m.pct as f32 / 100.0, Some("brightness_6"), env);
+            let rr = Self::reset_rect(r, i);
+            let reset_hovered = self.hover_reset == Some(i);
+            if reset_hovered {
+                cv.fill_rrect(rr, crate::theme::RADIUS_SM, env.t.surface3);
+            }
+            cv.icon("restart_alt", rr.cx(), rr.cy(), 15.0, if reset_hovered { env.t.text } else { env.t.text3 }, false);
+            let active = self.drag == Some(i);
+            let draw_val = if active {
+                self.drag_raw.filter(|(idx, _)| *idx == i).map_or(m.pct as f32 / 100.0, |(_, raw)| raw)
+            } else {
+                m.pct as f32 / 100.0
+            };
+            sliders[i].aim(draw_val, self.hover == Some(i), active, animated);
+            ui::slider_styled(cv, s, sliders[i].state(), Some("brightness_6"), env);
         }
     }
 
@@ -263,9 +375,33 @@ impl Panel for BrightnessPanel {
         if over_value.is_some() {
             return Reply::redraw(committed);
         }
+        if let Some(i) = self.reset_hit(r, at) {
+            self.drag = None;
+            self.drag_raw = None;
+            self.slider_drag_start = None;
+            self.slider_clicks.reset();
+            self.reset_slider(i);
+            return Reply::Redraw;
+        }
         match self.hit(r, at) {
             Some(i) => {
+                let s = Self::slider_rect(r, i);
+                let pct = self.mons.borrow().get(i).map_or(0.0, |m| m.pct as f32 / 100.0);
+                if ui::slider_handle_hit(s, pct, true, at) {
+                    if self.slider_clicks.click(i) {
+                        self.drag = None;
+                        self.drag_raw = None;
+                        self.slider_drag_start = None;
+                        self.reset_slider(i);
+                        return Reply::Redraw;
+                    }
+                    self.drag = Some(i);
+                    self.slider_drag_start = Some(at);
+                    return Reply::redraw(committed);
+                }
+                self.slider_clicks.reset();
                 self.drag = Some(i);
+                self.slider_drag_start = None;
                 match self.apply(i, r, at) {
                     Reply::None => Reply::redraw(committed),
                     reply => reply,
@@ -276,6 +412,13 @@ impl Panel for BrightnessPanel {
     }
 
     fn drag(&mut self, at: Pt, r: Rect, _env: &Env) -> Reply {
+        if let Some(s) = self.slider_drag_start {
+            if (at.x - s.x).hypot(at.y - s.y) <= 8.0 {
+                return Reply::None;
+            }
+            self.slider_drag_start = None;
+            self.slider_clicks.reset();
+        }
         match self.drag {
             Some(i) => self.apply(i, r, at),
             None => Reply::None,
@@ -283,8 +426,10 @@ impl Panel for BrightnessPanel {
     }
 
     fn click(&mut self, at: Pt, r: Rect, btn: Btn, _mods: Mods, _env: &Env) -> Reply {
-        let dragged = self.drag.take().is_some();
-        if dragged || btn != Btn::Left || self.edit.is_some() {
+        if self.commit_drag() {
+            return Reply::Redraw;
+        }
+        if btn != Btn::Left || self.edit.is_some() {
             return Reply::None;
         }
         let Some(i) = self.value_hit(r, at) else { return Reply::None };
@@ -311,11 +456,37 @@ impl Panel for BrightnessPanel {
         Reply::redraw(self.edit.as_mut().is_some_and(|(_, edit)| edit.char(ch)))
     }
 
+    fn release(&mut self, _at: Pt, _r: Rect, _env: &Env) -> Reply {
+        Reply::redraw(self.commit_drag())
+    }
+
+    fn cancel(&mut self, _env: &Env) -> Reply {
+        Reply::redraw(self.commit_drag())
+    }
+
     fn hover(&mut self, at: Option<Pt>, r: Rect, _env: &Env) -> Reply {
-        let h = at.and_then(|p| self.hit(r, p));
-        let changed = h != self.hover;
+        let hr = at.and_then(|p| self.reset_hit(r, p));
+        let h = if hr.is_some() { None } else { at.and_then(|p| self.hit(r, p)) };
+        let changed = h != self.hover || hr != self.hover_reset;
         self.hover = h;
+        self.hover_reset = hr;
         Reply::redraw(changed)
+    }
+
+    fn animating(&self) -> bool {
+        self.sliders.borrow().iter().any(|s| s.animating())
+    }
+
+    fn step(&mut self, _env: &Env) -> bool {
+        let now = Instant::now();
+        let dt = self.anim_frame.map_or(1.0 / 60.0, |t| now.duration_since(t).as_secs_f32()).min(0.05);
+        let (mut moved, mut active) = (false, false);
+        for s in self.sliders.get_mut() {
+            moved |= s.step(dt);
+            active |= s.animating();
+        }
+        self.anim_frame = active.then_some(now);
+        moved
     }
 }
 

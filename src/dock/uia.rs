@@ -22,9 +22,13 @@ use crate::widgets::Btn;
 pub struct UiaItem {
     pub zone: usize,
     pub idx: usize,
-    pub name: String,
+    pub name: &'static str,
     pub screen_rect: RECT,
     pub center_dip: Pt,
+}
+
+pub fn clients_listening() -> bool {
+    unsafe { UiaClientsAreListening().as_bool() }
 }
 
 #[derive(Default)]
@@ -212,10 +216,10 @@ impl IRawElementProviderSimple_Impl for ItemProvider_Impl {
             UIA_ControlTypePropertyId => Ok(VARIANT::from(UIA_ButtonControlTypeId.0)),
             UIA_NamePropertyId => {
                 let name = with_snap(self.hwnd, |s| {
-                    s.items.iter().find(|i| i.zone == self.zone && i.idx == self.idx).map(|i| i.name.clone())
+                    s.items.iter().find(|i| i.zone == self.zone && i.idx == self.idx).map(|i| i.name)
                 })
                 .flatten()
-                .unwrap_or_else(|| "Dock item".to_string());
+                .unwrap_or("Dock item");
                 Ok(VARIANT::from(BSTR::from(name)))
             }
             UIA_IsKeyboardFocusablePropertyId => Ok(VARIANT::from(true)),
@@ -332,7 +336,7 @@ mod tests {
             vec![UiaItem {
                 zone: 0,
                 idx: 0,
-                name: "Start".into(),
+                name: "Start",
                 screen_rect: RECT { left: 10, top: 1010, right: 50, bottom: 1070 },
                 center_dip: Pt { x: 30.0, y: 40.0 },
             }],

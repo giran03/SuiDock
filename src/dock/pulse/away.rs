@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
+use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
     GWL_STYLE, WS_CAPTION, WS_THICKFRAME,
@@ -17,6 +17,8 @@ thread_local! {
     static LOCKED: Cell<bool> = const { Cell::new(false) };
     /// The top-left corners of the monitors with a fullscreen app.
     static FULL: RefCell<Vec<(i32, i32)>> = const { RefCell::new(Vec::new()) };
+    /// True when any fullscreen game, D3D exclusive app, or presentation is active on any monitor.
+    static GLOBAL_FULLSCREEN: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn set_locked(locked: bool) {
@@ -40,6 +42,39 @@ pub fn set_fullscreen(monitor: (i32, i32), full: bool) {
 /// True when any monitor currently has a fullscreen app.
 pub fn any_fullscreen() -> bool {
     FULL.with(|f| !f.borrow().is_empty())
+}
+
+pub fn set_global_fullscreen(active: bool) {
+    GLOBAL_FULLSCREEN.set(active);
+}
+
+/// True when any monitor has a fullscreen app, D3D exclusive game, or presentation active.
+pub fn game_or_fullscreen_active() -> bool {
+    GLOBAL_FULLSCREEN.get() || any_fullscreen()
+}
+
+/// Queries Windows for whether a fullscreen game, video, presentation, or borderless
+/// fullscreen app is currently in the foreground (on any monitor).
+pub fn query_global_fullscreen(monitor_of: impl Fn(HWND) -> RECT) -> bool {
+    if any_fullscreen() {
+        return true;
+    }
+    if unsafe { SHQueryUserNotificationState() }
+        .is_ok_and(|s| matches!(s, QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_BUSY | QUNS_PRESENTATION_MODE))
+    {
+        return true;
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    !fg.0.is_null() && is_fullscreen_app(fg, monitor_of(fg), true)
+}
+
+/// Updates `GLOBAL_FULLSCREEN` and returns true when the effective `game_or_fullscreen_active()`
+/// state changed.
+pub fn sync_global_fullscreen(monitor_of: impl Fn(HWND) -> RECT) -> bool {
+    let was = game_or_fullscreen_active();
+    let active = query_global_fullscreen(monitor_of);
+    set_global_fullscreen(active);
+    was != game_or_fullscreen_active()
 }
 
 /// Nothing on the monitor at `monitor` can be seen, apart from what covers it.
@@ -222,5 +257,15 @@ mod tests {
         assert!(!is_fullscreen_window_facts(mon, mon, WS_POPUP.0, true, "GameWnd", false, false, false, false));
         assert!(!is_fullscreen_window_facts(mon, mon, WS_POPUP.0, true, "GameWnd", false, true, true, false));
         assert!(!is_fullscreen_window_facts(mon, mon, WS_POPUP.0, true, "GameWnd", false, true, false, true));
+    }
+
+    #[test]
+    fn global_fullscreen_flag_tracks_games_across_monitors() {
+        set_global_fullscreen(false);
+        assert!(!game_or_fullscreen_active());
+        set_global_fullscreen(true);
+        assert!(game_or_fullscreen_active());
+        set_global_fullscreen(false);
+        assert!(!game_or_fullscreen_active());
     }
 }

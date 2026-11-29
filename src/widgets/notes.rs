@@ -10,8 +10,6 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use windows::core::w;
-use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTION, MB_YESNO};
 
 use super::{icon_cell, ui, Btn, Env, Kind, MenuItem, Mods, Note, Widget};
 use crate::dock::panel::{self, Panel, Reply};
@@ -400,7 +398,7 @@ impl NotePanel {
         None
     }
 
-    /// Confirmation runs from `defer` (MessageBox pumps messages); the panel closes meanwhile.
+    /// Opens a themed confirmation dialog; the note panel closes while the modal is shown.
     fn ask_delete(&mut self) {
         self.save();
         let Some(name) = self.current.clone() else {
@@ -408,13 +406,19 @@ impl NotePanel {
             return;
         };
         let st = self.st.clone();
-        app::defer(move || {
-            let ok = unsafe { MessageBoxW(Some(events::target()), w!("Delete this note? This cannot be undone."), w!("Notes"), MB_YESNO | MB_ICONQUESTION) };
-            if ok == IDYES && std::fs::remove_file(path_of(&name)).is_ok() {
-                st.borrow_mut().list.retain(|m| m.name != name);
-                app::redraw();
-            }
-        });
+        ui::confirm_dialog(
+            "Delete note",
+            "Delete this note? This cannot be undone.",
+            "delete_outline",
+            "Delete",
+            true,
+            move || {
+                if std::fs::remove_file(path_of(&name)).is_ok() {
+                    st.borrow_mut().list.retain(|m| m.name != name);
+                    app::redraw();
+                }
+            },
+        );
         self.current = None;
         self.field.set("");
         self.dirty = false;

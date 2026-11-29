@@ -21,6 +21,7 @@ mod widgets;
 
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Ole::OleInitialize;
+use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, TranslateMessage, MSG};
 
@@ -96,6 +97,10 @@ fn main() {
     if !sys::single_instance() {
         return;
     }
+    // Boost priority during cold-start so GPU/window init wins CPU contention at logon.
+    unsafe {
+        let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+    }
     // A previous run that died with the taskbar hidden is undone before anything else.
     shell::taskbar::recover_stale();
     unsafe {
@@ -111,10 +116,13 @@ fn main() {
 
 fn run() -> windows::core::Result<()> {
     let cfg = config::load();
-    if cfg.guard {
+    app::start(cfg)?;
+    unsafe {
+        let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+    }
+    if app::with(|a| a.cfg.guard).unwrap_or(false) {
         shell::guard::spawn_watchdog();
     }
-    app::start(cfg)?;
     if let Some(mode) = app::with(|a| a.cfg.update_mode) {
         update::start(mode);
     }

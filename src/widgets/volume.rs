@@ -9,6 +9,9 @@ use crate::render::{Canvas, Pt, Rect};
 use crate::sensors::audio::Audio;
 
 const BAR_W: f32 = 26.0;
+const BAR_V_W: f32 = 4.0;
+const SIDE_PAD: f32 = 10.0;
+const ICON_BAR_GAP: f32 = 7.0;
 const NOTCH: f32 = 0.02;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -17,11 +20,13 @@ pub struct Opts {
     pub show_percent: bool,
     pub wheel_step: u32,
     pub middle_mute: bool,
+    pub show_bar: bool,
+    pub vertical_bar: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Self { show_percent: false, wheel_step: 4, middle_mute: true }
+        Self { show_percent: false, wheel_step: 4, middle_mute: true, show_bar: true, vertical_bar: false }
     }
 }
 
@@ -87,9 +92,17 @@ impl Widget for Volume {
     }
 
     fn width(&self, env: &Env, _max: f32) -> f32 {
-        let base = icon_cell(env) + BAR_W + 2.0;
+        if !self.opts.show_bar && !self.opts.show_percent {
+            return icon_cell(env);
+        }
+        let bar_area = if self.opts.show_bar {
+            ICON_BAR_GAP + if self.opts.vertical_bar { BAR_V_W } else { BAR_W }
+        } else {
+            0.0
+        };
+        let base = SIDE_PAD + env.icon + bar_area + SIDE_PAD;
         if self.opts.show_percent {
-            base + 4.0 + env.measure("100%", crate::render::text::Font::Text, 12.0, 600) + 4.0
+            base + 6.0 + env.measure("100%", crate::render::text::Font::Text, 12.0, 600)
         } else {
             base
         }
@@ -97,19 +110,38 @@ impl Widget for Volume {
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
         let t = env.t;
-        let cell = icon_cell(env);
         let shown = if self.muted { 0.0 } else { self.level };
         let ic = if self.muted { t.text2 } else { t.text };
-        cv.icon(icon_for(self.level, self.muted), r.x + cell / 2.0 + 1.0, r.cy(), env.icon, ic, false);
-        let bar = Rect::new(r.x + cell, r.cy() - 2.0, BAR_W, 4.0);
-        cv.fill_rrect(bar, 2.0, t.surface3);
-        if shown > 0.0 {
-            cv.fill_rrect(Rect { w: (bar.w * shown).max(4.0), ..bar }, 2.0, t.accent);
+        if !self.opts.show_bar && !self.opts.show_percent {
+            cv.icon(icon_for(self.level, self.muted), r.cx(), r.cy(), env.icon, ic, false);
+            return;
+        }
+        cv.icon(icon_for(self.level, self.muted), r.x + SIDE_PAD + env.icon * 0.5, r.cy(), env.icon, ic, false);
+        let mut text_x = r.x + SIDE_PAD + env.icon + 6.0;
+        if self.opts.show_bar {
+            let bar_x = r.x + SIDE_PAD + env.icon + ICON_BAR_GAP;
+            let bar = if self.opts.vertical_bar {
+                let bh = (env.icon + 2.0).min(r.h - 14.0).max(14.0);
+                let b = Rect::new(bar_x, r.cy() - bh * 0.5, BAR_V_W, bh);
+                cv.fill_rrect(b, 2.0, t.surface3);
+                if shown > 0.0 {
+                    let fh = (b.h * shown).max(4.0);
+                    cv.fill_rrect(Rect::new(b.x, b.bottom() - fh, b.w, fh), 2.0, t.accent);
+                }
+                b
+            } else {
+                let b = Rect::new(bar_x, r.cy() - 2.0, BAR_W, 4.0);
+                cv.fill_rrect(b, 2.0, t.surface3);
+                if shown > 0.0 {
+                    cv.fill_rrect(Rect { w: (b.w * shown).max(4.0), ..b }, 2.0, t.accent);
+                }
+                b
+            };
+            text_x = bar.right() + 6.0;
         }
         if self.opts.show_percent {
             let pct = format!("{}%", (self.level * 100.0).round() as u32);
-            let tx = bar.right() + 6.0;
-            cv.text(&pct, Rect::new(tx, r.y, (r.right() - tx - 2.0).max(0.0), r.h), 12.0, 600, ic, Align::Leading);
+            cv.text(&pct, Rect::new(text_x, r.y, (r.right() - text_x - SIDE_PAD * 0.5).max(0.0), r.h), 12.0, 600, ic, Align::Leading);
         }
     }
 
@@ -182,6 +214,8 @@ impl Widget for Volume {
         vec![
             MenuItem::new(0, "Show percentage", self.opts.show_percent),
             MenuItem::new(1, "Middle-click mutes", self.opts.middle_mute),
+            MenuItem::new(3, "Show level bar", self.opts.show_bar),
+            MenuItem::new(2, "Vertical level bar", self.opts.vertical_bar),
             MenuItem::separator(),
             MenuItem::new(10, "Wheel step: 1%", self.opts.wheel_step == 1),
             MenuItem::new(11, "Wheel step: 2%", self.opts.wheel_step == 2),
@@ -195,6 +229,8 @@ impl Widget for Volume {
         match id {
             0 => self.opts.show_percent = !self.opts.show_percent,
             1 => self.opts.middle_mute = !self.opts.middle_mute,
+            2 => self.opts.vertical_bar = !self.opts.vertical_bar,
+            3 => self.opts.show_bar = !self.opts.show_bar,
             10 => self.opts.wheel_step = 1,
             11 => self.opts.wheel_step = 2,
             12 => self.opts.wheel_step = 4,
@@ -237,8 +273,9 @@ mod tests {
         assert!(!o.show_percent);
         assert_eq!(o.wheel_step, 4);
         assert!(o.middle_mute);
+        assert!(o.show_bar);
 
-        let custom = Opts { show_percent: true, wheel_step: 10, middle_mute: false };
+        let custom = Opts { show_percent: true, wheel_step: 10, middle_mute: false, show_bar: false, vertical_bar: true };
         let json = serde_json::to_string(&custom).unwrap();
         let back: Opts = serde_json::from_str(&json).unwrap();
         assert_eq!(custom, back);

@@ -175,8 +175,15 @@ pub fn update_config(f: impl FnOnce(&mut Config) + 'static) {
 /// Call from a deferred context (display changes, settings changes, start-up).
 pub fn sync_monitors() {
     with(|a| {
-        let wanted: Vec<windows::Win32::Foundation::RECT> =
-            if a.cfg.all_monitors { crate::sys::monitors().into_iter().skip(1).collect() } else { Vec::new() };
+        let wanted: Vec<windows::Win32::Foundation::RECT> = if a.cfg.all_monitors {
+            crate::sys::monitor_descs()
+                .into_iter()
+                .filter(|m| !m.primary && a.cfg.monitor_opts(&m.device).any_visible())
+                .map(|m| m.rect)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut keep = Vec::new();
         for mut d in std::mem::take(&mut a.extra) {
             if wanted.contains(&d.monitor_rect()) {

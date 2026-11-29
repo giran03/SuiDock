@@ -5,6 +5,7 @@ pub(crate) mod customize;
 pub mod dnd;
 mod fx;
 mod layout;
+pub use layout::carousel_taper_scale;
 pub mod menu;
 pub mod panel;
 mod popup;
@@ -37,6 +38,40 @@ use crate::theme::{self, Tokens, C};
 use crate::widgets::{self, Btn, Env, Kind, Mods, Note, Widget};
 
 pub const WM_APP_FRAME: u32 = WM_APP + 20;
+const RESIZE_HIT_PX: f32 = 6.0;
+
+struct InlineDock {
+    id: String,
+    placement: crate::config::InlineSide,
+    align: crate::config::ContentAlign,
+    width: Option<f32>,
+    min_width: Option<f32>,
+    max_width: Option<f32>,
+    scroll_on_overflow: bool,
+    slots: Vec<Slot>,
+    rect: Rect,
+    inner: Rect,
+    content_w: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizeEdge {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ResizeDrag {
+    zone: Option<usize>,
+    edge: ResizeEdge,
+    start_x: f32,
+    anchor_x: f32,
+    start_w: f32,
+    content_w: f32,
+    live_w: f32,
+    symmetric: bool,
+}
+
 /// A frame for one dock only (hover and animation). `WM_APP_FRAME` on the primary dock means
 /// shared state changed and redraws every dock.
 const WM_APP_OWN_FRAME: u32 = WM_APP + 24;
@@ -107,7 +142,13 @@ pub struct Dock {
     window: RECT,
     scale: f32,
     zones: [Vec<Slot>; 3],
+    inline_docks: Vec<InlineDock>,
     capsules: Vec<(Rect, usize)>,
+    content_widths: [f32; 3],
+    inner_rects: [Rect; 3],
+    zone_scroll: [f32; 3],
+    zone_scroll_target: [f32; 3],
+    scroll_loop: bool,
     lift: [Spring; 3],
     params: glass::Params,
     backdrop: Option<backdrop::Backdrop>,
@@ -124,6 +165,10 @@ pub struct Dock {
     hover: Option<(usize, usize)>,
     hover_pt: Option<Pt>,
     drag: Option<Drag>,
+    resize_hover: Option<(Option<usize>, ResizeEdge, Rect)>,
+    resize_drag: Option<ResizeDrag>,
+    resize_anim: Option<(Option<usize>, f32, f32)>,
+    last_resize_click: Option<(Instant, Option<usize>, ResizeEdge)>,
     /// The widget holding a press of its own (`Widget::press`).
     pressed: Option<Kind>,
     /// Where a dragged widget would land here.
@@ -142,6 +187,8 @@ pub struct Dock {
     /// Power source as of the last capture timer tick.
     on_battery: bool,
     last_frame: Instant,
+    grad_phase: f32,
+    grad_last: Option<Instant>,
     last_live_poll: Instant,
     /// When the armed widget tick is due.
     tick_due: Option<Instant>,
@@ -151,6 +198,7 @@ pub struct Dock {
     attached: bool,
     pub primary: bool,
     pub multi: bool,
+    monitor_device: String,
     /// Keyboard focus (Win+Alt+D): the focused slot and the window to give focus back to.
     focus: Option<(usize, usize)>,
     focus_return: Option<HWND>,
@@ -216,6 +264,21 @@ fn click_spans(capsules: &[Rect], scale: f32, width: i32) -> Option<Vec<(i32, i3
 /// Whether the widget tick armed for `armed` has to be set again to be there by `wanted`.
 /// Widgets mostly ask for a fixed interval from now, on every frame: setting the timer
 /// each time would put the tick off for as long as frames keep coming.
+/// Frame timer interval (ms) for dock animations.
+/// Interactive motion (hover, drag, scroll, resize) runs at full cadence; ambient-only
+/// gradient waves run at a gentler cadence to save CPU/GPU and battery.
+pub(crate) fn frame_interval_ms(interactive: bool, warp: bool, on_battery: bool) -> u32 {
+    if interactive {
+        if warp { 33 } else { 12 }
+    } else if warp {
+        if on_battery { 100 } else { 66 }
+    } else if on_battery {
+        50
+    } else {
+        33
+    }
+}
+
 fn rearm_tick(armed: Option<Instant>, wanted: Instant) -> bool {
     armed.is_none_or(|at| wanted + Duration::from_millis(20) < at)
 }
@@ -304,7 +367,13 @@ impl Dock {
                 window: RECT::default(),
                 scale: dpi / 96.0,
                 zones: [Vec::new(), Vec::new(), Vec::new()],
+                inline_docks: Vec::new(),
                 capsules: Vec::new(),
+                content_widths: [0.0; 3],
+                inner_rects: [Rect::default(); 3],
+                zone_scroll: [0.0; 3],
+                zone_scroll_target: [0.0; 3],
+                scroll_loop: false,
                 lift: [Spring::new(1.0, 0.3, 0.8); 3],
                 params: glass::Params::default(),
                 backdrop: None,
@@ -320,6 +389,10 @@ impl Dock {
                 hover: None,
                 hover_pt: None,
                 drag: None,
+                resize_hover: None,
+                resize_drag: None,
+                resize_anim: None,
+                last_resize_click: None,
                 pressed: None,
                 preview: None,
                 targets: None,
@@ -333,6 +406,8 @@ impl Dock {
                 anim_timer: false,
                 on_battery: false,
                 last_frame: Instant::now(),
+                grad_phase: 0.0,
+                grad_last: None,
                 last_live_poll: Instant::now() - Duration::from_secs(10),
                 tick_due: None,
                 tooltip,
@@ -341,6 +416,7 @@ impl Dock {
                 attached: false,
                 primary,
                 multi: false,
+                monitor_device: crate::sys::monitor_device_at(monitor),
                 focus: None,
                 focus_return: None,
                 autohide: None,
@@ -443,13 +519,11 @@ impl Dock {
         let t = self.tokens;
         let env = self.env(&t, cfg);
         let trace = crate::trace();
-        for z in self.zones.iter_mut() {
-            for s in z.iter_mut() {
-                let t0 = trace.then(Instant::now);
-                s.w.attach(&env);
-                if let Some(t0) = t0 {
-                    crate::log(&format!("attach {}: {} ms", s.w.kind().id(), t0.elapsed().as_millis()));
-                }
+        for s in self.zones.iter_mut().flatten().chain(self.inline_docks.iter_mut().flat_map(|d| d.slots.iter_mut())) {
+            let t0 = trace.then(Instant::now);
+            s.w.attach(&env);
+            if let Some(t0) = t0 {
+                crate::log(&format!("attach {}: {} ms", s.w.kind().id(), t0.elapsed().as_millis()));
             }
         }
         self.dirty();
@@ -563,7 +637,12 @@ impl Dock {
 
     fn build_widgets(&mut self, cfg: &Config) {
         // Keep existing widget instances (and their state) when only the order changed.
-        let mut old: Vec<Slot> = self.zones.iter_mut().flat_map(std::mem::take).collect();
+        let mut old: Vec<Slot> = self
+            .zones
+            .iter_mut()
+            .flat_map(std::mem::take)
+            .chain(self.inline_docks.drain(..).flat_map(|d| d.slots))
+            .collect();
         let minimal: [Vec<String>; 3] = [vec!["start".into()], vec!["apps".into()], vec!["clock".into(), "show_desktop".into()]];
         let profile_zones = self.active_profile.zones();
         let zones: [&Vec<String>; 3] = if !self.primary && cfg.secondary_minimal {
@@ -573,7 +652,18 @@ impl Dock {
         } else {
             [&cfg.left, &cfg.center, &cfg.right]
         };
+        let m_opts = if self.primary { None } else { Some(cfg.monitor_opts(&self.monitor_device)) };
         for (zi, ids) in zones.into_iter().enumerate() {
+            if let Some(ref mo) = m_opts {
+                let show = match zi {
+                    0 => mo.show_left,
+                    1 => mo.show_center,
+                    _ => mo.show_right,
+                };
+                if !show {
+                    continue;
+                }
+            }
             for id in ids {
                 let Some(kind) = Kind::from_id(id) else { continue };
                 let slot = match old.iter().position(|s| s.w.kind() == kind) {
@@ -583,21 +673,81 @@ impl Dock {
                 self.zones[zi].push(slot);
             }
         }
+        for cd in &cfg.custom_docks {
+            if !cd.enabled || (cd.main_only && !self.primary) {
+                continue;
+            }
+            let mut slots = Vec::with_capacity(cd.widgets.len());
+            for id in &cd.widgets {
+                let Some(kind) = Kind::from_id(id) else { continue };
+                let slot = match old.iter().position(|s| s.w.kind() == kind) {
+                    Some(i) => old.remove(i),
+                    None => Slot { w: widgets::create(kind), rect: Rect::default(), visible: true },
+                };
+                slots.push(slot);
+            }
+            self.inline_docks.push(InlineDock {
+                id: cd.id.clone(),
+                placement: cd.placement,
+                align: cd.align,
+                width: cd.width,
+                min_width: cd.min_width,
+                max_width: cd.max_width,
+                scroll_on_overflow: cd.scroll_on_overflow,
+                slots,
+                rect: Rect::default(),
+                inner: Rect::default(),
+                content_w: 0.0,
+            });
+        }
+    }
+
+    fn zone_rendered_width(&self, zone: Option<usize>, cfg: &Config) -> Option<f32> {
+        let capsules = theme::resolve_glass(cfg.style, self.tokens.dark, Some(self.tokens.accent), &cfg.glass).capsules;
+        match zone {
+            None => (!capsules).then(|| self.capsules.first().map(|(r, _)| r.w)).flatten(),
+            Some(zi) if zi < 3 => capsules
+                .then(|| {
+                    self.capsules
+                        .iter()
+                        .find(|(r, z)| {
+                            *z == zi
+                                && !self
+                                    .inline_docks
+                                    .iter()
+                                    .any(|d| (d.rect.x - r.x).abs() < 0.5 && (d.rect.w - r.w).abs() < 0.5)
+                        })
+                        .map(|(r, _)| r.w)
+                })
+                .flatten(),
+            Some(zi) => self.inline_docks.get(zi - 100).map(|d| d.rect.w).filter(|&w| w > 0.0),
+        }
     }
 
     pub fn reconfigure(&mut self, gpu: &Gpu, cfg: &Config) {
+        self.monitor_device = crate::sys::monitor_device_at(self.monitor);
         self.active_profile = self.effective_profile(cfg);
-        let before: Vec<Kind> = self.zones.iter().flatten().map(|s| s.w.kind()).collect();
+        let prev_widths: Vec<(Option<usize>, f32)> = [None, Some(0), Some(1), Some(2)]
+            .into_iter()
+            .chain((0..self.inline_docks.len()).map(|i| Some(100 + i)))
+            .filter_map(|z| self.zone_rendered_width(z, cfg).map(|w| (z, w)))
+            .collect();
+        self.resize_anim = None;
+        let before: Vec<Kind> = self
+            .zones
+            .iter()
+            .flatten()
+            .chain(self.inline_docks.iter().flat_map(|d| d.slots.iter()))
+            .map(|s| s.w.kind())
+            .collect();
         self.build_widgets(cfg);
         self.sync_background(cfg);
         if self.attached {
             let t = self.tokens;
             let env = self.env(&t, cfg);
-            for z in self.zones.iter_mut() {
-                for s in z.iter_mut() {
-                    if !before.contains(&s.w.kind()) {
-                        s.w.attach(&env);
-                    }
+            for s in self.zones.iter_mut().flatten().chain(self.inline_docks.iter_mut().flat_map(|d| d.slots.iter_mut())) {
+                if !before.contains(&s.w.kind()) {
+                    s.w.attach(&env);
                 }
             }
         }
@@ -612,8 +762,18 @@ impl Dock {
         // The menu and customize window read settings live; redraw them in place.
         self.panel.invalidate();
         self.place(gpu, cfg);
+        if self.attached && self.motion && self.resize_drag.is_none() {
+            if let Some((zone, prev_w, target_w)) = prev_widths.into_iter().find_map(|(z, prev_w)| {
+                let target_w = self.zone_rendered_width(z, cfg)?;
+                ((target_w - prev_w).abs() > 1.5).then_some((z, prev_w, target_w))
+            }) {
+                self.resize_anim = Some((zone, prev_w, target_w));
+                let t = self.tokens;
+                self.relayout(&t, cfg);
+            }
+        }
         self.notify_all(&Note::Setting, cfg);
-        self.load_backdrop();
+        self.load_backdrop_if_needed();
         self.sync_live(gpu, cfg);
         self.dirty();
     }
@@ -855,33 +1015,70 @@ impl Dock {
         let floating = cfg.mode == DockMode::Floating;
         let focusing = cfg.focus_mode && crate::widgets::focus::is_focusing();
         let edit = self.preview.map(|p| p.edit);
-        let laid = layout::layout(&mut self.zones, &env, width, g.capsules, floating, focusing, edit);
+        let ov = self.layout_override(cfg);
+        let mut inline_in: Vec<layout::InlineDockIn<'_>> = self
+            .inline_docks
+            .iter_mut()
+            .map(|d| layout::InlineDockIn {
+                slots: &mut d.slots,
+                placement: d.placement,
+                align: d.align,
+                width: cfg.effective_custom_dock_width(&self.monitor_device, &d.id, d.width),
+                min_width: d.min_width,
+                max_width: d.max_width,
+                scroll: d.scroll_on_overflow,
+            })
+            .collect();
+        let laid = layout::layout_with(
+            &mut self.zones,
+            &mut inline_in,
+            &env,
+            width,
+            g.capsules,
+            floating,
+            focusing,
+            edit,
+            ov,
+        );
+        drop(inline_in);
+        for (d, out) in self.inline_docks.iter_mut().zip(laid.inline.iter()) {
+            d.rect = out.rect;
+            d.inner = out.inner;
+            d.content_w = out.content_w;
+        }
         self.capsules = laid.capsules;
+        self.content_widths = laid.content_widths;
+        self.inner_rects = laid.inner_rects;
+        self.scroll_loop = g.capsules && cfg.capsules.custom_caps && cfg.capsules.scroll_enabled && cfg.capsules.scroll_loop;
+        self.clamp_zone_scrolls(cfg);
         let gap = laid.gap;
         let targets = self.preview.as_mut().map(|p| {
             p.fits = gap.is_some();
-            dnd::Targets::read(&self.zones, gap.map(|r| (p.edit.gap.zone, r)))
+            let inline_t: Vec<(Rect, &[Slot])> = self.inline_docks.iter().map(|d| (d.rect, d.slots.as_slice())).collect();
+            dnd::Targets::read_with(&self.zones, &inline_t, gap.map(|r| (p.edit.gap.zone, r)))
         });
         self.targets = targets;
 
-        let mut items = Vec::new();
-        for (zi, z) in self.zones.iter().enumerate() {
-            for (i, s) in z.iter().enumerate() {
-                if !s.visible {
-                    continue;
+        if uia::clients_listening() || self.focus.is_some() {
+            let mut items = Vec::new();
+            for (zi, z) in self.zones.iter().enumerate() {
+                for (i, s) in z.iter().enumerate() {
+                    if !s.visible {
+                        continue;
+                    }
+                    let (l, top) = env.to_screen(Pt { x: s.rect.x, y: s.rect.y });
+                    let (rr, bot) = env.to_screen(Pt { x: s.rect.right(), y: s.rect.bottom() });
+                    items.push(uia::UiaItem {
+                        zone: zi,
+                        idx: i,
+                        name: s.w.kind().name(),
+                        screen_rect: RECT { left: l, top, right: rr, bottom: bot },
+                        center_dip: Pt { x: s.rect.cx(), y: s.rect.cy() },
+                    });
                 }
-                let (l, top) = env.to_screen(Pt { x: s.rect.x, y: s.rect.y });
-                let (rr, bot) = env.to_screen(Pt { x: s.rect.right(), y: s.rect.bottom() });
-                items.push(uia::UiaItem {
-                    zone: zi,
-                    idx: i,
-                    name: s.w.kind().name().to_string(),
-                    screen_rect: RECT { left: l, top, right: rr, bottom: bot },
-                    center_dip: Pt { x: s.rect.cx(), y: s.rect.cy() },
-                });
             }
+            uia::update_snapshot(self.hwnd, self.window, items, self.focus);
         }
-        uia::update_snapshot(self.hwnd, self.window, items, self.focus);
     }
 
     fn capture_rect(&self) -> RECT {
@@ -897,7 +1094,12 @@ impl Dock {
     /// synced, which covers every change of settings, fullscreen and session lock.
     fn sync_pulse(&mut self, cfg: &Config) {
         let wanted_here = cfg.pulse.monitors == crate::pulse_config::Monitors::All || self.primary;
-        let want = cfg.effects.music_pulse && wanted_here && self.motion && !self.fullscreen && !self.session_locked;
+        let want = cfg.effects.music_pulse
+            && wanted_here
+            && self.motion
+            && !self.fullscreen
+            && !self.session_locked
+            && !pulse::away::game_or_fullscreen_active();
         if !want {
             self.listener = None;
             if self.pulse_timer.take().is_some() {
@@ -1008,6 +1210,7 @@ impl Dock {
             && live_on
             && !self.fullscreen
             && !self.session_locked
+            && !pulse::away::game_or_fullscreen_active()
             && cfg.style == Style::LiquidGlass;
         if want {
             let now = Instant::now();
@@ -1062,6 +1265,15 @@ impl Dock {
         self.live_timer = period;
     }
 
+    fn load_backdrop_if_needed(&mut self) {
+        let r = self.capture_rect();
+        let key = format!("{},{},{},{}", r.left, r.top, r.right, r.bottom);
+        if self.backdrop.is_some() && self.backdrop_key == key {
+            return;
+        }
+        self.load_backdrop();
+    }
+
     fn load_backdrop(&mut self) {
         let r = self.capture_rect();
         let key = format!("{},{},{},{}", r.left, r.top, r.right, r.bottom);
@@ -1070,7 +1282,20 @@ impl Dock {
             unsafe {
                 let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
             }
-            let pixels = backdrop::query(r).and_then(|wall| backdrop::wallpaper(r, wall));
+            let wall = backdrop::query(r);
+            let mut pixels = if wall.as_ref().is_some_and(backdrop::is_override_wallpaper) {
+                backdrop::capture_desktop_wallpaper(r)
+            } else {
+                None
+            };
+            if pixels.is_none() {
+                pixels = wall.and_then(|w| backdrop::wallpaper(r, w));
+            }
+            if pixels.as_ref().is_none_or(|p| p.luminance() < 0.005) {
+                if let Some(live_wall) = backdrop::capture_desktop_wallpaper(r) {
+                    pixels = Some(live_wall);
+                }
+            }
             events::post(Event::Wallpaper { monitor: key, pixels });
         });
     }
@@ -1175,9 +1400,79 @@ impl Dock {
             moving = true;
             self.move_window(cfg);
         }
+        if let Some((zone, cur_w, target_w)) = self.resize_anim {
+            let diff = target_w - cur_w;
+            if self.motion && diff.abs() > 0.3 {
+                let alpha = 1.0 - (-18.0 * dt).exp();
+                self.resize_anim = Some((zone, cur_w + diff * alpha, target_w));
+                moving = true;
+            } else {
+                self.resize_anim = None;
+            }
+        }
         self.resolve_tokens(cfg);
         let t = self.tokens;
         self.relayout(&t, cfg);
+        // Smooth horizontal scroll, edge auto-pan, and snap-to-slot for overflowing separate capsules.
+        if cfg.capsules.custom_caps && cfg.capsules.scroll_enabled {
+            let mut panning = false;
+            for zi in 0..3 {
+                let overflow = self.zone_overflow(zi);
+                if overflow <= 0.5 {
+                    continue;
+                }
+                let inner = self.inner_rects[zi];
+                if cfg.capsules.scroll_edge_pan {
+                    if let Some(hp) = self.hover_pt {
+                        if inner.contains(hp) {
+                            let edge_w = 18.0_f32.min(inner.w * 0.15);
+                            if hp.x < inner.x + edge_w {
+                                let factor = ((inner.x + edge_w - hp.x) / edge_w).clamp(0.0, 1.0);
+                                self.zone_scroll_target[zi] -= 240.0 * factor * dt;
+                                panning = true;
+                            } else if hp.x > inner.right() - edge_w {
+                                let factor = ((hp.x - (inner.right() - edge_w)) / edge_w).clamp(0.0, 1.0);
+                                self.zone_scroll_target[zi] += 240.0 * factor * dt;
+                                panning = true;
+                            }
+                        }
+                    }
+                }
+                if !self.scroll_loop {
+                    self.zone_scroll_target[zi] = self.zone_scroll_target[zi].clamp(0.0, overflow);
+                }
+                let diff = self.zone_scroll_target[zi] - self.zone_scroll[zi];
+                if self.motion && diff.abs() > 0.2 {
+                    let alpha = 1.0 - (-18.0 * dt).exp();
+                    self.zone_scroll[zi] += diff * alpha;
+                    moving = true;
+                } else {
+                    self.zone_scroll[zi] = self.zone_scroll_target[zi];
+                    if cfg.capsules.scroll_snap && !panning {
+                        let step = crate::widgets::icon_cell(&self.env(&t, cfg));
+                        let mut snapped = (self.zone_scroll_target[zi] / step).round() * step;
+                        if !self.scroll_loop {
+                            if (overflow - self.zone_scroll_target[zi]).abs() < (snapped - self.zone_scroll_target[zi]).abs()
+                                || self.zone_scroll_target[zi] >= overflow - 0.5
+                            {
+                                snapped = overflow;
+                            }
+                            snapped = snapped.clamp(0.0, overflow);
+                        }
+                        if (snapped - self.zone_scroll_target[zi]).abs() > 0.25 {
+                            self.zone_scroll_target[zi] = snapped;
+                            moving = true;
+                        } else {
+                            self.zone_scroll[zi] = snapped;
+                            self.zone_scroll_target[zi] = snapped;
+                        }
+                    }
+                }
+            }
+            if panning {
+                moving = true;
+            }
+        }
         let effects = cfg.effects;
         // Capsules flow to a changed layout. A drag has its own motion, and a minimal
         // dock's capsules already morph.
@@ -1223,7 +1518,7 @@ impl Dock {
         }
 
         let mut g = theme::resolve_glass(cfg.style, t.dark, Some(t.accent), &cfg.glass);
-        let remote = unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0;
+        let remote = crate::sys::remote_session();
         if remote || !crate::sys::transparency_enabled() {
             g.solid = true;
             if !matches!(cfg.style, crate::config::Style::Black | crate::config::Style::White | crate::config::Style::Midnight) {
@@ -1258,6 +1553,28 @@ impl Dock {
         let width = (self.window.right - self.window.left) as f32 / self.scale;
         let height = (self.window.bottom - self.window.top) as f32 / self.scale;
         self.params.set_style(&g, self.scale, cfg.light_angle);
+        let mut ambient_grad = false;
+        let tucked = !cfg.minimal && cfg.slides() && self.shown.value <= 0.01 && self.shown.target <= 0.01;
+        let grad_paused = self.fullscreen || self.session_locked || tucked || pulse::away::game_or_fullscreen_active();
+        if g.grad_anim && self.motion {
+            self.params.grad_anim = 1.0;
+            if !grad_paused {
+                let gdt = self
+                    .grad_last
+                    .replace(started)
+                    .map_or(0.0, |t| started.duration_since(t).as_secs_f32().min(0.2));
+                self.grad_phase = (self.grad_phase + gdt * g.grad_speed).rem_euclid(std::f32::consts::TAU * 100.0);
+                self.params.grad_time = self.grad_phase;
+                ambient_grad = true;
+            } else {
+                self.grad_last = None;
+                self.params.grad_time = self.grad_phase;
+            }
+        } else {
+            self.grad_last = None;
+            self.params.grad_time = 0.0;
+            self.params.grad_anim = 0.0;
+        }
         // The shadow has to end inside the room around the capsules, or the window cuts it.
         self.params.shadow_reach = shape::shadow_reach(self.scale);
         // Neighbouring capsules reach for each other while they flow.
@@ -1321,11 +1638,10 @@ impl Dock {
         };
         // The sliding hover pill goes behind whatever is under the pointer.
         let pill_target = match (effects.sliding_pill, self.hover, self.hover_pt) {
-            (true, Some((z, i)), Some(pt)) if !self.dragging() => self.zones[z]
-                .get(i)
-                .filter(|s| s.visible)
-                .and_then(|s| s.w.hover_rect(pt, s.rect, &env))
-                .map(|r| (shape::group(&self.capsules, z), r)),
+            (true, Some((z, i)), Some(pt)) if !self.dragging() => {
+                let gz = if z >= 100 { 1 } else { z };
+                self.screen_hover_rect(z, i, pt, &env).map(|r| (shape::group(&self.capsules, gz), r))
+            }
             _ => None,
         };
         self.fx.pill.aim(pill_target);
@@ -1334,9 +1650,8 @@ impl Dock {
         let arriving = self.zones.iter().flatten().filter(|s| s.visible).count();
         moving |= self.fx.cascade.step(arriving, now);
         let mut cv = self.surface.begin(gpu, Some((&self.params, bd)));
-        // Thin inner line so solid styles keep an edge (Sui: 1px low-alpha borders).
-        // Docked shoulders have only the glass rim: a rounded rectangle would cut across them.
-        if g.solid && shaped != Shape::Docked {
+        // Thin inner line so light solid styles keep an edge; dark styles stay borderless.
+        if g.solid && !t.dark && shaped != Shape::Docked {
             for (r, _) in self.capsules.iter().filter(|c| open[c.1] >= 0.999) {
                 let radius = r.h * 0.42;
                 let full = shape::glass_rect(*r, radius, shaped, cfg.edge, width);
@@ -1376,61 +1691,228 @@ impl Dock {
             }
         }
         if let Some((r, alpha)) = self.fx.pill.shown() {
-            cv.fill_rrect(r.inset(1.0, 4.0), theme::RADIUS_MD, t.surface3.a(alpha));
+            let pill_zone = self.hover.map(|h| h.0).or_else(|| layout::zone_at(&self.capsules, Pt { x: r.cx(), y: r.cy() }));
+            let clip_inner = pill_zone
+                .filter(|&z| z < 3 && cfg.capsules.custom_caps && cfg.capsules.scroll_enabled && self.zone_overflow(z) > 0.5)
+                .map(|z| self.inner_rects[z]);
+            if let Some(inner) = clip_inner {
+                cv.clip(inner);
+            }
+            let (pill_r, pill_rad) = crate::widgets::apps::highlight_rect(r);
+            cv.fill_rrect(pill_r, pill_rad, t.surface3.a(alpha));
+            if clip_inner.is_some() {
+                cv.unclip();
+            }
         }
         cv.set_text_shadow(crate::render::canvas::TextShadow::from_config(&cfg.text_shadow));
+        let hovered_zone = if cfg.capsules.custom_caps && cfg.capsules.dim_inactive {
+            self.hover.map(|h| h.0).or_else(|| self.hover_pt.and_then(|p| layout::zone_at(&self.capsules, p)))
+        } else {
+            None
+        };
         let mut arrived = 0;
         for (zi, z) in self.zones.iter().enumerate() {
             // Widgets fade in over the last part of the way out, and cost nothing before it.
-            let fade = ((open[shape::group(&self.capsules, zi)] - 0.6) / 0.4).clamp(0.0, 1.0);
+            let mut fade = ((open[shape::group(&self.capsules, zi)] - 0.6) / 0.4).clamp(0.0, 1.0);
             if fade <= 0.0 {
                 continue;
             }
+            if let Some(hz) = hovered_zone {
+                if hz != zi {
+                    fade *= 0.62;
+                }
+            }
+            let overflow = self.zone_overflow(zi);
+            let scrolled = cfg.capsules.custom_caps && cfg.capsules.scroll_enabled && overflow > 0.5;
+            let inner = self.inner_rects[zi];
+            let loop_w = self.zone_loop_len(zi);
+            let scroll_off = if let Some(lw) = loop_w {
+                self.zone_scroll[zi].rem_euclid(lw)
+            } else if scrolled {
+                self.zone_scroll[zi]
+            } else {
+                0.0
+            };
+
             cv.push_opacity(fade);
+            if scrolled {
+                cv.clip(inner);
+            }
             for (i, slot) in z.iter().enumerate() {
                 if !slot.visible {
                     continue;
                 }
-                // A dropped widget fades and settles into its place.
-                let settle = landing.filter(|l| l.0 == slot.w.kind()).map(|l| l.1);
-                let mut r = slot.rect;
-                if let Some(v) = settle {
-                    cv.push_opacity(v);
-                    r.y += (1.0 - v) * if cfg.edge == Edge::Bottom { -8.0 } else { 8.0 };
+                let copies: [f32; 3] = if let Some(lw) = loop_w {
+                    [-scroll_off, -scroll_off + lw, -scroll_off - lw]
+                } else {
+                    [-scroll_off, f32::NAN, f32::NAN]
+                };
+                for dx in copies {
+                    if dx.is_nan() {
+                        continue;
+                    }
+                    let mut r = slot.rect;
+                    r.x += dx;
+                    if scrolled && (r.right() < inner.x || r.x > inner.right()) {
+                        continue;
+                    }
+                    // A dropped widget fades and settles into its place.
+                    let settle = landing.filter(|l| l.0 == slot.w.kind()).map(|l| l.1);
+                    if let Some(v) = settle {
+                        cv.push_opacity(v);
+                        r.y += (1.0 - v) * if cfg.edge == Edge::Bottom { -8.0 } else { 8.0 };
+                    }
+                    // At startup each rises from the screen edge in turn.
+                    let rise = self.fx.cascade.progress(arrived, now);
+                    if let Some(v) = rise {
+                        cv.push_opacity(v);
+                        r.y += (1.0 - v) * if cfg.edge == Edge::Bottom { 10.0 } else { -10.0 };
+                    }
+                    if !effects.sliding_pill && self.hover == Some((zi, i)) && slot.w.hover_pill() {
+                        cv.fill_rrect(r.inset(1.0, 4.0), theme::RADIUS_MD, t.surface3);
+                    }
+                    let taper = if scrolled && cfg.capsules.carousel_taper && r.w <= env.bar * 1.5 {
+                        layout::carousel_taper_scale(r.cx(), inner, env.bar)
+                    } else {
+                        1.0
+                    };
+                    let squash_k = self.fx.squash.scale(slot.w.kind()).unwrap_or(1.0) * taper;
+                    let xform = if (squash_k - 1.0).abs() > 0.001 {
+                        Some(cv.push_transform(Pt { x: r.cx(), y: r.cy() }, 0.0, squash_k, squash_k))
+                    } else {
+                        None
+                    };
+                    slot.w.draw(&mut cv, r, &env);
+                    if let Some(old) = xform {
+                        cv.pop_transform(old);
+                    }
+                    if rise.is_some() {
+                        cv.pop_opacity();
+                    }
+                    if settle.is_some() {
+                        cv.pop_opacity();
+                    }
+                    if self.focus == Some((zi, i)) {
+                        cv.stroke_rrect(r.inset(1.0, 3.0), theme::RADIUS_MD, t.accent, 2.0);
+                    }
                 }
-                // At startup each rises from the screen edge in turn.
-                let rise = self.fx.cascade.progress(arrived, now);
                 arrived += 1;
-                if let Some(v) = rise {
-                    cv.push_opacity(v);
-                    r.y += (1.0 - v) * if cfg.edge == Edge::Bottom { 10.0 } else { -10.0 };
-                }
-                if !effects.sliding_pill && self.hover == Some((zi, i)) && slot.w.hover_pill() {
-                    cv.fill_rrect(slot.rect.inset(1.0, 4.0), theme::RADIUS_MD, t.surface3);
-                }
-                let squash = self.fx.squash.scale(slot.w.kind()).map(|k| cv.push_transform(Pt { x: r.cx(), y: r.cy() }, 0.0, k, k));
-                slot.w.draw(&mut cv, r, &env);
-                if let Some(old) = squash {
-                    cv.pop_transform(old);
-                }
-                if rise.is_some() {
-                    cv.pop_opacity();
-                }
-                if settle.is_some() {
-                    cv.pop_opacity();
-                }
-                if self.focus == Some((zi, i)) {
-                    cv.stroke_rrect(slot.rect.inset(1.0, 3.0), theme::RADIUS_MD, t.accent, 2.0);
-                }
                 if slot.w.animating() {
                     moving = true;
                     anim_by.push(slot.w.kind().id());
                 }
             }
+            if scrolled {
+                cv.unclip();
+                if cfg.capsules.scroll_edge_fade {
+                    let left_clipped = loop_w.is_some() || scroll_off > 1.0;
+                    let right_clipped = loop_w.is_some() || scroll_off < overflow - 1.0;
+                    if left_clipped {
+                        cv.icon("chevron_left", inner.x - layout::SCROLL_ARROW_W / 2.0, inner.cy(), 13.0, t.text, false);
+                    }
+                    if right_clipped {
+                        cv.icon("chevron_right", inner.right() + layout::SCROLL_ARROW_W / 2.0, inner.cy(), 13.0, t.text, false);
+                    }
+                }
+                if cfg.capsules.scroll_indicator && loop_w.is_none() && self.content_widths[zi] > 0.0 {
+                    let frac_w = (inner.w / self.content_widths[zi]).clamp(0.12, 1.0);
+                    let thumb_w = (inner.w * frac_w).max(16.0);
+                    let prog = (scroll_off / overflow).clamp(0.0, 1.0);
+                    let thumb_x = inner.x + (inner.w - thumb_w) * prog;
+                    let thumb_y = if cfg.edge == Edge::Top { inner.y + 1.5 } else { inner.bottom() - 3.5 };
+                    cv.fill_rrect(Rect::new(thumb_x, thumb_y, thumb_w, 2.0), 1.0, t.text3.a(0.55));
+                }
+            }
             cv.pop_opacity();
         }
-        if let Some((sk, kind)) = skeleton {
+        if let Some((mut sk, kind)) = skeleton {
+            if let Some(p) = self.preview {
+                let gz = p.edit.gap.zone;
+                let pad_w = if cfg.capsules.custom_caps { cfg.capsules.capsule_pad.unwrap_or(PAD) } else { PAD };
+                let cap_bounds = if gz >= 100 {
+                    self.inline_docks.get(gz - 100).map(|d| d.rect.inset(pad_w, 0.0))
+                } else if g.capsules {
+                    self.capsules.iter().find(|c| c.1 == gz).map(|c| c.0.inset(pad_w, 0.0))
+                } else {
+                    self.capsules.first().map(|c| c.0.inset(pad_w, 0.0))
+                };
+                let slots: Option<&[Slot]> = if gz >= 100 {
+                    self.inline_docks.get(gz - 100).map(|d| d.slots.as_slice())
+                } else {
+                    self.zones.get(gz).map(Vec::as_slice)
+                };
+                let (mut lo, mut hi) = cap_bounds.map_or((sk.rect.x, sk.rect.right()), |b| (b.x, b.right()));
+                if let Some(sl) = slots {
+                    let mut before_idx = None;
+                    if let Some(bk) = p.edit.gap.before {
+                        before_idx = sl.iter().position(|s| s.visible && s.w.kind() == bk);
+                    }
+                    let prev_end = sl[..before_idx.unwrap_or(sl.len())]
+                        .iter()
+                        .rev()
+                        .find(|s| s.visible && s.w.kind() != p.edit.skip)
+                        .map(|s| s.rect.right() + SPACING);
+                    let next_start = before_idx
+                        .and_then(|i| sl[i..].iter().find(|s| s.visible && s.w.kind() != p.edit.skip))
+                        .map(|s| s.rect.x - SPACING);
+                    if let Some(pe) = prev_end {
+                        lo = lo.max(pe);
+                    }
+                    if let Some(ns) = next_start {
+                        hi = hi.min(ns);
+                    }
+                }
+                let x = sk.rect.x.max(lo);
+                let right = sk.rect.right().min(hi.max(lo));
+                sk.rect = Rect::new(x, sk.rect.y, (right - x).max(0.0), sk.rect.h);
+            }
             dnd::draw_skeleton(&mut cv, sk, kind, &env);
+        }
+        for (idx, idock) in self.inline_docks.iter().enumerate() {
+            let zi = 100 + idx;
+            let clipped = idock.scroll_on_overflow && idock.content_w > idock.inner.w + 0.5;
+            if clipped {
+                cv.clip(idock.inner);
+            }
+            for (i, slot) in idock.slots.iter().enumerate() {
+                if !slot.visible {
+                    continue;
+                }
+                if !effects.sliding_pill && self.hover == Some((zi, i)) && slot.w.hover_pill() {
+                    cv.fill_rrect(slot.rect.inset(1.0, 4.0), theme::RADIUS_MD, t.surface3);
+                }
+                slot.w.draw(&mut cv, slot.rect, &env);
+                if slot.w.animating() {
+                    moving = true;
+                    anim_by.push(slot.w.kind().id());
+                }
+            }
+            if clipped {
+                cv.unclip();
+            }
+        }
+        let grip = self
+            .resize_drag
+            .and_then(|d| {
+                if let Some(zi) = d.zone {
+                    if zi >= 100 {
+                        self.inline_docks.get(zi - 100).map(|idock| (d.edge, idock.rect, true))
+                    } else {
+                        self.capsules.iter().find(|c| c.1 == zi).map(|(r, _)| (d.edge, *r, true))
+                    }
+                } else {
+                    self.capsules.first().map(|(r, _)| (d.edge, *r, true))
+                }
+            })
+            .or_else(|| self.resize_hover.map(|(_, edge, r)| (edge, r, false)));
+        if let Some((edge, r, dragging)) = grip {
+            let gh = (r.h - 14.0).max(12.0);
+            let gx = match edge {
+                ResizeEdge::Left => r.x + 2.0,
+                ResizeEdge::Right => r.right() - 4.0,
+            };
+            let alpha = if dragging { 0.95 } else { 0.65 };
+            cv.fill_rrect(Rect::new(gx, r.cy() - gh * 0.5, 2.0, gh), 1.0, t.accent.a(alpha));
         }
         drop(cv);
         // Still again with no drag over the dock: the springs are no longer needed. This
@@ -1472,17 +1954,28 @@ impl Dock {
                 app::defer(app::sync_monitors);
             }
         }
+        if let Some(d) = self.resize_drag {
+            let tip = format!("{} px", d.live_w.round() as i32);
+            let anchor_x = self.window.left + (d.anchor_x * self.scale).round() as i32;
+            let edge_y = match cfg.edge {
+                Edge::Bottom => self.window.top,
+                Edge::Top => self.window.bottom,
+            };
+            self.tooltip.show(gpu, &t, &tip, anchor_x, edge_y, cfg.edge, self.monitor, self.scale);
+        }
         self.frame_ms = started.elapsed().as_secs_f32() * 1000.0;
+        let interactive_moving = moving;
+        let any_moving = interactive_moving || ambient_grad;
         if crate::trace() {
             let lifts: Vec<String> = self.lift.iter().map(|l| format!("{:.3}", l.value)).collect();
-            crate::log(&format!("frame {} {:.2} ms moving={moving} by={anim_by:?} lift={lifts:?} glass_cached={}", self.frames, self.frame_ms, self.surface.glass_was_cached()));
+            crate::log(&format!("frame {} {:.2} ms moving={any_moving} by={anim_by:?} lift={lifts:?} glass_cached={}", self.frames, self.frame_ms, self.surface.glass_was_cached()));
         }
-        if moving && !self.anim_timer {
+        if any_moving && !self.anim_timer {
             // Pace animations with a timer instead of posting back-to-back frame messages:
             // Win32 input messages (clicks, moves, wheel) always preempt WM_TIMER, and
             // `dirty()`/`dirty_own()` can still trigger an immediate frame on interaction.
             self.anim_timer = true;
-            let ms = if gpu.warp { 33 } else { 12 };
+            let ms = frame_interval_ms(interactive_moving, gpu.warp, self.on_battery);
             unsafe {
                 let _ = SetTimer(Some(self.hwnd), T_FRAME, ms, None);
             }
@@ -1533,6 +2026,16 @@ impl Dock {
                 }
             }
         }
+        for (idx, idock) in self.inline_docks.iter_mut().enumerate() {
+            let zi = 100 + idx;
+            for (i, s) in idock.slots.iter_mut().enumerate() {
+                let changed = s.w.notify(n, &env);
+                any |= changed;
+                if changed && self.hover == Some((zi, i)) {
+                    hovered = true;
+                }
+            }
+        }
         self.panel.notify(n, &env);
         if any {
             self.dirty();
@@ -1540,14 +2043,97 @@ impl Dock {
         hovered
     }
 
+    fn zone_overflow(&self, zi: usize) -> f32 {
+        if zi >= 3 {
+            return 0.0;
+        }
+        (self.content_widths[zi] - self.inner_rects[zi].w).max(0.0)
+    }
+
+    fn zone_loop_len(&self, zi: usize) -> Option<f32> {
+        if zi < 3 && self.scroll_loop && self.zone_overflow(zi) > 0.5 {
+            Some(self.content_widths[zi] + SPACING)
+        } else {
+            None
+        }
+    }
+
+    fn clamp_zone_scrolls(&mut self, cfg: &Config) {
+        let on = cfg.capsules.custom_caps && cfg.capsules.scroll_enabled;
+        for zi in 0..3 {
+            let overflow = self.zone_overflow(zi);
+            if !on || overflow <= 0.5 {
+                self.zone_scroll[zi] = 0.0;
+                self.zone_scroll_target[zi] = 0.0;
+            } else if !self.scroll_loop {
+                self.zone_scroll[zi] = self.zone_scroll[zi].clamp(0.0, overflow);
+                self.zone_scroll_target[zi] = self.zone_scroll_target[zi].clamp(0.0, overflow);
+            }
+        }
+    }
+
+    fn map_zone_pt(&self, zi: usize, p: Pt) -> Option<Pt> {
+        if zi >= 3 {
+            return Some(p);
+        }
+        let overflow = self.zone_overflow(zi);
+        if overflow <= 0.5 {
+            return Some(p);
+        }
+        let inner = self.inner_rects[zi];
+        if !inner.contains(p) {
+            return None;
+        }
+        let vx = if let Some(loop_w) = self.zone_loop_len(zi) {
+            let off = self.zone_scroll[zi].rem_euclid(loop_w);
+            inner.x + ((p.x - inner.x) + off).rem_euclid(loop_w)
+        } else {
+            p.x + self.zone_scroll[zi]
+        };
+        Some(Pt { x: vx, y: p.y })
+    }
+
+    fn screen_hover_rect(&self, z: usize, i: usize, pt: Pt, env: &Env) -> Option<Rect> {
+        let vp = self.map_zone_pt(z, pt)?;
+        let s = self.slot_at(z, i).filter(|s| s.visible)?;
+        let mut r = s.w.hover_rect(vp, s.rect, env)?;
+        let overflow = self.zone_overflow(z);
+        if z < 3 && overflow > 0.5 && env.cfg.capsules.custom_caps && env.cfg.capsules.scroll_enabled {
+            let inner = self.inner_rects[z];
+            if let Some(lw) = self.zone_loop_len(z) {
+                let off = self.zone_scroll[z].rem_euclid(lw);
+                r.x -= off;
+                if r.right() < inner.x {
+                    r.x += lw;
+                } else if r.x > inner.right() {
+                    r.x -= lw;
+                }
+            } else {
+                r.x -= self.zone_scroll[z];
+            }
+        }
+        Some(r)
+    }
+
     fn hit(&self, p: Pt) -> Option<(usize, usize)> {
+        for (idx, idock) in self.inline_docks.iter().enumerate() {
+            if !idock.rect.contains(p) {
+                continue;
+            }
+            if let Some((i, _)) = idock.slots.iter().enumerate().find(|(_, s)| s.visible && s.rect.contains(p)) {
+                return Some((100 + idx, i));
+            }
+        }
         for (zi, z) in self.zones.iter().enumerate() {
             // Nothing to point at on a tucked-away part of a minimal dock.
             if self.minimal && self.reveal[shape::group(&self.capsules, zi)].target < 1.0 {
                 continue;
             }
+            let Some(vp) = self.map_zone_pt(zi, p) else {
+                continue;
+            };
             for (i, s) in z.iter().enumerate() {
-                if s.visible && s.rect.contains(p) {
+                if s.visible && s.rect.contains(vp) {
                     return Some((zi, i));
                 }
             }
@@ -1570,7 +2156,188 @@ impl Dock {
         }
     }
 
-    fn on_move(&mut self, p: Pt, cfg: &Config) {
+    fn slot_at(&self, z: usize, i: usize) -> Option<&Slot> {
+        if z >= 100 {
+            self.inline_docks.get(z - 100).and_then(|d| d.slots.get(i))
+        } else {
+            self.zones.get(z).and_then(|v| v.get(i))
+        }
+    }
+
+    fn slot_at_mut(&mut self, z: usize, i: usize) -> Option<&mut Slot> {
+        if z >= 100 {
+            self.inline_docks.get_mut(z - 100).and_then(|d| d.slots.get_mut(i))
+        } else {
+            self.zones.get_mut(z).and_then(|v| v.get_mut(i))
+        }
+    }
+
+    fn layout_override(&self, cfg: &Config) -> layout::LayoutOverride {
+        let live_resize = self
+            .resize_drag
+            .map(|d| (d.zone, d.live_w))
+            .or_else(|| self.resize_anim.map(|(z, cur, _)| (z, cur)));
+        let capsule_bounds = (!cfg.drag_resize_sync).then(|| [0, 1, 2].map(|zi| cfg.effective_capsule_bounds(&self.monitor_device, zi)));
+        layout::LayoutOverride {
+            live_resize,
+            bar_width: cfg.effective_bar_width(&self.monitor_device),
+            capsule_bounds,
+            force_scroll: false,
+        }
+    }
+
+    fn resize_hit(&self, p: Pt, cfg: &Config) -> Option<(Option<usize>, ResizeEdge, Rect)> {
+        if !cfg.drag_resize || self.drag.is_some() || self.pressed.is_some() || self.preview.is_some() {
+            return None;
+        }
+        for (idx, idock) in self.inline_docks.iter().enumerate() {
+            let r = idock.rect;
+            if p.y >= r.y && p.y <= r.bottom() {
+                if (p.x - r.x).abs() <= RESIZE_HIT_PX {
+                    return Some((Some(100 + idx), ResizeEdge::Left, r));
+                }
+                if (p.x - r.right()).abs() <= RESIZE_HIT_PX {
+                    return Some((Some(100 + idx), ResizeEdge::Right, r));
+                }
+            }
+        }
+        let g = theme::resolve_glass(cfg.style, self.tokens.dark, Some(self.tokens.accent), &cfg.glass);
+        let bar_resizable = !g.capsules && cfg.mode == DockMode::Floating;
+        if !g.capsules && !bar_resizable {
+            return None;
+        }
+        for &(r, zi) in &self.capsules {
+            if p.y < r.y || p.y > r.bottom() {
+                continue;
+            }
+            let zone_key = if g.capsules { Some(zi) } else { None };
+            if (p.x - r.x).abs() <= RESIZE_HIT_PX {
+                return Some((zone_key, ResizeEdge::Left, r));
+            }
+            if (p.x - r.right()).abs() <= RESIZE_HIT_PX {
+                return Some((zone_key, ResizeEdge::Right, r));
+            }
+        }
+        None
+    }
+
+    fn apply_resize_bounds(min_f: &mut Option<f32>, max_f: &mut Option<f32>, w: f32, content_w: f32, min_lo: f32, max_lo: f32) {
+        if w < content_w - 0.5 {
+            *max_f = Some(w.max(max_lo));
+            if min_f.is_some_and(|m| m > w) {
+                *min_f = None;
+            }
+        } else {
+            *min_f = Some(w.max(min_lo));
+            if max_f.is_some_and(|m| m < w) {
+                *max_f = None;
+            }
+        }
+    }
+
+    fn commit_resize(&self, d: ResizeDrag) {
+        let w = d.live_w.round();
+        let inline_id = d.zone.and_then(|z| (z >= 100).then(|| self.inline_docks.get(z - 100).map(|d| d.id.clone())).flatten());
+        let device = self.monitor_device.clone();
+        app::update_config(move |c| {
+            if !c.drag_resize_sync && !device.trim().is_empty() {
+                let mr = c.monitor_resizes.entry(device).or_default();
+                if let Some(id) = inline_id {
+                    mr.custom_docks.insert(id, w.max(80.0));
+                    return;
+                }
+                match d.zone {
+                    None => mr.bar_width = Some(w),
+                    Some(1) => Self::apply_resize_bounds(&mut mr.min_center_width, &mut mr.max_center_width, w, d.content_w, 80.0, 200.0),
+                    Some(0) => Self::apply_resize_bounds(&mut mr.min_left_width, &mut mr.max_left_width, w, d.content_w, 60.0, 100.0),
+                    Some(2) => Self::apply_resize_bounds(&mut mr.min_right_width, &mut mr.max_right_width, w, d.content_w, 60.0, 100.0),
+                    _ => {}
+                }
+                return;
+            }
+            if let Some(id) = inline_id {
+                if let Some(cd) = c.custom_docks.iter_mut().find(|x| x.id == id) {
+                    cd.width = Some(w.max(80.0));
+                }
+                return;
+            }
+            match d.zone {
+                None => c.bar_width = Some(w),
+                Some(1) => {
+                    c.capsules.custom_caps = true;
+                    Self::apply_resize_bounds(&mut c.capsules.min_center_width, &mut c.capsules.max_center_width, w, d.content_w, 80.0, 200.0);
+                }
+                Some(0) => {
+                    c.capsules.custom_caps = true;
+                    Self::apply_resize_bounds(&mut c.capsules.min_left_width, &mut c.capsules.max_left_width, w, d.content_w, 60.0, 100.0);
+                }
+                Some(2) => {
+                    c.capsules.custom_caps = true;
+                    Self::apply_resize_bounds(&mut c.capsules.min_right_width, &mut c.capsules.max_right_width, w, d.content_w, 60.0, 100.0);
+                }
+                _ => {}
+            }
+        });
+    }
+
+    fn reset_resize_width(&self, zone: Option<usize>) {
+        let inline_id = zone.and_then(|z| (z >= 100).then(|| self.inline_docks.get(z - 100).map(|d| d.id.clone())).flatten());
+        let device = self.monitor_device.clone();
+        app::update_config(move |c| {
+            if !c.drag_resize_sync && !device.trim().is_empty() {
+                if let Some(mr) = c.monitor_resizes.get_mut(&device) {
+                    if let Some(id) = inline_id {
+                        mr.custom_docks.remove(&id);
+                    } else {
+                        match zone {
+                            None => mr.bar_width = None,
+                            Some(1) => {
+                                mr.min_center_width = None;
+                                mr.max_center_width = None;
+                            }
+                            Some(0) => {
+                                mr.min_left_width = None;
+                                mr.max_left_width = None;
+                            }
+                            Some(2) => {
+                                mr.min_right_width = None;
+                                mr.max_right_width = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if mr.is_empty() {
+                        c.monitor_resizes.remove(&device);
+                    }
+                }
+                return;
+            }
+            if let Some(id) = inline_id {
+                if let Some(cd) = c.custom_docks.iter_mut().find(|x| x.id == id) {
+                    cd.width = None;
+                }
+                return;
+            }
+            match zone {
+                None => c.bar_width = None,
+                Some(1) => {
+                    c.capsules.min_center_width = None;
+                    c.capsules.max_center_width = None;
+                }
+                Some(0) => {
+                    c.capsules.min_left_width = None;
+                    c.capsules.max_left_width = None;
+                }
+                Some(2) => {
+                    c.capsules.min_right_width = None;
+                    c.capsules.max_right_width = None;
+                }
+                _ => {}
+            }
+        });
+    }
+
+    fn on_move(&mut self, p: Pt, _gpu: &Gpu, cfg: &Config) {
         unsafe {
             let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
             let _ = TrackMouseEvent(&mut tme);
@@ -1585,6 +2352,40 @@ impl Dock {
                 self.shown.set(1.0);
                 self.dirty_own();
             }
+        }
+        if let Some(mut d) = self.resize_drag {
+            let raw_delta = match d.edge {
+                ResizeEdge::Left => d.start_x - p.x,
+                ResizeEdge::Right => p.x - d.start_x,
+            };
+            let delta = if d.symmetric { raw_delta * 2.0 } else { raw_delta };
+            let win_w = (self.window.right - self.window.left) as f32 / self.scale;
+            let min_w = if d.zone.is_none() { 160.0 } else if d.zone == Some(1) { 80.0 } else { 60.0 };
+            let max_w = (win_w - 24.0).max(min_w);
+            let mut next_w = (d.start_w + delta).clamp(min_w, max_w);
+            let shift_down = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+            if !shift_down && (next_w - d.content_w).abs() <= 8.0 {
+                next_w = d.content_w.clamp(min_w, max_w);
+            }
+            if (next_w - d.live_w).abs() < 0.25 && (p.x - d.anchor_x).abs() < 0.5 {
+                return;
+            }
+            d.live_w = next_w;
+            d.anchor_x = p.x;
+            self.resize_drag = Some(d);
+            self.dirty_own();
+            return;
+        }
+        let rh = self.resize_hit(p, cfg);
+        if rh != self.resize_hover {
+            self.resize_hover = rh;
+            self.dirty_own();
+        }
+        if rh.is_some() {
+            if self.hover.take().is_some() {
+                self.dirty_own();
+            }
+            return;
         }
         if let Some(d) = self.drag.as_mut() {
             let started = !d.active && (p.x - d.start.x).abs() > 6.0;
@@ -1603,21 +2404,31 @@ impl Dock {
             }
         }
         if let Some(kind) = self.pressed {
-            if let Some((z, i)) = self
+            let found = self
                 .zones
                 .iter()
                 .enumerate()
                 .find_map(|(zi, z)| z.iter().position(|s| s.w.kind() == kind).map(|si| (zi, si)))
-            {
+                .or_else(|| {
+                    self.inline_docks
+                        .iter()
+                        .enumerate()
+                        .find_map(|(idx, d)| d.slots.iter().position(|s| s.w.kind() == kind).map(|si| (100 + idx, si)))
+                });
+            if let Some((z, i)) = found {
                 let t = self.tokens;
                 let env = self.env(&t, cfg);
-                let s = &mut self.zones[z][i];
-                let redraw = s.w.drag_move(p, s.rect, &env);
-                if s.w.dragging() {
+                let dragging = if let Some(s) = self.slot_at_mut(z, i) {
+                    let redraw = s.w.drag_move(p, s.rect, &env);
+                    (s.w.dragging(), redraw)
+                } else {
+                    (false, false)
+                };
+                if dragging.0 {
                     if self.hover.take().is_some() {
                         self.tooltip.hide();
                     }
-                    if redraw {
+                    if dragging.1 {
                         self.dirty_own();
                     }
                     return;
@@ -1630,7 +2441,7 @@ impl Dock {
         let mut redraw = false;
         if h != self.hover {
             if let Some((z, i)) = self.hover {
-                if let Some(s) = self.zones[z].get_mut(i) {
+                if let Some(s) = self.slot_at_mut(z, i) {
                     let _ = s.w.hover(None, s.rect, &env);
                 }
             }
@@ -1639,8 +2450,10 @@ impl Dock {
             self.tooltip.hide();
         }
         if let Some((z, i)) = h {
-            let s = &mut self.zones[z][i];
-            redraw |= s.w.hover(Some(p), s.rect, &env);
+            let vp = if z < 3 { self.map_zone_pt(z, p).unwrap_or(p) } else { p };
+            if let Some(s) = self.slot_at_mut(z, i) {
+                redraw |= s.w.hover(Some(vp), s.rect, &env);
+            }
         }
         if self.hover_pt.map(|o| (o.x - p.x).abs() + (o.y - p.y).abs() > 2.0).unwrap_or(true) {
             unsafe {
@@ -1650,10 +2463,7 @@ impl Dock {
         // The spotlight follows the pointer; the pill moves when what is under it does.
         redraw |= cfg.effects.spotlight && self.hover_pt != Some(p);
         if cfg.effects.sliding_pill && !redraw {
-            let under = h.and_then(|(z, i)| {
-                let s = self.zones[z].get(i)?;
-                s.w.hover_rect(p, s.rect, &self.env(&t, cfg))
-            });
+            let under = h.and_then(|(z, i)| self.screen_hover_rect(z, i, p, &self.env(&t, cfg)));
             redraw = under != self.fx.pill.target();
         }
         self.hover_pt = Some(p);
@@ -1666,9 +2476,12 @@ impl Dock {
         let t = self.tokens;
         let env = self.env(&t, cfg);
         if let Some((z, i)) = self.hover.take() {
-            if let Some(s) = self.zones[z].get_mut(i) {
+            if let Some(s) = self.slot_at_mut(z, i) {
                 s.w.hover(None, s.rect, &env);
             }
+        }
+        if self.resize_hover.take().is_some() {
+            self.dirty_own();
         }
         self.hover_pt = None;
         self.tooltip.hide();
@@ -1697,6 +2510,12 @@ impl Dock {
 
     /// Forgets a drag along this dock without moving anything.
     fn cancel_drag(&mut self, cfg: &Config) {
+        if self.resize_drag.take().is_some() {
+            self.tooltip.hide();
+            let t = self.tokens;
+            self.relayout(&t, cfg);
+            self.dirty_own();
+        }
         self.release_press(cfg);
         if self.drag.take().is_some_and(|d| d.active) {
             self.clear_preview(cfg);
@@ -1746,7 +2565,7 @@ impl Dock {
         let (Some((z, i)), Some(p)) = (self.hover, self.hover_pt) else { return };
         let t = self.tokens;
         let env = self.env(&t, cfg);
-        let s = &self.zones[z][i];
+        let Some(s) = self.slot_at(z, i) else { return };
         let Some(text) = s.w.tooltip(p, s.rect, &env) else { return };
         let anchor = env.to_screen(Pt { x: p.x.clamp(s.rect.x, s.rect.right()), y: 0.0 });
         let edge_y = match cfg.edge {
@@ -1762,7 +2581,13 @@ impl Dock {
         if let Some(kind) = self.pressed.take() {
             let t = self.tokens;
             let env = self.env(&t, cfg);
-            if let Some(s) = self.zones.iter_mut().flatten().find(|s| s.w.kind() == kind) {
+            if let Some(s) = self
+                .zones
+                .iter_mut()
+                .flatten()
+                .chain(self.inline_docks.iter_mut().flat_map(|d| d.slots.iter_mut()))
+                .find(|s| s.w.kind() == kind)
+            {
                 redraw |= s.w.press(None, s.rect, &env);
             }
         }
@@ -1773,8 +2598,43 @@ impl Dock {
 
     fn on_button_down(&mut self, p: Pt, cfg: &Config) {
         self.tooltip.hide();
+        if let Some((zone, edge, r)) = self.resize_hit(p, cfg) {
+            let now = Instant::now();
+            let is_dbl = self
+                .last_resize_click
+                .is_some_and(|(t, z, e)| z == zone && e == edge && now.duration_since(t) <= Duration::from_millis(400));
+            if is_dbl {
+                self.last_resize_click = None;
+                self.resize_drag = None;
+                self.reset_resize_width(zone);
+                return;
+            }
+            self.last_resize_click = Some((now, zone, edge));
+            let pad_w = if cfg.capsules.custom_caps { cfg.capsules.capsule_pad.unwrap_or(PAD) } else { PAD };
+            let content_w = match zone {
+                Some(z) if z >= 100 => self.inline_docks.get(z - 100).map_or(r.w, |d| d.content_w + 2.0 * pad_w),
+                _ => self.content_widths[zone.unwrap_or(1)] + 2.0 * pad_w,
+            };
+            let symmetric = zone.is_none() || zone == Some(1) || zone.is_some_and(|z| z >= 100);
+            self.resize_anim = None;
+            self.resize_drag = Some(ResizeDrag {
+                zone,
+                edge,
+                start_x: p.x,
+                anchor_x: p.x,
+                start_w: r.w,
+                content_w,
+                live_w: r.w,
+                symmetric,
+            });
+            unsafe {
+                SetCapture(self.hwnd);
+            }
+            self.dirty_own();
+            return;
+        }
         if let Some((z, i)) = self.hit(p) {
-            let kind = self.zones[z][i].w.kind();
+            let Some(kind) = self.slot_at(z, i).map(|s| s.w.kind()) else { return };
             let mut redraw = false;
             if self.motion && cfg.effects.liquid_press {
                 self.fx.dip.press(p, Instant::now());
@@ -1782,11 +2642,12 @@ impl Dock {
             }
             let t = self.tokens;
             let env = self.env(&t, cfg);
-            let s = &mut self.zones[z][i];
+            let motion = self.motion;
+            let Some(s) = self.slot_at_mut(z, i) else { return };
             if s.w.press(Some(p), s.rect, &env) {
                 self.pressed = Some(kind);
                 redraw = true;
-            } else if self.motion && cfg.effects.press_squish && s.w.press_whole() {
+            } else if motion && cfg.effects.press_squish && s.w.press_whole() {
                 self.fx.squash.down(kind);
                 redraw = true;
             }
@@ -1806,6 +2667,19 @@ impl Dock {
         unsafe {
             let _ = ReleaseCapture();
         }
+        if btn == Btn::Left {
+            if let Some(d) = self.resize_drag.take() {
+                self.tooltip.hide();
+                if (d.live_w - d.start_w).abs() >= 1.0 {
+                    self.commit_resize(d);
+                } else {
+                    let t = self.tokens;
+                    self.relayout(&t, cfg);
+                    self.dirty_own();
+                }
+                return;
+            }
+        }
         let widget_dragged = self.pressed.is_some_and(|kind| {
             self.zones.iter().flatten().find(|s| s.w.kind() == kind).is_some_and(|s| s.w.dragging())
         });
@@ -1818,7 +2692,8 @@ impl Dock {
             if d.active {
                 self.preview_at(d.kind, p.x, cfg);
                 if let Some((kind, gap)) = self.take_drop(cfg) {
-                    dnd::commit(kind, gap);
+                    let inline_id = self.inline_id_for_gap(gap);
+                    dnd::commit(inline_id, kind, gap);
                 }
                 app::defer(|| {
                     app::with(dnd::end_ghost);
@@ -1832,15 +2707,15 @@ impl Dock {
         let hit = self.hit(p);
         let handled = match hit {
             Some((z, i)) => {
-                let s = &mut self.zones[z][i];
-                s.w.click(p, s.rect, btn, Self::mods(), &env)
+                let vp = if z < 3 { self.map_zone_pt(z, p).unwrap_or(p) } else { p };
+                self.slot_at_mut(z, i).is_some_and(|s| s.w.click(vp, s.rect, btn, Self::mods(), &env))
             }
             None => false,
         };
         if handled {
             self.dirty();
         } else if btn == Btn::Right {
-            let on = hit.map(|(z, i)| self.zones[z][i].w.kind());
+            let on = hit.and_then(|(z, i)| self.slot_at(z, i).map(|s| s.w.kind()));
             self.show_menu_at(p, on, cfg);
         }
     }
@@ -1899,11 +2774,28 @@ impl Dock {
     /// The dock's right-click menu at `p`: the one for widget `on`, or the dock's own. Opened
     /// here (not deferred) so this dock's panel host, monitor and DPI show it.
     fn show_menu_at(&mut self, p: Pt, on: Option<Kind>, cfg: &Config) {
-        let zone = self.hit(p).map(|h| h.0).unwrap_or_else(|| layout::zone_at(&self.capsules, p).unwrap_or(2));
+        let raw_zone = self.hit(p).map(|h| h.0).unwrap_or_else(|| {
+            self.inline_docks
+                .iter()
+                .enumerate()
+                .find(|(_, d)| d.rect.contains(p))
+                .map(|(i, _)| 100 + i)
+                .or_else(|| layout::zone_at(&self.capsules, p))
+                .unwrap_or(2)
+        });
+        let zone = if raw_zone >= 100 { 1 } else { raw_zone.min(2) };
+        let g = theme::resolve_glass(cfg.style, self.tokens.dark, Some(self.tokens.accent), &cfg.glass);
+        let align_target = if raw_zone >= 100 {
+            self.inline_docks.get(raw_zone - 100).map(|d| menu::AlignTarget::CustomDock(d.id.clone()))
+        } else if g.capsules {
+            Some(menu::AlignTarget::Zone(raw_zone.min(2)))
+        } else {
+            Some(menu::AlignTarget::Zone(1))
+        };
         let t = self.tokens;
         let screen = self.env(&t, cfg).to_screen(p);
         let own = on.map(|k| self.widget_menu(k, cfg)).unwrap_or_default();
-        menu::show(on, own, zone, screen);
+        menu::show(on, own, zone, align_target, screen);
     }
 
     /// Shift+right-click: the dock's own menu wherever the pointer is, over widgets and apps
@@ -1917,7 +2809,7 @@ impl Dock {
         self.show_menu_at(p, None, cfg);
     }
 
-    fn on_wheel(&mut self, wp: WPARAM, lp: LPARAM, gpu: &Gpu, cfg: &Config) {
+    fn on_wheel(&mut self, wp: WPARAM, lp: LPARAM, gpu: &Gpu, cfg: &Config, horizontal: bool) {
         let delta = ((wp.0 >> 16) & 0xffff) as i16 as f32 / 120.0;
         let mut pt = POINT { x: (lp.0 & 0xffff) as i16 as i32, y: ((lp.0 >> 16) & 0xffff) as i16 as i32 };
         unsafe {
@@ -1926,14 +2818,46 @@ impl Dock {
         let p = Pt { x: pt.x as f32 / self.scale, y: pt.y as f32 / self.scale };
         let t = self.tokens;
         let env = self.env(&t, cfg);
+        let shift = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32) } < 0;
+        let scroll_first = horizontal || shift || cfg.capsules.wheel_priority == crate::config::WheelMode::ScrollFirst;
+        let hovered_zone = layout::zone_at(&self.capsules, p);
+
+        let try_scroll = |dock: &mut Self| -> bool {
+            if !cfg.capsules.custom_caps || !cfg.capsules.scroll_enabled {
+                return false;
+            }
+            let Some(zi) = hovered_zone else {
+                return false;
+            };
+            let overflow = dock.zone_overflow(zi);
+            if overflow <= 0.5 {
+                return false;
+            }
+            let step = crate::widgets::icon_cell(&env) * 2.0;
+            let dx = if horizontal { delta * step } else { -delta * step };
+            dock.zone_scroll_target[zi] += dx;
+            if !dock.scroll_loop {
+                dock.zone_scroll_target[zi] = dock.zone_scroll_target[zi].clamp(0.0, overflow);
+            }
+            dock.dirty();
+            true
+        };
+
+        if scroll_first && try_scroll(self) {
+            return;
+        }
         if let Some((z, i)) = self.hit(p) {
-            let s = &mut self.zones[z][i];
-            if s.w.wheel(delta, p, s.rect, &env) {
+            let vp = self.map_zone_pt(z, p).unwrap_or(p);
+            if self.slot_at_mut(z, i).is_some_and(|s| s.w.wheel(delta, vp, s.rect, &env)) {
                 self.dirty();
                 if self.tooltip.is_visible() {
                     self.show_tooltip(gpu, cfg);
                 }
+                return;
             }
+        }
+        if !scroll_first {
+            let _ = try_scroll(self);
         }
     }
 
@@ -2117,13 +3041,16 @@ impl Dock {
                         }
                     }
                     T_LIVE => {
-                        if self.fullscreen {
+                        if self.fullscreen || self.session_locked || pulse::away::game_or_fullscreen_active() {
                             self.set_live_timer(None);
                         } else {
                             self.on_battery = !crate::sensors::power::read().ac;
                             // Follow a power source change.
                             self.set_live_timer(Some(live::poll_ms(self.on_battery, cfg.live_fps)));
-                            if self.live.is_none() {
+                            let tucked = !cfg.minimal && cfg.slides() && self.shown.value <= 0.01 && self.shown.target <= 0.01;
+                            if tucked {
+                                // Dock is retracted off-screen; no need to capture desktop frames.
+                            } else if self.live.is_none() {
                                 self.sync_live(gpu, cfg);
                             } else {
                                 self.last_live_poll = Instant::now();
@@ -2154,9 +3081,20 @@ impl Dock {
                 }
                 Some(LRESULT(0))
             }
+            WM_SETCURSOR => {
+                if self.resize_drag.is_some() || self.resize_hover.is_some() {
+                    unsafe {
+                        if let Ok(c) = LoadCursorW(None, IDC_SIZEWE) {
+                            SetCursor(Some(c));
+                        }
+                    }
+                    return Some(LRESULT(1));
+                }
+                None
+            }
             WM_MOUSEMOVE => {
                 let p = self.pt(lp);
-                self.on_move(p, cfg);
+                self.on_move(p, gpu, cfg);
                 Some(LRESULT(0))
             }
             WM_MOUSELEAVE => {
@@ -2206,7 +3144,11 @@ impl Dock {
                 Some(LRESULT(0))
             }
             WM_MOUSEWHEEL => {
-                self.on_wheel(wp, lp, gpu, cfg);
+                self.on_wheel(wp, lp, gpu, cfg, false);
+                Some(LRESULT(0))
+            }
+            WM_MOUSEHWHEEL => {
+                self.on_wheel(wp, lp, gpu, cfg, true);
                 Some(LRESULT(0))
             }
             WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
@@ -2228,6 +3170,7 @@ impl Dock {
                 Some(LRESULT(1))
             }
             WM_SETTINGCHANGE => {
+                crate::sys::refresh_cached_settings();
                 // SPI_SETDESKWALLPAPER: the wallpaper behind the glass changed.
                 if wp.0 as u32 == SPI_SETDESKWALLPAPER.0 {
                     self.load_backdrop();
@@ -2242,7 +3185,13 @@ impl Dock {
                 self.dirty();
                 None
             }
+            0x0320 /* WM_DWMCOLORIZATIONCOLORCHANGED */ | 0x031A /* WM_THEMECHANGED */ => {
+                crate::sys::refresh_cached_settings();
+                self.dirty();
+                None
+            }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                crate::sys::refresh_cached_settings();
                 self.sync_fullscreen(gpu, cfg, None);
                 if self.fullscreen {
                     self.pending_display_change = true;
@@ -2259,6 +3208,7 @@ impl Dock {
                 Some(LRESULT(0))
             }
             WM_WTSSESSION_CHANGE => {
+                crate::sys::refresh_cached_settings();
                 match wp.0 as u32 {
                     7 => self.session_locked = true,  // WTS_SESSION_LOCK
                     8 => self.session_locked = false, // WTS_SESSION_UNLOCK
@@ -2498,13 +3448,25 @@ impl Dock {
     pub fn widget_menu(&self, k: Kind, cfg: &Config) -> Vec<widgets::MenuItem> {
         let t = self.tokens;
         let env = self.env(&t, cfg);
-        self.zones.iter().flatten().find(|s| s.w.kind() == k).map(|s| s.w.menu(&env)).unwrap_or_default()
+        self.zones
+            .iter()
+            .flatten()
+            .chain(self.inline_docks.iter().flat_map(|d| d.slots.iter()))
+            .find(|s| s.w.kind() == k)
+            .map(|s| s.w.menu(&env))
+            .unwrap_or_default()
     }
 
     pub fn widget_menu_pick(&mut self, k: Kind, id: u32, cfg: &Config) {
         let t = self.tokens;
         let env = self.env(&t, cfg);
-        if let Some(s) = self.zones.iter_mut().flatten().find(|s| s.w.kind() == k) {
+        if let Some(s) = self
+            .zones
+            .iter_mut()
+            .flatten()
+            .chain(self.inline_docks.iter_mut().flat_map(|d| d.slots.iter_mut()))
+            .find(|s| s.w.kind() == k)
+        {
             if s.w.menu_pick(id, &env) {
                 self.dirty();
             }
@@ -2516,7 +3478,12 @@ impl Dock {
     }
 
     pub fn kinds(&self) -> Vec<Kind> {
-        self.zones.iter().flatten().map(|s| s.w.kind()).collect()
+        self.zones
+            .iter()
+            .flatten()
+            .chain(self.inline_docks.iter().flat_map(|d| d.slots.iter()))
+            .map(|s| s.w.kind())
+            .collect()
     }
 }
 
@@ -2586,7 +3553,18 @@ fn dock_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT>
                     d.service_panel(&a.gpu, &a.cfg);
                 }
             }
-            if pulse::away::any_fullscreen() {
+            if pulse::away::sync_global_fullscreen(|h| monitor_of(Some(h))) {
+                let active = pulse::away::game_or_fullscreen_active();
+                for d in std::iter::once(&mut a.dock).chain(a.extra.iter_mut()) {
+                    d.sync_live(&a.gpu, &a.cfg);
+                    if !active && !d.fullscreen {
+                        d.dirty_own();
+                    }
+                }
+                if active {
+                    a.window.pause();
+                }
+            } else if pulse::away::any_fullscreen() {
                 a.window.pause_if_hidden();
             }
             LRESULT(0)
@@ -2610,8 +3588,21 @@ fn dock_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT>
                 dock.service_panel(gpu, cfg);
                 r
             };
-            if msg == WM_APP_APPBAR && pulse::away::any_fullscreen() {
-                a.window.pause_if_hidden();
+            if msg == WM_APP_APPBAR {
+                if pulse::away::sync_global_fullscreen(|h| monitor_of(Some(h))) {
+                    let active = pulse::away::game_or_fullscreen_active();
+                    for d in std::iter::once(&mut a.dock).chain(a.extra.iter_mut()) {
+                        d.sync_live(&a.gpu, &a.cfg);
+                        if !active && !d.fullscreen {
+                            d.dirty_own();
+                        }
+                    }
+                    if active {
+                        a.window.pause();
+                    }
+                } else if pulse::away::any_fullscreen() {
+                    a.window.pause_if_hidden();
+                }
             }
             if msg == WM_WTSSESSION_CHANGE && pulse::away::locked() {
                 a.window.pause();
@@ -2677,5 +3668,15 @@ mod tests {
         assert!(!rearm_tick(Some(armed), armed + Duration::from_millis(66)));
         assert!(!rearm_tick(Some(armed), armed - Duration::from_millis(5)));
         assert!(rearm_tick(Some(armed), now + Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn ambient_gradients_pace_slower_than_interactive_motion() {
+        assert_eq!(frame_interval_ms(true, false, false), 12);
+        assert_eq!(frame_interval_ms(true, true, false), 33);
+        assert_eq!(frame_interval_ms(false, false, false), 33);
+        assert_eq!(frame_interval_ms(false, false, true), 50);
+        assert_eq!(frame_interval_ms(false, true, false), 66);
+        assert_eq!(frame_interval_ms(false, true, true), 100);
     }
 }

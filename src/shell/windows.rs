@@ -47,6 +47,7 @@ pub struct WinInfo {
     pub title: String,
     pub aumid: String,
     pub exe: String,
+    pub minimized: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -93,11 +94,12 @@ pub struct Facts {
 }
 
 /// The Windows taskbar's own rules: an unowned window that can be activated and is not a tool
-/// window, or one that asks for a button with `WS_EX_APPWINDOW`.
+/// window, or one that asks for a button with `WS_EX_APPWINDOW` (including SuiDock's own
+/// standalone Customize window).
 pub fn is_eligible(f: &Facts) -> bool {
     let app = f.ex_style & WS_EX_APPWINDOW.0 != 0;
     let kept_off = f.ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0;
-    f.visible && !f.cloaked && f.has_title && !f.own && !f.shell_class && !f.deleted && (app || (!kept_off && !f.has_owner))
+    f.visible && !f.cloaked && f.has_title && (!f.own || app) && !f.shell_class && !f.deleted && (app || (!kept_off && !f.has_owner))
 }
 
 /// Classes that never get a button. A `CoreWindow` on the desktop is the shell's own: Start,
@@ -285,7 +287,8 @@ fn refresh(hwnd: HWND) -> bool {
         });
     }
     // Resolve the slow identity facts once, outside the state borrow.
-    let info = WinInfo { hwnd: id, title, aumid: aumid_of(hwnd), exe: exe_of(hwnd) };
+    let minimized = unsafe { IsIconic(hwnd).as_bool() };
+    let info = WinInfo { hwnd: id, title, aumid: aumid_of(hwnd), exe: exe_of(hwnd), minimized };
     let monitor = monitor_handle(id);
     STATE.with(|s| {
         let Ok(mut s) = s.try_borrow_mut() else { return false };
@@ -333,7 +336,10 @@ fn set_foreground(hwnd: HWND) -> bool {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
     if pid == unsafe { GetCurrentProcessId() } {
-        return false; // the dock's own menus and tooltips never count
+        let ex = unsafe { GetWindowLongPtrW(root, GWL_EXSTYLE) as u32 };
+        if ex & WS_EX_APPWINDOW.0 == 0 {
+            return false; // the dock's own menus and tooltips never count
+        }
     }
     STATE.with(|s| {
         let Ok(mut s) = s.try_borrow_mut() else { return false };
@@ -369,7 +375,20 @@ fn on_win_event(event: u32, hwnd: HWND, id_object: i32, id_child: i32) {
         match event {
             EV_CREATE | EV_DESTROY | EV_SHOW | EV_HIDE | EV_NAMECHANGE | EV_CLOAKED | EV_UNCLOAKED => refresh(hwnd),
             // Neither changes the list, but the cell may redraw or the window changed monitor.
-            EV_MINIMIZE_START | EV_MINIMIZE_END | EV_MOVESIZE_END => is_tracked(hwnd.0 as isize),
+            EV_MINIMIZE_START | EV_MINIMIZE_END => {
+                let id = hwnd.0 as isize;
+                let min = event == EV_MINIMIZE_START;
+                STATE.with(|s| {
+                    let Ok(mut s) = s.try_borrow_mut() else { return false };
+                    if let Some(w) = s.wins.iter_mut().find(|w| w.hwnd == id) {
+                        w.minimized = min;
+                        true
+                    } else {
+                        false
+                    }
+                })
+            }
+            EV_MOVESIZE_END => is_tracked(hwnd.0 as isize),
             EV_LOCATIONCHANGE => moved_to_another_monitor(hwnd.0 as isize),
             _ => false,
         }
@@ -531,6 +550,12 @@ mod tests {
     fn appwindow_overrides_tool_and_owner() {
         let f = Facts { ex_style: WS_EX_APPWINDOW.0 | WS_EX_TOOLWINDOW.0, has_owner: true, ..ok() };
         assert!(is_eligible(&f));
+    }
+
+    #[test]
+    fn own_appwindow_is_eligible() {
+        // SuiDock's standalone Customize window carries WS_EX_APPWINDOW and should appear on the dock.
+        assert!(is_eligible(&Facts { own: true, ex_style: WS_EX_APPWINDOW.0, ..ok() }));
     }
 
     #[test]

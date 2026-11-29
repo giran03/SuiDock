@@ -103,6 +103,9 @@ const BITMAP_CAP: usize = 192;
 /// emptied when full.
 pub type Ramps = RefCell<HashMap<[u32; 2], ID2D1GradientStopCollection>>;
 const RAMP_CAP: usize = 96;
+/// Multi-stop gradient stop collections keyed by quantized `(position_u16, rgba_u32)`.
+pub type MultiRamps = RefCell<HashMap<Vec<(u16, u32)>, ID2D1GradientStopCollection>>;
+const MULTI_RAMP_CAP: usize = 64;
 /// Material Symbols `wght` axis value used for every icon.
 const ICON_WEIGHT: u32 = 200;
 
@@ -139,15 +142,19 @@ pub struct Canvas<'a> {
     pub gpu: &'a Gpu,
     #[allow(dead_code)]
     pub scale: f32,
-    brush: Option<ID2D1SolidColorBrush>,
+    brush: Option<&'a ID2D1SolidColorBrush>,
     opacity: Vec<f32>,
+    clips: RefCell<Vec<Rect>>,
     text_shadow: Option<TextShadow>,
 }
 
 impl<'a> Canvas<'a> {
     pub fn new(gpu: &'a Gpu, scale: f32) -> Canvas<'a> {
-        let brush = unsafe { gpu.d2d.CreateSolidColorBrush(&col(C::rgb(0xffffff)), None).ok() };
-        Canvas { gpu, scale, brush, opacity: vec![1.0], text_shadow: None }
+        let brush = gpu
+            .solid_brush
+            .get_or_init(|| unsafe { gpu.d2d.CreateSolidColorBrush(&col(C::rgb(0xffffff)), None).ok() })
+            .as_ref();
+        Canvas { gpu, scale, brush, opacity: vec![1.0], clips: RefCell::new(Vec::new()), text_shadow: None }
     }
 
     pub fn set_text_shadow(&mut self, shadow: Option<TextShadow>) {
@@ -160,7 +167,7 @@ impl<'a> Canvas<'a> {
 
     fn paint(&self, c: C) -> Option<&ID2D1SolidColorBrush> {
         let a = *self.opacity.last().unwrap_or(&1.0);
-        let b = self.brush.as_ref()?;
+        let b = self.brush?;
         unsafe { b.SetColor(&col(c.a(a))) };
         Some(b)
     }
@@ -231,10 +238,15 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn clip(&self, r: Rect) {
+        self.clips.borrow_mut().push(r);
         unsafe { self.dc().PushAxisAlignedClip(&r.d2d(), D2D1_ANTIALIAS_MODE_ALIASED) }
     }
     pub fn unclip(&self) {
+        self.clips.borrow_mut().pop();
         unsafe { self.dc().PopAxisAlignedClip() }
+    }
+    pub fn current_clip(&self) -> Option<Rect> {
+        self.clips.borrow().last().copied()
     }
 
     pub fn fill_rect(&self, r: Rect, c: C) {
@@ -320,24 +332,42 @@ impl<'a> Canvas<'a> {
         if stops.len() < 2 {
             return None;
         }
-        let d2d_stops: Vec<D2D1_GRADIENT_STOP> = stops
+        let pack = |c: C| u32::from_be_bytes([c.r, c.g, c.b, c.a].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+        let key: Vec<(u16, u32)> = stops
             .iter()
-            .map(|&(position, c)| D2D1_GRADIENT_STOP { position, color: col(c) })
+            .map(|&(pos, c)| ((pos.clamp(0.0, 1.0) * 65535.0).round() as u16, pack(c)))
             .collect();
+        let cached = self.gpu.multi_ramps.borrow().get(&key).cloned();
+        let collection = match cached {
+            Some(found) => found,
+            None => {
+                let d2d_stops: Vec<D2D1_GRADIENT_STOP> = stops
+                    .iter()
+                    .map(|&(position, c)| D2D1_GRADIENT_STOP { position, color: col(c) })
+                    .collect();
+                let made = unsafe {
+                    self.dc()
+                        .CreateGradientStopCollection(
+                            &d2d_stops,
+                            D2D1_COLOR_SPACE_SRGB,
+                            D2D1_COLOR_SPACE_SRGB,
+                            D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                            D2D1_EXTEND_MODE_CLAMP,
+                            D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
+                        )
+                        .ok()?
+                        .cast::<ID2D1GradientStopCollection>()
+                        .ok()?
+                };
+                let mut multi = self.gpu.multi_ramps.borrow_mut();
+                if multi.len() >= MULTI_RAMP_CAP {
+                    multi.clear();
+                }
+                multi.insert(key, made.clone());
+                made
+            }
+        };
         unsafe {
-            let collection = self
-                .dc()
-                .CreateGradientStopCollection(
-                    &d2d_stops,
-                    D2D1_COLOR_SPACE_SRGB,
-                    D2D1_COLOR_SPACE_SRGB,
-                    D2D1_BUFFER_PRECISION_8BPC_UNORM,
-                    D2D1_EXTEND_MODE_CLAMP,
-                    D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
-                )
-                .ok()?
-                .cast::<ID2D1GradientStopCollection>()
-                .ok()?;
             let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                 startPoint: Vector2 { X: from.x, Y: from.y },
                 endPoint: Vector2 { X: to.x, Y: to.y },
@@ -438,15 +468,23 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn fill_circle(&self, cx: f32, cy: f32, radius: f32, c: C) {
+        self.fill_ellipse(cx, cy, radius, radius, c);
+    }
+
+    pub fn fill_ellipse(&self, cx: f32, cy: f32, rx: f32, ry: f32, c: C) {
         if let Some(b) = self.paint(c) {
-            let e = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: radius, radiusY: radius };
+            let e = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: rx, radiusY: ry };
             unsafe { self.dc().FillEllipse(&e, b) }
         }
     }
 
     pub fn stroke_circle(&self, cx: f32, cy: f32, radius: f32, c: C, width: f32) {
+        self.stroke_ellipse(cx, cy, radius, radius, c, width);
+    }
+
+    pub fn stroke_ellipse(&self, cx: f32, cy: f32, rx: f32, ry: f32, c: C, width: f32) {
         if let Some(b) = self.paint(c) {
-            let e = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: radius, radiusY: radius };
+            let e = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: rx, radiusY: ry };
             unsafe { self.dc().DrawEllipse(&e, b, width, None) }
         }
     }
@@ -725,6 +763,21 @@ fn measure_with(text: &super::text::Text, s: &str, font: Font, size: f32, weight
     }
 }
 
+impl Drop for Canvas<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let clip_count = self.clips.borrow().len();
+            unsafe {
+                for _ in 0..clip_count {
+                    self.dc().PopAxisAlignedClip();
+                }
+                let _ = self.gpu.d2d.EndDraw(None, None);
+                self.gpu.d2d.SetTarget(None);
+            }
+        }
+    }
+}
+
 /// Sui's outline on the logo's 256 grid: the tip, then clockwise round the circle (radius 52
 /// at 128, 120) from the right flank to the left one.
 fn sui_outline() -> Vec<(f32, f32)> {
@@ -749,5 +802,16 @@ mod brand_tests {
         assert!(near(p[1], 173.03, 94.0), "right flank");
         assert!(near(p[p.len() - 1], 82.97, 94.0), "left flank");
         assert!(near(p[p.len() / 2], 128.0, 172.0), "bottom");
+    }
+
+    #[test]
+    fn multi_ramps_lookup_miss_then_insert_does_not_reborrow() {
+        let multi: super::MultiRamps = Default::default();
+        let key = vec![(0u16, 0xff0000ffu32), (65535u16, 0x0000ffffu32)];
+        let cached = multi.borrow().get(&key).cloned();
+        assert!(cached.is_none());
+        let mut guard = multi.borrow_mut();
+        assert!(guard.is_empty());
+        guard.clear();
     }
 }

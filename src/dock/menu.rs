@@ -25,6 +25,12 @@ const PAD: f32 = 6.0;
 const MIN_W: f32 = 232.0;
 const LABEL: f32 = 13.0;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AlignTarget {
+    Zone(usize),
+    CustomDock(String),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Act {
     Customize(Tab),
@@ -34,6 +40,8 @@ enum Act {
     Edge,
     AutoHide,
     Floating,
+    CycleAlign,
+    LiveCapture,
     Minimal,
     TaskManager,
     /// An item of a `Context` menu, answered by its callback.
@@ -63,6 +71,7 @@ pub struct Menu {
     entries: Vec<Entry>,
     /// Widget items carry their own checked flag; re-read live for the dock's toggles.
     widget_checks: Vec<(u32, bool)>,
+    align_target: Option<AlignTarget>,
     hover: Option<usize>,
     width: f32,
     on_pick: Option<Box<dyn FnOnce(u32)>>,
@@ -119,7 +128,7 @@ impl Context {
     /// (it runs deferred, so it may pump messages). Call from a dock or panel callback, not
     /// from `app::defer`, so the same dock shows it.
     pub fn open(self, at: (i32, i32), on_pick: impl FnOnce(u32) + 'static) {
-        present(self.entries, Vec::new(), Some(Box::new(on_pick)), at);
+        present(self.entries, Vec::new(), None, Some(Box::new(on_pick)), at);
     }
 }
 
@@ -129,7 +138,7 @@ fn customize_entry() -> Entry {
 
 /// Builds the menu for the widget `on` (None = empty dock space) and opens it at `screen`.
 /// `own` holds the widget's own items. Call from the dock's message handler.
-pub fn show(on: Option<Kind>, own: Vec<MenuItem>, zone: usize, screen: (i32, i32)) {
+pub fn show(on: Option<Kind>, own: Vec<MenuItem>, zone: usize, align_target: Option<AlignTarget>, screen: (i32, i32)) {
     let mut entries = Vec::new();
     let mut checks = Vec::new();
     let item = |icon, label: &str, act| Entry::Item { icon, label: label.to_string(), act, danger: false };
@@ -158,19 +167,35 @@ pub fn show(on: Option<Kind>, own: Vec<MenuItem>, zone: usize, screen: (i32, i32
     entries.push(item("more_horiz", "Minimal dock", Act::Minimal));
     entries.push(item("visibility_off", "Auto-hide", Act::AutoHide));
     entries.push(item("dock_to_bottom", "Floating pill", Act::Floating));
+    if align_target.is_some() {
+        entries.push(item("swap_horiz", "", Act::CycleAlign));
+    }
+    entries.push(item("visibility", "Live capture", Act::LiveCapture));
     entries.push(item("monitor_heart", "Task Manager", Act::TaskManager));
 
     customize::set_zone(zone);
-    present(entries, checks, None, screen);
+    present(entries, checks, align_target, None, screen);
 }
 
-fn present(entries: Vec<Entry>, widget_checks: Vec<(u32, bool)>, on_pick: Option<Box<dyn FnOnce(u32)>>, screen: (i32, i32)) {
+fn present(
+    entries: Vec<Entry>,
+    widget_checks: Vec<(u32, bool)>,
+    align_target: Option<AlignTarget>,
+    on_pick: Option<Box<dyn FnOnce(u32)>>,
+    screen: (i32, i32),
+) {
     let width = entries
         .iter()
         .map(|e| match e {
-            Entry::Item { label, .. } => {
-                // The edge item's label is set live; measure its longest form.
-                let l = if label.is_empty() { "Move dock to bottom" } else { label.as_str() };
+            Entry::Item { label, act, .. } => {
+                // Dynamic items measure their longest form.
+                let l = if !label.is_empty() {
+                    label.as_str()
+                } else if matches!(act, Act::CycleAlign) {
+                    "Align: Distributed"
+                } else {
+                    "Move dock to bottom"
+                };
                 canvas::text_width(l, Font::Text, LABEL, 400) + 96.0
             }
             Entry::Header(h) => canvas::text_width(h, Font::Text, ui::SMALL, 600) + 40.0,
@@ -179,7 +204,7 @@ fn present(entries: Vec<Entry>, widget_checks: Vec<(u32, bool)>, on_pick: Option
         .fold(MIN_W, f32::max)
         .min(360.0);
     LIVE.with(|c| c.set(c.get() + 1));
-    let menu = Menu { entries, widget_checks, hover: None, width, on_pick };
+    let menu = Menu { entries, widget_checks, align_target, hover: None, width, on_pick };
     panel::open_at(screen, Box::new(menu));
 }
 
@@ -209,6 +234,21 @@ impl Menu {
             Act::Minimal => (icon, label.clone(), env.cfg.minimal),
             Act::AutoHide => (icon, label.clone(), env.cfg.slides()),
             Act::Floating => (icon, label.clone(), !env.cfg.minimal && env.cfg.mode == DockMode::Floating),
+            Act::CycleAlign => {
+                let align = match self.align_target.as_ref() {
+                    Some(AlignTarget::CustomDock(id)) => env
+                        .cfg
+                        .custom_docks
+                        .iter()
+                        .find(|d| d.id == *id)
+                        .map(|d| d.align)
+                        .unwrap_or_default(),
+                    Some(AlignTarget::Zone(zi)) => env.cfg.capsules.align(*zi),
+                    None => crate::config::ContentAlign::Center,
+                };
+                (icon, format!("Align: {}", align.label()), false)
+            }
+            Act::LiveCapture => (icon, label.clone(), env.cfg.effective_live_mode() != crate::config::LiveMode::Off),
             Act::Widget(_, id) => (icon, label.clone(), self.widget_checks.iter().any(|c| c.0 == *id && c.1)),
             _ => (icon, label.clone(), false),
         }
@@ -235,6 +275,11 @@ impl Menu {
                     app::defer(move || pick(id));
                 }
             }
+            Act::CycleAlign => {
+                if let Some(target) = self.align_target.clone() {
+                    app::defer(move || cycle_align(target));
+                }
+            }
             act => app::defer(move || run(act)),
         }
         Reply::Close
@@ -253,9 +298,7 @@ fn run(act: Act) {
         Act::Customize(tab) => customize::open(tab),
         Act::CustomizeWidget(k) => customize::open_widget(k),
         Act::Remove(k) => app::update_config(move |cfg| {
-            for z in [&mut cfg.left, &mut cfg.center, &mut cfg.right] {
-                z.retain(|id| id != k.id());
-            }
+            crate::dock::customize::remove_widget(cfg, k);
         }),
         Act::Widget(k, id) => {
             app::with(|a| a.dock.widget_menu_pick(k, id, &a.cfg));
@@ -264,9 +307,32 @@ fn run(act: Act) {
         Act::Minimal => app::update_config(|cfg| cfg.minimal = !cfg.minimal),
         Act::AutoHide => app::update_config(|cfg| toggle_mode(cfg, DockMode::AutoHide)),
         Act::Floating => app::update_config(|cfg| toggle_mode(cfg, DockMode::Floating)),
+        Act::CycleAlign => {}
+        Act::LiveCapture => app::update_config(|cfg| {
+            let on = cfg.effective_live_mode() == crate::config::LiveMode::Off;
+            cfg.live_glass = on;
+            cfg.live_mode = Some(if on { crate::config::LiveMode::Always } else { crate::config::LiveMode::Off });
+            if on {
+                cfg.renderer = crate::config::Renderer::Gpu;
+            }
+        }),
         Act::TaskManager => crate::sys::open("taskmgr.exe"),
         Act::Command(_) => {}
     }
+}
+
+fn cycle_align(target: AlignTarget) {
+    app::update_config(move |cfg| match target {
+        AlignTarget::CustomDock(id) => {
+            if let Some(cd) = cfg.custom_docks.iter_mut().find(|d| d.id == id) {
+                cd.align = cd.align.next();
+            }
+        }
+        AlignTarget::Zone(zi) => {
+            let next = cfg.capsules.align(zi).next();
+            cfg.capsules.set_align(zi, next);
+        }
+    });
 }
 
 impl Panel for Menu {

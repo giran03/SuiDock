@@ -44,6 +44,7 @@ pub struct Popup {
     hwnd: HWND,
     surface: Surface,
     visible: bool,
+    last_key: Option<(String, u32, u32, u32, i32, i32)>,
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -82,7 +83,7 @@ impl Popup {
                 None,
             )?;
             let surface = Surface::new(gpu, hwnd, 10, 10, 96.0)?;
-            Ok(Popup { hwnd, surface, visible: false })
+            Ok(Popup { hwnd, surface, visible: false, last_key: None })
         }
     }
 
@@ -95,6 +96,14 @@ impl Popup {
         let (wd, hd) = (tw + 2.0 * PAD, 28.0);
         let (wp, hp) = ((wd * scale).ceil() as i32, (hd * scale).ceil() as i32);
         let (left, top) = place((x, edge_y), (wp, hp), edge, monitor, scale);
+        let pack = |c: theme::C| u32::from_be_bytes([c.r, c.g, c.b, c.a].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+        let key = (text.to_string(), scale.to_bits(), pack(t.surface_solid), pack(t.text), wp, hp);
+        if self.visible && self.last_key.as_ref() == Some(&key) {
+            unsafe {
+                let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), left, top, wp, hp, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+            return;
+        }
         if self.surface.resize(gpu, wp as u32, hp as u32, scale * 96.0).is_err() {
             return;
         }
@@ -108,6 +117,7 @@ impl Popup {
         cv.text(text, Rect::new(PAD, 0.0, tw, hd), size, 400, t.text, Align::Leading);
         drop(cv);
         let _ = self.surface.end(gpu);
+        self.last_key = Some(key);
         self.visible = true;
     }
 
@@ -151,6 +161,7 @@ impl Popup {
     }
 
     pub fn hide(&mut self) {
+        self.last_key = None;
         if self.visible {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);

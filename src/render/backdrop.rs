@@ -3,12 +3,17 @@
 //! worker, cropped to the dock rectangle plus a margin, uploaded with a mip chain (the mips
 //! are the frost). Nothing is captured per frame.
 
-use windows::core::{Result, HSTRING};
-use windows::Win32::Foundation::RECT;
+use windows::core::{Result, BOOL, HSTRING};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
+};
 use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, FindWindowExW, FindWindowW, GetWindowRect, IsWindowVisible};
 
 use super::image::{self, Pixels};
 
@@ -101,6 +106,10 @@ pub struct Wall {
     /// Monitor (or virtual screen for Span) the image is laid out on.
     area: RECT,
     bg: [u8; 4],
+}
+
+pub fn is_override_wallpaper(wall: &Wall) -> bool {
+    wall.path.to_ascii_lowercase().contains("wallpaperengineoverride")
 }
 
 fn reg_string(key: &str, value: &str) -> Option<String> {
@@ -234,6 +243,124 @@ pub fn wallpaper(screen: RECT, wall: Wall) -> Option<Pixels> {
         crate::log("wallpaper: crop failed, using the background colour");
     }
     Some(out)
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn PrintWindow(hwnd: HWND, hdc_blt: HDC, flags: u32) -> BOOL;
+}
+
+/// Captures ONLY the Windows desktop wallpaper host window (`WorkerW` / `Progman`) for `screen`,
+/// never capturing application windows above it. Used as a fallback when the registry wallpaper
+/// path points to a black/override placeholder (e.g. Wallpaper Engine).
+pub fn capture_desktop_wallpaper(screen: RECT) -> Option<Pixels> {
+    const PW_RENDERFULLCONTENT: u32 = 2;
+    let w = (screen.right - screen.left).max(1) as u32;
+    let h = (screen.bottom - screen.top).max(1) as u32;
+
+    unsafe {
+        struct Search {
+            worker: HWND,
+        }
+        unsafe extern "system" fn enum_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+            let st = &mut *(lp.0 as *mut Search);
+            let shell = FindWindowExW(Some(hwnd), None, windows::core::w!("SHELLDLL_DefView"), None).unwrap_or_default();
+            if !shell.0.is_null() {
+                let w = FindWindowExW(None, Some(hwnd), windows::core::w!("WorkerW"), None).unwrap_or_default();
+                if !w.0.is_null() {
+                    st.worker = w;
+                    return BOOL(0);
+                }
+            }
+            BOOL(1)
+        }
+
+        let mut st = Search { worker: HWND::default() };
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut st as *mut Search as isize));
+        let progman = FindWindowW(windows::core::w!("Progman"), None).unwrap_or_default();
+        let progman_worker = if !progman.0.is_null() {
+            FindWindowExW(Some(progman), None, windows::core::w!("WorkerW"), None).unwrap_or_default()
+        } else {
+            HWND::default()
+        };
+
+        let mut candidates = Vec::new();
+        for c in [st.worker, progman_worker, progman] {
+            if !c.0.is_null() && IsWindowVisible(c).as_bool() && !candidates.contains(&c) {
+                candidates.push(c);
+            }
+        }
+
+        let mem_dc = CreateCompatibleDC(None);
+        if mem_dc.is_invalid() {
+            return None;
+        }
+
+        let mut result = None;
+        for wall_hwnd in candidates {
+            let mut wr = RECT::default();
+            if GetWindowRect(wall_hwnd, &mut wr).is_err() {
+                continue;
+            }
+            if wr.right <= screen.left || wr.left >= screen.right || wr.bottom <= screen.top || wr.top >= screen.bottom {
+                continue;
+            }
+            let ww = (wr.right - wr.left).max(1) as u32;
+            let wh = (wr.bottom - wr.top).max(1) as u32;
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: ww as i32,
+                    biHeight: -(wh as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let Ok(hbmp) = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                continue;
+            };
+            if hbmp.is_invalid() || bits.is_null() {
+                let _ = DeleteObject(hbmp.into());
+                continue;
+            }
+            let old = SelectObject(mem_dc, hbmp.into());
+            let ok = PrintWindow(wall_hwnd, mem_dc, PW_RENDERFULLCONTENT).as_bool();
+            if ok {
+                let mut pbgra = vec![0u8; (w * h * 4) as usize];
+                let src_stride = (ww * 4) as usize;
+                let dst_stride = (w * 4) as usize;
+                let full_slice = std::slice::from_raw_parts(bits as *const u8, (ww * wh * 4) as usize);
+                let x_off = (screen.left - wr.left).max(0) as usize;
+                let y_off = (screen.top - wr.top).max(0) as usize;
+                let copy_w = (w as usize).min((ww as usize).saturating_sub(x_off));
+                let copy_h = (h as usize).min((wh as usize).saturating_sub(y_off));
+                for row in 0..copy_h {
+                    let s0 = (y_off + row) * src_stride + x_off * 4;
+                    let d0 = row * dst_stride;
+                    pbgra[d0..d0 + copy_w * 4].copy_from_slice(&full_slice[s0..s0 + copy_w * 4]);
+                }
+                for px in pbgra.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+                let pixels = Pixels { w, h, pbgra };
+                if pixels.luminance() >= 0.005 {
+                    result = Some(pixels);
+                }
+            }
+            SelectObject(mem_dc, old);
+            let _ = DeleteObject(hbmp.into());
+            if result.is_some() {
+                break;
+            }
+        }
+
+        let _ = DeleteDC(mem_dc);
+        result
+    }
 }
 
 #[cfg(test)]

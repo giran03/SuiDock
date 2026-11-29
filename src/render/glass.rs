@@ -47,8 +47,13 @@ pub struct Params {
     pub press: [f32; 4],
     /// Secondary gradient tint rgb, a = 1 when gradient active.
     pub tint2: [f32; 4],
+    pub tint3: [f32; 4],
+    pub tint4: [f32; 4],
     pub grad_dir: [f32; 2],
-    pub _pad2: [f32; 2],
+    pub grad_time: f32,
+    pub grad_anim: f32,
+    pub grad_scale: [f32; 2],
+    pub _pad3: [f32; 2],
     pub shapes: [[f32; 4]; MAX_SHAPES],
     pub shape_p: [[f32; 4]; MAX_SHAPES],
 }
@@ -80,8 +85,13 @@ impl Default for Params {
             _pad: 0.0,
             press: [0.0; 4],
             tint2: [0.0; 4],
+            tint3: [0.0; 4],
+            tint4: [0.0; 4],
             grad_dir: [1.0, 0.0],
-            _pad2: [0.0; 2],
+            grad_time: 0.0,
+            grad_anim: 0.0,
+            grad_scale: [1.8, 1.0],
+            _pad3: [0.0; 2],
             shapes: [[0.0; 4]; MAX_SHAPES],
             shape_p: [[0.0; 4]; MAX_SHAPES],
         }
@@ -110,8 +120,18 @@ impl Params {
             Some(c2) => [c2.r, c2.g, c2.b, 1.0],
             None => [0.0; 4],
         };
+        self.tint3 = match g.tint3 {
+            Some(c3) => [c3.r, c3.g, c3.b, 1.0],
+            None => [0.0; 4],
+        };
+        self.tint4 = match g.tint4 {
+            Some(c4) => [c4.r, c4.g, c4.b, 1.0],
+            None => [0.0; 4],
+        };
         let grad_rad = g.grad_angle.to_radians();
         self.grad_dir = [grad_rad.cos(), grad_rad.sin()];
+        self.grad_anim = if g.grad_anim { 1.0 } else { 0.0 };
+        self.grad_scale = g.grad_scale;
         // 0 deg = light from the top; screen y points down.
         let rad = light_deg.to_radians();
         self.light = [rad.sin(), -rad.cos()];
@@ -297,12 +317,14 @@ mod tests {
 
     #[test]
     fn params_layout_matches_cbuffer() {
-        // 11 rows of scalars and boxes + 64 float4 shape rows.
-        assert_eq!(std::mem::size_of::<Params>(), 11 * 16 + 64 * 16);
+        // 14 rows of scalars and boxes + 64 float4 shape rows.
+        assert_eq!(std::mem::size_of::<Params>(), 14 * 16 + 64 * 16);
         // HLSL starts a float4 on a 16-byte row.
         assert_eq!(std::mem::offset_of!(Params, valid) % 16, 0);
         assert_eq!(std::mem::offset_of!(Params, press) % 16, 0);
         assert_eq!(std::mem::offset_of!(Params, tint2) % 16, 0);
+        assert_eq!(std::mem::offset_of!(Params, tint3) % 16, 0);
+        assert_eq!(std::mem::offset_of!(Params, tint4) % 16, 0);
         assert_eq!(std::mem::offset_of!(Params, shapes) % 16, 0);
     }
 

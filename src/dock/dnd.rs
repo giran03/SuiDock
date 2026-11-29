@@ -54,20 +54,38 @@ pub struct Span {
 #[derive(Clone, Debug, Default)]
 pub struct Targets {
     pub zones: [Vec<Span>; 3],
+    /// Inline custom docks (`(rect, spans)`), indexed at `100 + idx`.
+    pub inline: Vec<(Rect, Vec<Span>)>,
     /// The room made for the dragged widget, with its zone.
     pub gap: Option<(usize, Rect)>,
 }
 
 impl Targets {
     pub fn read(zones: &[Vec<Slot>; 3], gap: Option<(usize, Rect)>) -> Targets {
-        let spans = |z: &[Slot]| z.iter().filter(|s| s.visible).map(|s| Span { kind: s.w.kind(), x: s.rect.x, w: s.rect.w }).collect();
-        Targets { zones: [spans(&zones[0]), spans(&zones[1]), spans(&zones[2])], gap }
+        Self::read_with(zones, &[], gap)
     }
 
-    /// The zone and neighbour for a drop at `x`: the zone whose widgets (or room) are under
-    /// the pointer, else the third of the dock, in front of the first widget whose middle is
-    /// past the pointer. Asking again over the room just made gives the same answer.
+    pub fn read_with(zones: &[Vec<Slot>; 3], inline: &[(Rect, &[Slot])], gap: Option<(usize, Rect)>) -> Targets {
+        let spans = |z: &[Slot]| z.iter().filter(|s| s.visible).map(|s| Span { kind: s.w.kind(), x: s.rect.x, w: s.rect.w }).collect();
+        let inline = inline.iter().map(|(r, sl)| (*r, spans(sl))).collect();
+        Targets { zones: [spans(&zones[0]), spans(&zones[1]), spans(&zones[2])], inline, gap }
+    }
+
+    /// The zone and neighbour for a drop at `x`: inline custom docks or the zone whose widgets
+    /// (or room) are under the pointer, else the third of the dock, in front of the first widget
+    /// whose middle is past the pointer.
     pub fn aim(&self, x: f32, width: f32, skip: Kind) -> (usize, Option<Kind>) {
+        if let Some((idx, (_, spans))) = self.inline.iter().enumerate().find(|(idx, (r, sp))| {
+            let zi = 100 + *idx;
+            let gap = self.gap.filter(|g| g.0 == zi).map(|g| (g.1.x, g.1.right()));
+            let lo = gap.map_or(r.x, |g| r.x.min(g.0));
+            let hi = gap.map_or(r.right(), |g| r.right().max(g.1));
+            let _ = sp;
+            x >= lo - ZONE_PAD * 0.5 && x < hi + ZONE_PAD * 0.5
+        }) {
+            let before = spans.iter().find(|s| s.kind != skip && x < s.x + s.w / 2.0).map(|s| s.kind);
+            return (100 + idx, before);
+        }
         let under = (0..3).find(|&z| {
             // The dragged widget counts too: it is only listed before any room is made.
             let spans = self.zones[z].iter().map(|s| (s.x, s.x + s.w));
@@ -106,8 +124,24 @@ fn new_width(kind: Kind, cell: f32) -> f32 {
 /// Puts `kind` into `zone` in front of `before` (at the end without it), taking it out of
 /// wherever it was.
 pub fn move_widget(cfg: &mut Config, kind: Kind, zone: usize, before: Option<Kind>) {
+    move_widget_target(cfg, None, kind, zone, before);
+}
+
+/// Puts `kind` into `inline_id` (when `Some`) or main `zone` in front of `before`, removing it
+/// from any zone or custom dock it was in.
+pub fn move_widget_target(cfg: &mut Config, inline_id: Option<&str>, kind: Kind, zone: usize, before: Option<Kind>) {
     for z in [&mut cfg.left, &mut cfg.center, &mut cfg.right] {
         z.retain(|id| id != kind.id());
+    }
+    for cd in &mut cfg.custom_docks {
+        cd.widgets.retain(|id| id != kind.id());
+    }
+    if let Some(target_id) = inline_id {
+        if let Some(cd) = cfg.custom_docks.iter_mut().find(|d| d.id == target_id) {
+            let at = before.and_then(|b| cd.widgets.iter().position(|id| id == b.id())).unwrap_or(cd.widgets.len());
+            cd.widgets.insert(at, kind.id().to_string());
+            return;
+        }
     }
     let list = match zone {
         0 => &mut cfg.left,
@@ -182,7 +216,9 @@ impl Motion {
             m.slots.insert(s.w.kind(), Glide::at(s.rect.x, s.rect.w));
         }
         for (r, zone) in capsules {
-            m.caps[*zone] = Some(Glide::at(r.x, r.w));
+            if *zone < 3 && m.caps[*zone].is_none() {
+                m.caps[*zone] = Some(Glide::at(r.x, r.w));
+            }
         }
         m
     }
@@ -340,7 +376,13 @@ impl Dock {
         if let Some(p) = self.preview.filter(|p| p.edit.skip == kind) {
             return p.edit.gap.width;
         }
-        if let Some(s) = self.zones.iter().flatten().find(|s| s.visible && s.w.kind() == kind) {
+        if let Some(s) = self
+            .zones
+            .iter()
+            .flatten()
+            .chain(self.inline_docks.iter().flat_map(|d| d.slots.iter()))
+            .find(|s| s.visible && s.w.kind() == kind)
+        {
             return s.rect.w;
         }
         let t = self.tokens;
@@ -360,13 +402,19 @@ impl Dock {
         let targets = match self.targets.as_ref() {
             Some(t) => t,
             None => {
-                fresh = Targets::read(&self.zones, None);
+                let inline_t: Vec<(Rect, &[Slot])> = self.inline_docks.iter().map(|d| (d.rect, d.slots.as_slice())).collect();
+                fresh = Targets::read_with(&self.zones, &inline_t, None);
                 &fresh
             }
         };
         let (zone, before) = targets.aim(x, width, kind);
         let gap = Gap { zone, before, width: room };
-        let known = self.zones.iter().flatten().any(|s| s.w.kind() == kind);
+        let known = self
+            .zones
+            .iter()
+            .flatten()
+            .chain(self.inline_docks.iter().flat_map(|d| d.slots.iter()))
+            .any(|s| s.w.kind() == kind);
         if self.preview.map(|p| (p.edit.skip, p.edit.gap)) != Some((kind, gap)) {
             if self.motion_state.is_none() {
                 self.motion_state = Some(Motion::from(&self.zones, &self.capsules));
@@ -408,12 +456,17 @@ impl Dock {
         // A tucked-away dock stays out long enough for the widget to be seen landing.
         if p.fits && cfg.retracts() {
             if cfg.minimal {
-                self.reveal_zone = Some(super::shape::group(&self.capsules, p.edit.gap.zone));
+                let gz = if p.edit.gap.zone >= 100 { 1 } else { p.edit.gap.zone };
+                self.reveal_zone = Some(super::shape::group(&self.capsules, gz));
                 self.sync_reveal();
             }
             self.linger();
         }
         p.fits.then_some((p.edit.skip, p.edit.gap))
+    }
+
+    pub(super) fn inline_id_for_gap(&self, gap: Gap) -> Option<String> {
+        (gap.zone >= 100).then(|| self.inline_docks.get(gap.zone - 100).map(|d| d.id.clone())).flatten()
     }
 
     /// A drag from another window is at screen point `at`; None when it is not over this dock.
@@ -435,8 +488,8 @@ impl Dock {
 }
 
 /// Commits a drop to the settings.
-pub(super) fn commit(kind: Kind, gap: Gap) {
-    app::update_config(move |c| move_widget(c, kind, gap.zone, gap.before));
+pub(super) fn commit(inline_id: Option<String>, kind: Kind, gap: Gap) {
+    app::update_config(move |c| move_widget_target(c, inline_id.as_deref(), kind, gap.zone, gap.before));
 }
 
 /// The card that follows the pointer.
@@ -556,7 +609,8 @@ pub fn drag_end(a: &mut App, kind: Kind, dropped: bool) {
     for d in std::iter::once(&mut a.dock).chain(a.extra.iter_mut()) {
         if dropped {
             if let Some((kind, gap)) = d.take_drop(&a.cfg) {
-                commit(kind, gap);
+                let inline_id = d.inline_id_for_gap(gap);
+                commit(inline_id, kind, gap);
             }
         } else {
             d.clear_preview(&a.cfg);
@@ -570,7 +624,7 @@ mod tests {
 
     fn targets() -> Targets {
         let span = |kind, x| Span { kind, x, w: 40.0 };
-        Targets { zones: [vec![span(Kind::Start, 10.0)], vec![span(Kind::Apps, 480.0)], vec![span(Kind::Tray, 900.0), span(Kind::Clock, 942.0)]], gap: None }
+        Targets { zones: [vec![span(Kind::Start, 10.0)], vec![span(Kind::Apps, 480.0)], vec![span(Kind::Tray, 900.0), span(Kind::Clock, 942.0)]], inline: Vec::new(), gap: None }
     }
 
     #[test]
@@ -689,5 +743,26 @@ mod tests {
         zones[0][0].rect.x = 10.0;
         assert!(!m.apply(&mut zones, &mut capsules, None, 1.0 / 60.0, false).1);
         assert_eq!(zones[0][0].rect.x, 10.0);
+    }
+
+    #[test]
+    fn aim_and_move_widget_target_into_inline_custom_dock() {
+        let t = Targets {
+            zones: [vec![], vec![Span { kind: Kind::Apps, x: 400.0, w: 120.0 }], vec![]],
+            inline: vec![(Rect::new(540.0, 0.0, 100.0, 40.0), vec![Span { kind: Kind::Notes, x: 546.0, w: 40.0 }])],
+            gap: None,
+        };
+        assert_eq!(t.aim(595.0, 1000.0, Kind::Todos), (100, None));
+        assert_eq!(t.aim(550.0, 1000.0, Kind::Todos), (100, Some(Kind::Notes)));
+
+        let mut cfg = Config::default();
+        cfg.custom_docks.push(crate::config::CustomDockCfg {
+            id: "c1".into(),
+            widgets: vec!["notes".into()],
+            ..Default::default()
+        });
+        move_widget_target(&mut cfg, Some("c1"), Kind::Volume, 100, Some(Kind::Notes));
+        assert_eq!(cfg.custom_docks[0].widgets, vec!["volume", "notes"]);
+        assert!(!cfg.right.contains(&"volume".to_string()));
     }
 }
