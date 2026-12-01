@@ -4,9 +4,11 @@ use windows::core::{w, Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND};
 use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ};
-use windows::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+};
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
-use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP, VK_MENU};
+use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, IsWindowEnabled, KEYEVENTF_KEYUP, VK_MENU};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{
     IShellLinkW, ShellExecuteExW, ShellLink, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW,
@@ -36,6 +38,11 @@ pub fn launch(file: &str, args: &str, admin: bool) {
     }
     let file = file.to_string();
     let args = args.to_string();
+    // Passes the click's foreground right on, so an app that is already running (say in the
+    // tray) can bring its own window to the front instead of opening it behind others.
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let file = HSTRING::from(file);
@@ -66,7 +73,7 @@ pub fn is_foreground(hwnd: isize) -> bool {
     }
 }
 
-/// Restores (if minimized) and brings a window to the front.
+/// Restores (if minimized), raises a window above the others and gives it the keyboard.
 pub fn activate(hwnd: isize) {
     let wnd = h(hwnd);
     unsafe {
@@ -76,17 +83,45 @@ pub fn activate(hwnd: isize) {
         if IsIconic(wnd).as_bool() {
             let _ = ShowWindowAsync(wnd, SW_RESTORE);
         }
-        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(ASFW_ANY);
-        if SetForegroundWindow(wnd).as_bool() {
+        // A window blocked by its own dialog is disabled: the dialog is what takes the keyboard.
+        let popup = GetLastActivePopup(wnd);
+        let target = if popup != wnd && IsWindowVisible(popup).as_bool() && IsWindowEnabled(popup).as_bool() { popup } else { wnd };
+        // Raised first, so the window comes into view even if Windows withholds the focus.
+        // Async, so a hung app cannot stall the dock.
+        let _ = SetWindowPos(target, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        // SetForegroundWindow can report success and only flash the app, so each step is
+        // judged by which window is really in front.
+        let _ = SetForegroundWindow(target);
+        if is_front(target) {
             return;
         }
         // The ALT key press lets this thread through the foreground lock.
         keybd_event(VK_MENU.0 as u8, 0, Default::default(), 0);
         keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);
-        if !SetForegroundWindow(wnd).as_bool() {
-            SwitchToThisWindow(wnd, true);
+        let _ = SetForegroundWindow(target);
+        if is_front(target) {
+            return;
+        }
+        // Sharing input with the foreground thread lifts the refusal.
+        let front = GetForegroundWindow();
+        if !front.0.is_null() && !IsHungAppWindow(front).as_bool() && !IsHungAppWindow(target).as_bool() {
+            let (other, me) = (GetWindowThreadProcessId(front, None), GetCurrentThreadId());
+            if other != 0 && other != me && AttachThreadInput(me, other, true).as_bool() {
+                let _ = BringWindowToTop(target);
+                let _ = SetForegroundWindow(target);
+                let _ = AttachThreadInput(me, other, false);
+            }
+        }
+        if !is_front(target) {
+            SwitchToThisWindow(target, true);
         }
     }
+}
+
+/// True when `wnd` itself is the foreground window.
+fn is_front(wnd: HWND) -> bool {
+    unsafe { GetForegroundWindow() == wnd }
 }
 
 /// Minimizes a window.

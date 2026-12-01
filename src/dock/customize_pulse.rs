@@ -290,12 +290,35 @@ pub(super) fn row_chips(row: Rect, hint: bool, ctl: &Ctl, env: &Env) -> Vec<Rect
     match ctl {
         Ctl::Chips(labels, _) => wrap(row, row.y + label_room(hint), &chip_widths(labels, env), CHIP_H),
         Ctl::Swatches(colours, _) => wrap(row, row.y + label_room(hint), &vec![SWATCH; colours.len() + 1], SWATCH),
+        Ctl::Icons(names, _) => wrap(row, row.y + label_room(hint), &vec![ICON_TILE; names.len()], ICON_TILE),
+        Ctl::Stops(colors, _) => wrap(row, row.y + label_room(hint), &vec![SWATCH; colors.len()], SWATCH),
+        Ctl::Multi(chips) => wrap(row, row.y + label_room(true), &super::groups::chip_widths(chips, env), CHIP_H),
         _ => Vec::new(),
     }
 }
 
+const ICON_TILE: f32 = 36.0;
+
+/// The height of a row of `n` symbol choices in the builder's width, with no hint.
+pub(super) fn icon_row_height(b: &Builder, n: usize) -> f32 {
+    let bottom = wrap(Rect::new(b.x, 0.0, b.w, 0.0), 0.0, &vec![ICON_TILE; n], ICON_TILE).last().map_or(ICON_TILE, |r| r.bottom());
+    label_room(false) + bottom + 10.0
+}
+
+/// The height of a toggle group in the builder's width, with room for its note.
+pub(super) fn group_height(b: &Builder, chips: &[super::groups::Chip], env: &Env) -> f32 {
+    let widths = super::groups::chip_widths(chips, env);
+    let bottom = wrap(Rect::new(b.x, 0.0, b.w, 0.0), 0.0, &widths, CHIP_H).last().map_or(CHIP_H, |r| r.bottom());
+    label_room(true) + bottom + 10.0
+}
+
+/// The height of the gradient's row of four colors, which has a note.
+pub(super) fn stops_row_height() -> f32 {
+    label_room(true) + SWATCH + 10.0
+}
+
 /// A row of choices that wrap under their label.
-fn chips(b: &mut Builder, env: &Env, label: &str, hint: Option<&'static str>, labels: Vec<String>, sel: Option<usize>, id: Id) {
+pub(super) fn chips(b: &mut Builder, env: &Env, label: &str, hint: Option<&'static str>, labels: Vec<String>, sel: Option<usize>, id: Id) {
     let widths = chip_widths(&labels, env);
     let bottom = wrap(Rect::new(b.x, 0.0, b.w, 0.0), 0.0, &widths, CHIP_H).last().map_or(CHIP_H, |r| r.bottom());
     b.row(label_room(hint.is_some()) + bottom + 10.0, label, hint, Ctl::Chips(labels, sel), Some(id));
@@ -385,11 +408,11 @@ pub(super) fn rows(b: &mut Builder, page: &Page, picker: Option<ColorTarget>, pi
     button(b, "Paste a preset", page.message.or(Some("Adds the preset on the clipboard to yours")), "Paste", "content_paste", Id::PulsePaste);
     b.end();
 
-    section(b, "Colour");
-    chips(b, env, "Colour from", None, named(ColorSource::LABELS), Some(look.color.index()), Id::PulseColor);
+    section(b, "Color");
+    chips(b, env, "Color from", None, named(ColorSource::LABELS), Some(look.color.index()), Id::PulseColor);
     match look.color {
-        ColorSource::Cover => seg(b, "Cover colours", Some("Soft matches SuiNotch. Your accent is used while nothing plays"), CoverMode::LABELS, look.cover_mode.index(), Id::PulseCoverMode),
-        ColorSource::ActiveApp => b.row(ROW_H, "Active app", Some("The docks take the app's colour. The preview shows your accent"), Ctl::Detail(String::new()), None),
+        ColorSource::Cover => seg(b, "Cover colors", Some("Soft matches SuiNotch. Your accent is used while nothing plays"), CoverMode::LABELS, look.cover_mode.index(), Id::PulseCoverMode),
+        ColorSource::ActiveApp => b.row(ROW_H, "Active app", Some("The docks take the app's color. The preview shows your accent"), Ctl::Detail(String::new()), None),
         ColorSource::Custom => {
             let grad_sel = GRADIENT_PRESETS.iter().position(|&(_, a, b)| {
                 look.custom[0].eq_ignore_ascii_case(&hex_of(C::rgb(a)))
@@ -399,12 +422,12 @@ pub(super) fn rows(b: &mut Builder, page: &Page, picker: Option<ColorTarget>, pi
                 b,
                 env,
                 "Gradient presets",
-                Some("Two-colour pairs for Gradient and Two-tone blends"),
+                Some("Two-color pairs for Gradient and Two-tone blends"),
                 GRADIENT_PRESETS.iter().map(|&(n, _, _)| n.to_string()).collect(),
                 grad_sel,
                 Id::PulseGradientPreset,
             );
-            for (slot, name) in ["First colour", "Second colour"].into_iter().enumerate() {
+            for (slot, name) in ["First color", "Second color"].into_iter().enumerate() {
                 let current = custom_colour(cfg, slot);
                 let sel = SWATCHES.iter().position(|&s| hex_of(C::rgb(s)) == look.custom[slot].to_ascii_lowercase());
                 let wrapped = wrap(Rect::new(b.x, 0.0, b.w, 0.0), 0.0, &[SWATCH; SWATCHES.len() + 1], SWATCH);
@@ -430,9 +453,9 @@ pub(super) fn rows(b: &mut Builder, page: &Page, picker: Option<ColorTarget>, pi
         }
         _ => {}
     }
-    seg(b, "Blend", Some("How the two colours are shared out"), Blend::LABELS, look.blend.index(), Id::PulseBlend);
+    seg(b, "Blend", Some("How the two colors are shared out"), Blend::LABELS, look.blend.index(), Id::PulseBlend);
     if fine {
-        seg(b, "Line colour", None, LineColor::LABELS, look.line_color.index(), Id::PulseLine);
+        seg(b, "Line color", None, LineColor::LABELS, look.line_color.index(), Id::PulseLine);
         knob(b, cfg, "Glow depth", Some("How much darker the inner glow is"), Knob::BandDepth);
     }
     b.end();
@@ -466,7 +489,7 @@ pub(super) fn rows(b: &mut Builder, page: &Page, picker: Option<ColorTarget>, pi
     }
     knob(b, cfg, "Intensity", None, Knob::Intensity);
     knob(b, cfg, "Blur", Some("Softens the inner edge of the glow"), Knob::Softness);
-    knob(b, cfg, "Edge blending", Some("Melts the colours together. 0% keeps crisp lines"), Knob::Smooth);
+    knob(b, cfg, "Edge blending", Some("Melts the colors together. 0% keeps crisp lines"), Knob::Smooth);
     knob(b, cfg, "Glow width", Some("0 hides the inner glow"), Knob::GlowWidth);
     if fine {
         knob(b, cfg, "Line thickness", Some("0 hides the bright line"), Knob::LineWidth);
@@ -497,14 +520,14 @@ pub(super) fn rows(b: &mut Builder, page: &Page, picker: Option<ColorTarget>, pi
     section(b, "Where and when");
     outputs(b);
     seg(b, "Monitors", None, Monitors::LABELS, set.monitors.index(), Id::PulseMonitors);
-    seg(b, "Capsules", Some("Now playing falls back to the centre without that widget"), Capsules::LABELS, set.capsules.index(), Id::PulseCapsules);
+    seg(b, "Capsules", Some("Now playing falls back to the center without that widget"), Capsules::LABELS, set.capsules.index(), Id::PulseCapsules);
     seg(b, "React to", Some("Player only ignores sound while no player is playing"), ReactTo::LABELS, set.react_to.index(), Id::PulseReact);
     seg(b, "On battery", None, BatteryRule::LABELS, set.on_battery.index(), Id::PulseBattery);
     seg(b, "During focus", None, FocusRule::LABELS, set.in_focus.index(), Id::PulseFocus);
     b.end();
 
     section(b, "Bass and treble");
-    chips(b, env, "React to", Some(privacy_note(set.reaction)), named(Reaction::LABELS), Some(set.reaction.index()), Id::PulseReaction);
+    chips(b, env, "Frequencies", Some(privacy_note(set.reaction)), named(Reaction::LABELS), Some(set.reaction.index()), Id::PulseReaction);
     b.row(ROW_H, PRIVACY_PROMISE.0, Some(PRIVACY_PROMISE.1), Ctl::Detail(String::new()), None);
     b.end();
 }

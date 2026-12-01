@@ -17,11 +17,17 @@ pub enum VDesktopStyle {
     Names,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Opts {
     pub style: VDesktopStyle,
     pub wheel_switch: bool,
+    #[serde(default = "default_true")]
+    pub active_capsule: bool,
 }
 
 impl Default for Opts {
@@ -29,6 +35,7 @@ impl Default for Opts {
         Opts {
             style: VDesktopStyle::Dots,
             wheel_switch: true,
+            active_capsule: true,
         }
     }
 }
@@ -61,7 +68,7 @@ impl Widget for VirtualDesktops {
         match o.style {
             VDesktopStyle::Dots => {
                 let n = self.info.count.max(1).min(12);
-                16.0 + n as f32 * 12.0
+                16.0 + n as f32 * 12.0 + if o.active_capsule { 8.0 } else { 0.0 }
             }
             VDesktopStyle::Numbers => 10.0 + env.icon + 5.0 + env.measure(&self.label(), Font::Text, 12.5, 600) + 10.0,
             VDesktopStyle::Names => {
@@ -76,13 +83,26 @@ impl Widget for VirtualDesktops {
         match o.style {
             VDesktopStyle::Dots => {
                 let n = self.info.count.max(1).min(12);
-                let span = (n as f32 - 1.0) * 12.0;
-                let start_x = r.cx() - span / 2.0;
-                for i in 0..n {
-                    let active = i == self.info.current;
-                    let radius = if active { 4.0 } else { 3.0 };
-                    let color = if active { env.t.accent } else { env.t.text3 };
-                    cv.fill_circle(start_x + i as f32 * 12.0, r.cy(), radius, color);
+                if o.active_capsule {
+                    let gap = 6.0;
+                    let total_w = (n.saturating_sub(1) as f32) * 6.0 + 14.0 + (n.saturating_sub(1) as f32) * gap;
+                    let mut x = r.cx() - total_w * 0.5;
+                    for i in 0..n {
+                        let active = i == self.info.current;
+                        let w = if active { 14.0 } else { 6.0 };
+                        let color = if active { env.t.accent } else { env.t.text3 };
+                        cv.fill_rrect(Rect::new(x, r.cy() - 3.0, w, 6.0), 3.0, color);
+                        x += w + gap;
+                    }
+                } else {
+                    let span = (n as f32 - 1.0) * 12.0;
+                    let start_x = r.cx() - span / 2.0;
+                    for i in 0..n {
+                        let active = i == self.info.current;
+                        let radius = if active { 4.0 } else { 3.0 };
+                        let color = if active { env.t.accent } else { env.t.text3 };
+                        cv.fill_circle(start_x + i as f32 * 12.0, r.cy(), radius, color);
+                    }
                 }
             }
             VDesktopStyle::Numbers => {
@@ -123,8 +143,6 @@ impl Widget for VirtualDesktops {
             MenuItem::new(1, "Style: Dots", o.style == VDesktopStyle::Dots),
             MenuItem::new(2, "Style: Numbers", o.style == VDesktopStyle::Numbers),
             MenuItem::new(3, "Style: Names", o.style == VDesktopStyle::Names),
-            MenuItem::separator(),
-            MenuItem::new(4, "Scroll wheel to switch", o.wheel_switch),
         ]
     }
 
@@ -134,7 +152,6 @@ impl Widget for VirtualDesktops {
             1 => o.style = VDesktopStyle::Dots,
             2 => o.style = VDesktopStyle::Numbers,
             3 => o.style = VDesktopStyle::Names,
-            4 => o.wheel_switch = !o.wheel_switch,
             _ => return false,
         }
         app::update_config(move |c| c.set_opt(Kind::VirtualDesktops.id(), &o));
@@ -286,7 +303,7 @@ mod tests {
         assert_eq!(def.style, VDesktopStyle::Dots);
         assert!(def.wheel_switch);
 
-        let o = Opts { style: VDesktopStyle::Names, wheel_switch: false };
+        let o = Opts { style: VDesktopStyle::Names, wheel_switch: false, ..Opts::default() };
         let v = serde_json::to_value(&o).unwrap();
         let b: Opts = serde_json::from_value(v).unwrap();
         assert_eq!(b, o);

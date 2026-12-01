@@ -9,7 +9,7 @@ use crate::dock::panel::{self, Panel, Reply};
 use crate::events::Event;
 use crate::render::text::{Align, Font};
 use crate::render::{Canvas, Pt, Rect};
-use crate::sensors::audio::{self, Audio, MicMsg, OutDevice, OutMsg};
+use crate::sensors::audio::{self, Audio, CaptureMeter, MicMsg, OutDevice, OutMsg};
 use crate::widgets::{icon_cell, ui, Btn, Env, Kind, MenuItem, Mods, Note, Widget};
 
 const PANEL_W: f32 = 340.0;
@@ -202,15 +202,31 @@ impl Panel for OutputPanel {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct MicOpts {
+    pub level_ring: bool,
+    pub muted_pill: bool,
+}
+
+impl Default for MicOpts {
+    fn default() -> Self {
+        Self { level_ring: true, muted_pill: true }
+    }
+}
+
 pub struct Microphone {
     audio: Option<Audio>,
+    meter: CaptureMeter,
+    opts: MicOpts,
     muted: bool,
     in_use: bool,
+    level: f32,
 }
 
 impl Microphone {
     pub fn new() -> Self {
-        Microphone { audio: None, muted: false, in_use: false }
+        Microphone { audio: None, meter: CaptureMeter::default(), opts: MicOpts::default(), muted: false, in_use: false, level: 0.0 }
     }
 
     fn sync(&mut self) {
@@ -225,7 +241,8 @@ impl Widget for Microphone {
         Kind::Microphone
     }
 
-    fn attach(&mut self, _env: &Env) {
+    fn attach(&mut self, env: &Env) {
+        self.opts = env.cfg.opt(Kind::Microphone.id());
         if self.audio.is_none() {
             self.audio = Audio::capture();
         }
@@ -239,7 +256,16 @@ impl Widget for Microphone {
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
         let t = env.t;
+        let opts = self.opts;
         let present = self.audio.as_ref().is_some_and(|a| a.has_device());
+        if self.muted && present && opts.muted_pill {
+            cv.fill_rrect(r.inset(3.0, 6.0), crate::theme::RADIUS_MD, t.danger.a(0.18));
+        }
+        if self.in_use && !self.muted && opts.level_ring && self.level > 0.01 {
+            let rad = ((env.icon * 0.65).min(r.h * 0.5 - 3.0)).max(9.0);
+            cv.stroke_circle(r.cx(), r.cy(), rad, t.surface3, 2.0);
+            cv.arc(r.cx(), r.cy(), rad, 0.0, self.level.clamp(0.0, 1.0), t.accent, 2.0);
+        }
         let color = if !present { t.text3 } else if self.muted { t.danger } else { t.text };
         icon(cv, r, env, if self.muted { "mic_off" } else { "mic" }, color, false);
         if self.in_use {
@@ -272,15 +298,48 @@ impl Widget for Microphone {
         Some(s)
     }
 
-    fn notify(&mut self, n: &Note, _env: &Env) -> bool {
+    fn tick_ms(&self, _env: &Env) -> Option<u32> {
+        (self.in_use && !self.muted && self.opts.level_ring).then_some(80)
+    }
+
+    fn notify(&mut self, n: &Note, env: &Env) -> bool {
+        if matches!(n, Note::Setting) {
+            let next = env.cfg.opt(Kind::Microphone.id());
+            let changed = self.opts != next;
+            self.opts = next;
+            if !self.opts.level_ring {
+                self.level = 0.0;
+                self.meter.reset();
+            }
+            return changed;
+        }
+        if matches!(n, Note::Tick) {
+            if self.in_use && !self.muted && self.opts.level_ring {
+                let raw = self.meter.peak();
+                let raw = if raw.is_finite() { raw.clamp(0.0, 1.0) } else { 0.0 };
+                let next = self.level * 0.55 + raw * 0.45;
+                let changed = (next - self.level).abs() > 0.015;
+                self.level = next;
+                return changed;
+            }
+            if self.level > 0.0 {
+                self.level = 0.0;
+                return true;
+            }
+            return false;
+        }
         let Note::Event(Event::Data { data, .. }) = n else { return false };
         match data.downcast_ref::<MicMsg>() {
             Some(MicMsg::State { muted }) => {
                 let changed = self.muted != *muted;
                 self.muted = *muted;
+                if self.muted {
+                    self.level = 0.0;
+                }
                 changed
             }
             Some(MicMsg::DeviceChanged) => {
+                self.meter.reset();
                 if let Some(a) = &mut self.audio {
                     a.rebind();
                 }
@@ -290,6 +349,10 @@ impl Widget for Microphone {
             Some(MicMsg::InUse(b)) => {
                 let changed = self.in_use != *b;
                 self.in_use = *b;
+                if !self.in_use {
+                    self.level = 0.0;
+                    self.meter.reset();
+                }
                 changed
             }
             None => false,

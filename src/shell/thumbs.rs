@@ -45,6 +45,8 @@ pub struct Preview {
     pub inside: bool,
     /// The pointer is over a running app icon in the dock.
     pub over_icon: bool,
+    /// Screen x of the middle of that app's icon, which the panel is centred on.
+    pub icon_x: Option<i32>,
 }
 
 /// Time the pointer may spend outside both the icon and the panel before it closes.
@@ -237,6 +239,10 @@ impl Panel for PreviewPanel {
             }
             _ => Reply::None,
         }
+    }
+
+    fn anchor_x(&self) -> Option<i32> {
+        self.shared.borrow().icon_x
     }
 
     fn closed(&mut self, _env: &Env) {

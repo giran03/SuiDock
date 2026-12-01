@@ -83,24 +83,23 @@ impl Widget for Brightness {
         if !self.loaded || self.mons.borrow().is_empty() {
             return 0.0;
         }
-        if self.opts.show_percent {
-            icon_cell(env) + env.measure("100%", Font::Text, 12.0, 600) + 6.0
-        } else {
-            icon_cell(env)
+        if self.opts.show_percent && !self.mons.borrow().is_empty() {
+            return icon_cell(env) + env.measure("100%", Font::Text, 12.0, 600) + 6.0;
         }
+        icon_cell(env)
     }
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
         if self.opts.show_percent {
-            let cell = icon_cell(env);
-            cv.icon("brightness_6", r.x + cell / 2.0, r.cy(), env.icon, env.t.text, false);
             if let Some(first) = self.mons.borrow().first() {
+                let cell = icon_cell(env);
+                cv.icon("brightness_6", r.x + cell / 2.0, r.cy(), env.icon, env.t.text, false);
                 let pct = format!("{}%", first.pct);
                 cv.text(&pct, Rect::new(r.x + cell, r.y, (r.w - cell - 4.0).max(0.0), r.h), 12.0, 600, env.t.text, Align::Leading);
+                return;
             }
-        } else {
-            icon(cv, r, env, "brightness_6", env.t.text, false);
         }
+        icon(cv, r, env, "brightness_6", env.t.text, false);
     }
 
     fn click(&mut self, _at: Pt, _r: Rect, btn: Btn, _mods: Mods, _env: &Env) -> bool {
@@ -161,27 +160,14 @@ impl Widget for Brightness {
     }
 
     fn menu(&self, _env: &Env) -> Vec<MenuItem> {
-        vec![
-            MenuItem::new(0, "Show percentage", self.opts.show_percent),
-            MenuItem::separator(),
-            MenuItem::new(10, "Wheel step: 1%", self.opts.wheel_step == 1),
-            MenuItem::new(11, "Wheel step: 2%", self.opts.wheel_step == 2),
-            MenuItem::new(12, "Wheel step: 4%", self.opts.wheel_step == 4),
-            MenuItem::new(13, "Wheel step: 5%", self.opts.wheel_step == 5),
-            MenuItem::new(14, "Wheel step: 10%", self.opts.wheel_step == 10),
-        ]
+        vec![MenuItem::new(0, "Show percentage", self.opts.show_percent)]
     }
 
     fn menu_pick(&mut self, id: u32, _env: &Env) -> bool {
-        match id {
-            0 => self.opts.show_percent = !self.opts.show_percent,
-            10 => self.opts.wheel_step = 1,
-            11 => self.opts.wheel_step = 2,
-            12 => self.opts.wheel_step = 4,
-            13 => self.opts.wheel_step = 5,
-            14 => self.opts.wheel_step = 10,
-            _ => return false,
+        if id != 0 {
+            return false;
         }
+        self.opts.show_percent = !self.opts.show_percent;
         self.save_opts();
         true
     }

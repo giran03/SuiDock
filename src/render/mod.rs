@@ -3,6 +3,7 @@
 //! D3D11, then Direct2D draws the content on the same back buffer. Frames are only drawn
 //! when something changed.
 
+pub mod animation;
 pub mod backdrop;
 pub mod canvas;
 pub mod glass;

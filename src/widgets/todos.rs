@@ -35,11 +35,13 @@ pub struct Opts {
     pub ring: bool,
     pub show_badge: bool,
     pub hide_completed: bool,
+    #[serde(default)]
+    pub show_next_task: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Self { ring: false, show_badge: true, hide_completed: false }
+        Self { ring: false, show_badge: true, hide_completed: false, show_next_task: false }
     }
 }
 
@@ -130,7 +132,15 @@ impl Widget for Todos {
         *self.items.borrow_mut() = crate::store::load::<Vec<Todo>>(FILE);
     }
 
-    fn width(&self, env: &Env, _max: f32) -> f32 {
+    fn width(&self, env: &Env, max: f32) -> f32 {
+        let opts = env.cfg.opt::<Opts>(Kind::Todos.id());
+        if opts.show_next_task && max >= 110.0 {
+            let items = self.items.borrow();
+            if let Some(next) = items.iter().find(|t| !t.done) {
+                let tw = env.measure(&next.text, crate::render::text::Font::Text, 12.0, 500).min(180.0);
+                return (16.0 + env.icon + 6.0 + tw).min(max);
+            }
+        }
         let extra = self.extra(env);
         if extra == 0.0 { icon_cell(env) } else { (16.0 + env.icon + extra).max(icon_cell(env)) }
     }
@@ -138,6 +148,16 @@ impl Widget for Todos {
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
         let t = env.t;
         let opts = env.cfg.opt::<Opts>(Kind::Todos.id());
+        if opts.show_next_task && r.w >= 110.0 {
+            let items = self.items.borrow();
+            if let Some(next) = items.iter().find(|item| !item.done) {
+                let x0 = r.x + 8.0;
+                cv.icon("checklist", x0 + env.icon / 2.0, r.cy(), env.icon, t.text, false);
+                let tx = x0 + env.icon + 6.0;
+                cv.text(&next.text, Rect::new(tx, r.y, (r.right() - tx - 8.0).max(0.0), r.h), 12.0, 500, t.text, Align::Leading);
+                return;
+            }
+        }
         let (d, total) = progress(&self.items.borrow());
         let extra = self.extra(env);
         let content = env.icon + extra;
@@ -181,27 +201,17 @@ impl Widget for Todos {
 
     fn menu(&self, env: &Env) -> Vec<MenuItem> {
         let o = env.cfg.opt::<Opts>(Kind::Todos.id());
-        vec![
-            MenuItem::new(1, "Show progress as ring", o.ring),
-            MenuItem::new(2, "Show badge", o.show_badge),
-            MenuItem::new(3, "Hide completed tasks", o.hide_completed),
-        ]
+        vec![MenuItem::new(3, "Hide completed tasks", o.hide_completed)]
     }
 
     fn menu_pick(&mut self, id: u32, _env: &Env) -> bool {
-        if !(1..=3).contains(&id) {
-            return false;
+        if id == 3 {
+            app::update_config(|c| {
+                let mut o: Opts = c.opt(Kind::Todos.id());
+                o.hide_completed = !o.hide_completed;
+                c.set_opt(Kind::Todos.id(), &o);
+            });
         }
-        app::update_config(move |c| {
-            let mut o: Opts = c.opt(Kind::Todos.id());
-            match id {
-                1 => o.ring = !o.ring,
-                2 => o.show_badge = !o.show_badge,
-                3 => o.hide_completed = !o.hide_completed,
-                _ => {}
-            }
-            c.set_opt(Kind::Todos.id(), &o);
-        });
         false
     }
 }
@@ -500,8 +510,34 @@ mod tests {
         let partial: Opts = serde_json::from_str(r#"{"ring":true}"#).unwrap();
         assert!(partial.ring && partial.show_badge && !partial.hide_completed);
 
-        let custom = Opts { ring: true, show_badge: false, hide_completed: true };
+        let custom = Opts { ring: true, show_badge: false, hide_completed: true, show_next_task: true };
         let back: Opts = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
         assert_eq!(back, custom);
+    }
+
+    #[test]
+    fn next_task_falls_back_when_crowded() {
+        let mut cfg = crate::config::Config::default();
+        cfg.set_opt(Kind::Todos.id(), &Opts { show_next_task: true, ..Opts::default() });
+        let env = Env {
+            t: &crate::theme::DARK,
+            cfg: &cfg,
+            now: chrono::Local::now(),
+            hwnd: windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+            scale: 1.0,
+            bar: 52.0,
+            icon: 24.0,
+            edge: crate::config::Edge::Bottom,
+            monitor: windows::Win32::Foundation::RECT::default(),
+            window: windows::Win32::Foundation::RECT::default(),
+            primary: true,
+            multi: false,
+            dock: None,
+        };
+        let mut list = Vec::new();
+        add(&mut list, "Ship P5 wide layout tests", 1);
+        let w = Todos { items: Rc::new(RefCell::new(list)) };
+        assert!(w.width(&env, 300.0) > 110.0);
+        assert!(w.width(&env, 80.0) < 90.0);
     }
 }

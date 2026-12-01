@@ -22,11 +22,13 @@ pub struct Opts {
     pub middle_mute: bool,
     pub show_bar: bool,
     pub vertical_bar: bool,
+    #[serde(default)]
+    pub ring: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Self { show_percent: false, wheel_step: 4, middle_mute: true, show_bar: true, vertical_bar: false }
+        Self { show_percent: false, wheel_step: 4, middle_mute: true, show_bar: true, vertical_bar: false, ring: false }
     }
 }
 
@@ -95,14 +97,21 @@ impl Widget for Volume {
         if !self.opts.show_bar && !self.opts.show_percent {
             return icon_cell(env);
         }
-        let bar_area = if self.opts.show_bar {
+        let bar_area = if self.opts.show_bar && !self.opts.ring {
             ICON_BAR_GAP + if self.opts.vertical_bar { BAR_V_W } else { BAR_W }
         } else {
             0.0
         };
-        let base = SIDE_PAD + env.icon + bar_area + SIDE_PAD;
+        let base = if self.opts.show_bar && self.opts.ring && !self.opts.show_percent {
+            return icon_cell(env);
+        } else if self.opts.show_bar && self.opts.ring {
+            icon_cell(env)
+        } else {
+            SIDE_PAD + env.icon + bar_area + SIDE_PAD
+        };
         if self.opts.show_percent {
-            base + 6.0 + env.measure("100%", crate::render::text::Font::Text, 12.0, 600)
+            let gap = if self.opts.show_bar && self.opts.ring { 10.0 } else { 6.0 };
+            base + gap + env.measure("100%", crate::render::text::Font::Text, 12.0, 600)
         } else {
             base
         }
@@ -114,6 +123,22 @@ impl Widget for Volume {
         let ic = if self.muted { t.text2 } else { t.text };
         if !self.opts.show_bar && !self.opts.show_percent {
             cv.icon(icon_for(self.level, self.muted), r.cx(), r.cy(), env.icon, ic, false);
+            return;
+        }
+        if self.opts.show_bar && self.opts.ring {
+            let cell = icon_cell(env);
+            let cx = if self.opts.show_percent { r.x + cell * 0.5 } else { r.cx() };
+            let rad = ((env.icon * 0.65).min(r.h * 0.5 - 3.0)).max(9.0);
+            cv.stroke_circle(cx, r.cy(), rad, t.surface3, 2.2);
+            if shown > 0.0 {
+                cv.arc(cx, r.cy(), rad, 0.0, shown, t.accent, 2.2);
+            }
+            cv.icon(icon_for(self.level, self.muted), cx, r.cy(), env.icon * 0.85, ic, false);
+            if self.opts.show_percent {
+                let pct = format!("{}%", (self.level * 100.0).round() as u32);
+                let tx = r.x + cell + 4.0;
+                cv.text(&pct, Rect::new(tx, r.y, (r.right() - tx - 4.0).max(0.0), r.h), 12.0, 600, ic, Align::Leading);
+            }
             return;
         }
         cv.icon(icon_for(self.level, self.muted), r.x + SIDE_PAD + env.icon * 0.5, r.cy(), env.icon, ic, false);
@@ -213,29 +238,14 @@ impl Widget for Volume {
     fn menu(&self, _env: &Env) -> Vec<MenuItem> {
         vec![
             MenuItem::new(0, "Show percentage", self.opts.show_percent),
-            MenuItem::new(1, "Middle-click mutes", self.opts.middle_mute),
             MenuItem::new(3, "Show level bar", self.opts.show_bar),
-            MenuItem::new(2, "Vertical level bar", self.opts.vertical_bar),
-            MenuItem::separator(),
-            MenuItem::new(10, "Wheel step: 1%", self.opts.wheel_step == 1),
-            MenuItem::new(11, "Wheel step: 2%", self.opts.wheel_step == 2),
-            MenuItem::new(12, "Wheel step: 4%", self.opts.wheel_step == 4),
-            MenuItem::new(13, "Wheel step: 5%", self.opts.wheel_step == 5),
-            MenuItem::new(14, "Wheel step: 10%", self.opts.wheel_step == 10),
         ]
     }
 
     fn menu_pick(&mut self, id: u32, _env: &Env) -> bool {
         match id {
             0 => self.opts.show_percent = !self.opts.show_percent,
-            1 => self.opts.middle_mute = !self.opts.middle_mute,
-            2 => self.opts.vertical_bar = !self.opts.vertical_bar,
             3 => self.opts.show_bar = !self.opts.show_bar,
-            10 => self.opts.wheel_step = 1,
-            11 => self.opts.wheel_step = 2,
-            12 => self.opts.wheel_step = 4,
-            13 => self.opts.wheel_step = 5,
-            14 => self.opts.wheel_step = 10,
             _ => return false,
         }
         self.save_opts();
@@ -275,7 +285,7 @@ mod tests {
         assert!(o.middle_mute);
         assert!(o.show_bar);
 
-        let custom = Opts { show_percent: true, wheel_step: 10, middle_mute: false, show_bar: false, vertical_bar: true };
+        let custom = Opts { show_percent: true, wheel_step: 10, middle_mute: false, show_bar: false, vertical_bar: true, ..Opts::default() };
         let json = serde_json::to_string(&custom).unwrap();
         let back: Opts = serde_json::from_str(&json).unwrap();
         assert_eq!(custom, back);

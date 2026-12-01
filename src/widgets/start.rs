@@ -2,9 +2,11 @@
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_LWIN;
 
+use super::start_icon;
 use super::system::send_keys;
-use super::{icon_cell, ui, Btn, Env, Kind, Mods, Widget};
+use super::{icon_cell, ui, Btn, Env, Kind, Mods, Note, Widget};
 use crate::dock::menu;
+use crate::events::Event;
 use crate::render::{Canvas, Pt, Rect};
 use crate::sys;
 
@@ -30,7 +32,13 @@ impl Widget for Start {
         icon_cell(env)
     }
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
-        cv.icon("grid_view", r.cx(), r.cy(), env.icon, env.t.text, true);
+        start_icon::draw(cv, r, &env.cfg.opt(Kind::Start.id()), env);
+    }
+    fn notify(&mut self, n: &Note, _env: &Env) -> bool {
+        matches!(n, Note::Event(Event::Data { kind: Kind::Start, data }) if data.is::<start_icon::Decoded>())
+    }
+    fn frame_ms(&self, env: &Env) -> Option<u32> {
+        start_icon::next_frame_ms(&env.cfg.opt(Kind::Start.id()))
     }
     fn click(&mut self, at: Pt, _r: Rect, btn: Btn, _mods: Mods, env: &Env) -> bool {
         match btn {

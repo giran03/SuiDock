@@ -9,7 +9,7 @@ mod draw;
 mod level;
 mod outline;
 #[cfg(test)]
-mod render_check;
+pub(crate) mod render_check;
 
 pub use draw::{draw, silhouette, Where};
 #[cfg(test)]

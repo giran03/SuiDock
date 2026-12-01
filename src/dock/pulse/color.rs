@@ -202,6 +202,11 @@ impl Fade {
         shown
     }
 
+    /// True from a change of colours until `toward` has returned the new ones.
+    pub fn fading(&self) -> bool {
+        self.start.is_some()
+    }
+
     fn at(&self, now: Instant) -> [C; 2] {
         let to = self.to.unwrap_or(self.from);
         let Some(start) = self.start else { return to };

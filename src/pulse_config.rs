@@ -56,7 +56,7 @@ choices!(PulseStyle {
 choices!(Direction { EdgeToFar => "From the edge", FarToEdge => "To the edge", MiddleOut => "Middle out" });
 choices!(Smoothness { Smooth => "Smooth", Balanced => "Balanced", Saver => "Saver" });
 choices!(Monitors { All => "All", Primary => "Primary" });
-choices!(Capsules { All => "All", Centre => "Centre", NowPlaying => "Now playing" });
+choices!(Capsules { All => "All", Centre => "Center", NowPlaying => "Now playing" });
 choices!(ReactTo { AnySound => "Any sound", Player => "Player only" });
 choices!(BatteryRule { Same => "Same", Saver => "Saver", Off => "Off" });
 choices!(FocusRule { Same => "Same", Dimmed => "Dimmed", Off => "Off" });
@@ -491,9 +491,9 @@ impl Builtin {
     pub fn about(self) -> &'static str {
         match self {
             Builtin::Classic => "Light climbing the dock's outline",
-            Builtin::Album => "Two colours from the cover of what is playing",
-            Builtin::Aura => "A wide soft glow breathing in the cover's colours",
-            Builtin::Neon => "A tight, punchy two-colour underglow",
+            Builtin::Album => "Two colors from the cover of what is playing",
+            Builtin::Aura => "A wide soft glow breathing in the cover's colors",
+            Builtin::Neon => "A tight, punchy two-color underglow",
             Builtin::Minimal => "One thin, quiet line along the edge",
             Builtin::Beat => "Only strong beats, snapping back",
             Builtin::Stereo => "Each side follows its own channel",
@@ -504,7 +504,7 @@ impl Builtin {
             Builtin::Orbit => "Twin glowing comets circling the capsules",
             Builtin::Aurora => "Drifting northern-lights wash over the glass",
             Builtin::Starlight => "Twinkling stars scattered across the dock",
-            Builtin::Split => "Mirrored stereo beams expanding from the centre",
+            Builtin::Split => "Mirrored stereo beams expanding from the center",
         }
     }
 

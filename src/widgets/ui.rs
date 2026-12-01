@@ -399,11 +399,6 @@ impl SliderAnim {
     }
 }
 
-/// Horizontal slider; `value` in 0..=1. Use `slider_value` to turn a click/drag into a value.
-pub fn slider(cv: &Canvas, r: Rect, value: f32, icon: Option<&str>, env: &Env) {
-    slider_styled(cv, r, SliderState::at(value), icon, env);
-}
-
 /// Horizontal slider rendered with CafeTako rubber-band styling and animated `SliderState`.
 pub fn slider_styled(cv: &Canvas, r: Rect, state: SliderState, icon: Option<&str>, env: &Env) {
     let t = env.t;
@@ -449,11 +444,6 @@ fn slider_track(r: Rect, icon: bool) -> Rect {
 pub fn slider_raw_value(r: Rect, at: Pt, icon: bool) -> f32 {
     let tr = slider_track(r, icon);
     (at.x - tr.x) / tr.w
-}
-
-/// Value under `at` for a slider drawn in `r` (same `icon` flag as `slider`).
-pub fn slider_value(r: Rect, at: Pt, icon: bool) -> f32 {
-    slider_raw_value(r, at, icon).clamp(0.0, 1.0)
 }
 
 /// True when `at` lands on the circular handle of a slider drawn in `r` at `value` (0..=1).

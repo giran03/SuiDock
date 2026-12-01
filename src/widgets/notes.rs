@@ -251,25 +251,17 @@ impl Widget for Notes {
 
     fn menu(&self, env: &Env) -> Vec<MenuItem> {
         let o = env.cfg.opt::<Opts>(Kind::Notes.id());
-        vec![
-            MenuItem::new(1, "Icon only", o.icon_only),
-            MenuItem::new(2, "Show badge", o.show_badge),
-        ]
+        vec![MenuItem::new(1, "Icon only", o.icon_only)]
     }
 
     fn menu_pick(&mut self, id: u32, _env: &Env) -> bool {
-        if !(1..=2).contains(&id) {
-            return false;
+        if id == 1 {
+            app::update_config(|c| {
+                let mut o: Opts = c.opt(Kind::Notes.id());
+                o.icon_only = !o.icon_only;
+                c.set_opt(Kind::Notes.id(), &o);
+            });
         }
-        app::update_config(move |c| {
-            let mut o: Opts = c.opt(Kind::Notes.id());
-            match id {
-                1 => o.icon_only = !o.icon_only,
-                2 => o.show_badge = !o.show_badge,
-                _ => {}
-            }
-            c.set_opt(Kind::Notes.id(), &o);
-        });
         false
     }
 }

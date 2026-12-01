@@ -24,7 +24,7 @@ use crate::render::{glass, Canvas, Gpu, Rect};
 use crate::theme::C;
 
 /// An offscreen target the glass shader and Direct2D can both draw on.
-pub(super) struct Target {
+pub(crate) struct Target {
     w: u32,
     h: u32,
     tex: ID3D11Texture2D,

@@ -74,6 +74,7 @@ where
         DateDisplay::Off => None,
         DateDisplay::Short => Some(dt.format("%-d %b").to_string()),
         DateDisplay::WeekdayDate => Some(date_short(dt)),
+        DateDisplay::Iso => Some(dt.format("%Y-%m-%d").to_string()),
     }
 }
 
@@ -101,7 +102,7 @@ impl Widget for Clock {
         Kind::Clock
     }
 
-    fn width(&self, env: &Env, _max: f32) -> f32 {
+    fn width(&self, env: &Env, max: f32) -> f32 {
         let secs = shows_seconds(env.cfg.clock_style, env.cfg.clock_seconds);
         let tchars = match (env.cfg.clock_24h, secs) {
             (true, false) => 5,
@@ -110,12 +111,26 @@ impl Widget for Clock {
             (false, true) => 11,
         };
         let cfg = env.cfg.opt::<CalendarCfg>(Kind::Clock.id());
-        let dlabel = date_label(&env.now, cfg.show_date);
+        let dlabel = date_label(&env.now, cfg.date_in(env.cfg.clock_style));
         let dextra = dlabel.as_ref().map_or(0.0, |d| est(d.chars().count(), 11.5) + 8.0);
+        let digital_w = || {
+            let date = dlabel.as_ref().map_or(0.0, |d| est(d.chars().count().max(6), 11.0));
+            est(tchars, 13.5).max(date) + 16.0
+        };
         match env.cfg.clock_style {
-            ClockStyle::Digital => {
-                let dchars = dlabel.as_ref().map_or(10, |d| d.chars().count()).max(6);
-                est(tchars, 13.5).max(est(dchars, 11.0)) + 16.0
+            ClockStyle::Digital => digital_w(),
+            ClockStyle::Stacked => {
+                if env.bar < 40.0 {
+                    digital_w()
+                } else {
+                    let date = dlabel.as_ref().map_or(0.0, |d| est(d.chars().count().max(6), 10.5));
+                    est(tchars, 15.0).max(date) + 18.0
+                }
+            }
+            ClockStyle::Wide => {
+                let wide = format!("{} · {}", time_text(&env.now, env.cfg.clock_24h, secs), date_full(&env.now));
+                let w = est(wide.chars().count(), 12.5) + 16.0;
+                if env.bar < 40.0 || max < w { digital_w() } else { w }
             }
             ClockStyle::Minimal => est(tchars, 13.5) + dextra + 12.0,
             ClockStyle::Flip => {
@@ -131,13 +146,42 @@ impl Widget for Clock {
         let now = env.now;
         let secs = shows_seconds(env.cfg.clock_style, env.cfg.clock_seconds);
         let cfg = env.cfg.opt::<CalendarCfg>(Kind::Clock.id());
-        let dlabel = date_label(&now, cfg.show_date);
-        match env.cfg.clock_style {
-            ClockStyle::Digital => {
+        let show_date = cfg.date_in(env.cfg.clock_style);
+        let dlabel = (env.cfg.clock_style != ClockStyle::Wide).then(|| date_label(&now, show_date)).flatten();
+        let draw_digital = |cv: &Canvas| {
+            let time = time_text(&now, env.cfg.clock_24h, secs);
+            if let Some(date) = dlabel.as_ref().cloned().or_else(|| (env.cfg.clock_style == ClockStyle::Wide).then(|| date_label(&now, show_date)).flatten()) {
                 let top = r.cy() - 15.0;
-                let date_str = dlabel.unwrap_or_else(|| date_short(&now));
-                cv.text(&time_text(&now, env.cfg.clock_24h, secs), Rect::new(r.x, top, r.w, 17.0), 13.5, 600, t.text, Align::Center);
-                cv.text(&date_str, Rect::new(r.x, top + 17.0, r.w, 13.0), 11.0, 400, t.text2, Align::Center);
+                cv.text(&time, Rect::new(r.x, top, r.w, 17.0), 13.5, 600, t.text, Align::Center);
+                cv.text(&date, Rect::new(r.x, top + 17.0, r.w, 13.0), 11.0, 400, t.text2, Align::Center);
+            } else {
+                cv.text(&time, r, 13.5, 600, t.text, Align::Center);
+            }
+        };
+        match env.cfg.clock_style {
+            ClockStyle::Digital => draw_digital(cv),
+            ClockStyle::Stacked => {
+                if env.bar < 40.0 {
+                    draw_digital(cv);
+                } else {
+                    let time = time_text(&now, env.cfg.clock_24h, secs);
+                    if let Some(date) = dlabel.as_deref() {
+                        let top = r.cy() - 16.0;
+                        cv.text(&time, Rect::new(r.x, top, r.w, 19.0), 15.0, 700, t.text, Align::Center);
+                        cv.text(date, Rect::new(r.x, top + 19.0, r.w, 13.0), 10.5, 400, t.text2, Align::Center);
+                    } else {
+                        cv.text(&time, r, 15.0, 700, t.text, Align::Center);
+                    }
+                }
+            }
+            ClockStyle::Wide => {
+                let wide = format!("{} · {}", time_text(&now, env.cfg.clock_24h, secs), date_full(&now));
+                let need = est(wide.chars().count(), 12.5) + 12.0;
+                if env.bar < 40.0 || r.w < need {
+                    draw_digital(cv);
+                } else {
+                    cv.text(&wide, r, 12.5, 600, t.text, Align::Center);
+                }
             }
             ClockStyle::Minimal => {
                 let time = time_text(&now, env.cfg.clock_24h, secs);
@@ -201,46 +245,14 @@ impl Widget for Clock {
         })
     }
 
-    fn menu(&self, env: &Env) -> Vec<MenuItem> {
-        let cfg = env.cfg.opt::<CalendarCfg>(Kind::Clock.id());
-        vec![
-            MenuItem::new(0, "Notification center", false),
-            MenuItem::new(1, "Show week numbers", cfg.week_numbers),
-            MenuItem::new(4, "Week starts on Sunday", cfg.week_start_sunday),
-            MenuItem::new(5, "Show date (off / short / weekday)", cfg.show_date != DateDisplay::Off),
-            MenuItem::new(2, "Import calendar file\u{2026}", false),
-            MenuItem::new(3, "Remove imported events", false),
-            MenuItem::separator(),
-        ]
+    fn menu(&self, _env: &Env) -> Vec<MenuItem> {
+        vec![MenuItem::new(0, "Notification center", false), MenuItem::new(2, "Import calendar file\u{2026}", false)]
     }
 
     fn menu_pick(&mut self, id: u32, _env: &Env) -> bool {
         match id {
             0 => crate::app::defer(|| crate::sys::open("ms-actioncenter:")),
-            1 => crate::app::update_config(|c| {
-                let mut o: CalendarCfg = c.opt(Kind::Clock.id());
-                o.week_numbers = !o.week_numbers;
-                c.set_opt(Kind::Clock.id(), &o);
-            }),
-            4 => crate::app::update_config(|c| {
-                let mut o: CalendarCfg = c.opt(Kind::Clock.id());
-                o.week_start_sunday = !o.week_start_sunday;
-                c.set_opt(Kind::Clock.id(), &o);
-            }),
-            5 => crate::app::update_config(|c| {
-                let mut o: CalendarCfg = c.opt(Kind::Clock.id());
-                o.show_date = match o.show_date {
-                    DateDisplay::Off => DateDisplay::Short,
-                    DateDisplay::Short => DateDisplay::WeekdayDate,
-                    DateDisplay::WeekdayDate => DateDisplay::Off,
-                };
-                c.set_opt(Kind::Clock.id(), &o);
-            }),
             2 => crate::app::defer(calendar::pick_and_import),
-            3 => {
-                crate::app::defer(calendar::clear_events);
-                self.import_note = Some("Imported events removed".into());
-            }
             _ => {}
         }
         false
@@ -372,5 +384,35 @@ mod tests {
         assert!(!shows_seconds(ClockStyle::Flip, true));
         assert!(shows_seconds(ClockStyle::Analog, true));
         assert!(!shows_seconds(ClockStyle::Digital, false));
+    }
+
+    #[test]
+    fn wide_clock_falls_back_on_small_bar_or_narrow_max() {
+        let mut cfg = crate::config::Config::default();
+        cfg.clock_style = ClockStyle::Wide;
+        let t = &crate::theme::DARK;
+        let now = chrono::Local.with_ymd_and_hms(2026, 5, 1, 14, 30, 0).unwrap();
+        let make_env = |bar: f32| Env {
+            t,
+            cfg: &cfg,
+            now,
+            hwnd: windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+            scale: 1.0,
+            bar,
+            icon: 24.0,
+            edge: crate::config::Edge::Bottom,
+            monitor: windows::Win32::Foundation::RECT::default(),
+            window: windows::Win32::Foundation::RECT::default(),
+            primary: true,
+            multi: false,
+            dock: None,
+        };
+        let w = Clock::new();
+        let wide_w = w.width(&make_env(52.0), 500.0);
+        let small_bar_w = w.width(&make_env(32.0), 500.0);
+        let crowded_w = w.width(&make_env(52.0), 90.0);
+        assert!(wide_w > 120.0);
+        assert!(small_bar_w < wide_w);
+        assert_eq!(crowded_w, small_bar_w);
     }
 }

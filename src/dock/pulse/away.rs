@@ -10,7 +10,7 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    GWL_STYLE, WS_CAPTION, WS_THICKFRAME,
+    GWL_EXSTYLE, GWL_STYLE, WS_CAPTION, WS_EX_TRANSPARENT, WS_MAXIMIZE, WS_THICKFRAME,
 };
 
 thread_local! {
@@ -142,8 +142,94 @@ pub fn is_fullscreen_window_facts(
     if d3d_fullscreen {
         return true;
     }
-    let has_frame = (style & WS_CAPTION.0) == WS_CAPTION.0 || (style & WS_THICKFRAME.0) != 0;
-    !has_frame
+    // Windowed fullscreen: some apps keep their frame styles while covering the whole screen.
+    // A maximized window is not that; the taskbar stays over those too.
+    !has_frame(style) || style & WS_MAXIMIZE.0 == 0
+}
+
+fn has_frame(style: u32) -> bool {
+    (style & WS_CAPTION.0) == WS_CAPTION.0 || (style & WS_THICKFRAME.0) != 0
+}
+
+fn overlaps(a: RECT, b: RECT) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+/// Whether the dock at `dock` should make way for a window with these facts: one without a
+/// frame that lies over part of it. Windows draws its frameless popups above or below the
+/// dock either way, so only the window in front is asked about.
+#[allow(clippy::too_many_arguments)]
+fn is_borderless_over_facts(
+    rect: RECT,
+    dock: RECT,
+    style: u32,
+    ex_style: u32,
+    class: &str,
+    own_process: bool,
+    visible: bool,
+    cloaked: bool,
+    iconic: bool,
+) -> bool {
+    visible
+        && !cloaked
+        && !iconic
+        && !own_process
+        && !is_excluded_class(class)
+        // Overlays that let the pointer through are not windows being used.
+        && ex_style & WS_EX_TRANSPARENT.0 == 0
+        && !has_frame(style)
+        && overlaps(rect, dock)
+}
+
+/// True when `hwnd` is a window without a frame lying over the dock's rectangle `dock`.
+pub fn is_borderless_over(hwnd: HWND, dock: RECT) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        if has_frame(style) {
+            return false;
+        }
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if ex_style & WS_EX_TRANSPARENT.0 != 0 {
+            return false;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() || !overlaps(rect, dock) {
+            return false;
+        }
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == GetCurrentProcessId() {
+            return false;
+        }
+        is_borderless_over_facts(
+            rect,
+            dock,
+            style,
+            ex_style,
+            &class_name(hwnd),
+            false,
+            true,
+            cloaked(hwnd),
+            false,
+        )
+    }
+}
+
+/// What about a window's shape decides whether a dock makes way for it: whether it fills
+/// `monitor`, and where it is when it has no frame.
+pub fn shape_of(hwnd: HWND, monitor: RECT) -> (bool, Option<[i32; 4]>) {
+    let mut r = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut r) }.is_err() {
+        return (false, None);
+    }
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    (fills(r, monitor), (!has_frame(style)).then_some([r.left, r.top, r.right, r.bottom]))
 }
 
 /// True when `hwnd` is a visible, uncloaked fullscreen application covering `monitor`.
@@ -228,17 +314,37 @@ mod tests {
     }
 
     #[test]
+    fn the_dock_makes_way_for_a_frameless_window_over_it() {
+        let dock = RECT { left: 0, top: 1016, right: 1920, bottom: 1080 };
+        let window = RECT { left: 300, top: 200, right: 1600, bottom: 1040 };
+        let ask = |rect, style, ex, class| is_borderless_over_facts(rect, dock, style, ex, class, false, true, false, false);
+        assert!(ask(window, WS_POPUP.0, 0, "GameWnd"));
+        // Clear of the dock, or only touching it.
+        assert!(!ask(RECT { bottom: 1016, ..window }, WS_POPUP.0, 0, "GameWnd"));
+        // On another monitor.
+        assert!(!ask(RECT { left: 1920, right: 3000, ..window }, WS_POPUP.0, 0, "GameWnd"));
+        // Framed windows, the desktop and click-through overlays leave the dock on top.
+        assert!(!ask(window, WS_CAPTION.0 | WS_THICKFRAME.0, 0, "Notepad"));
+        assert!(!ask(window, WS_THICKFRAME.0, 0, "Notepad"));
+        assert!(!ask(window, WS_POPUP.0, 0, "WorkerW"));
+        assert!(!ask(window, WS_POPUP.0, WS_EX_TRANSPARENT.0, "Overlay"));
+        assert!(!is_borderless_over_facts(window, dock, WS_POPUP.0, 0, "GameWnd", true, true, false, false));
+    }
+
+    #[test]
     fn fullscreen_window_classifier_distinguishes_games_from_maximized_and_shell() {
         let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         // Borderless fullscreen game (WS_POPUP, no caption or thickframe).
         assert!(is_fullscreen_window_facts(mon, mon, WS_POPUP.0, false, "UnrealWindow", false, true, false, false));
         // F11 browser/video fullscreen (borderless, fills monitor).
         assert!(is_fullscreen_window_facts(mon, mon, 0, false, "Chrome_WidgetWin_1", false, true, false, false));
+        // Windowed fullscreen that keeps its frame styles, without being maximized.
+        assert!(is_fullscreen_window_facts(mon, mon, WS_CAPTION.0 | WS_THICKFRAME.0, false, "GameWnd", false, true, false, false));
         // Normal maximized window (has WS_CAPTION | WS_THICKFRAME, e.g. maximized VS Code / Chrome in AutoHide).
         assert!(!is_fullscreen_window_facts(
             RECT { left: -8, top: -8, right: 1928, bottom: 1088 },
             mon,
-            WS_CAPTION.0 | WS_THICKFRAME.0,
+            WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MAXIMIZE.0,
             false,
             "Chrome_WidgetWin_1",
             false,

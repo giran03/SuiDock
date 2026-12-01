@@ -89,6 +89,40 @@ impl Meter {
     }
 }
 
+/// Default capture device's level meter (`eCapture`), UI thread only.
+#[derive(Default)]
+pub struct CaptureMeter {
+    meter: Option<IAudioMeterInformation>,
+    bound: Option<Instant>,
+}
+
+impl CaptureMeter {
+    pub fn reset(&mut self) {
+        self.meter = None;
+        self.bound = None;
+    }
+
+    pub fn peak(&mut self) -> f32 {
+        if self.bound.is_none_or(|t| t.elapsed() >= METER_REBIND) {
+            self.bound = Some(Instant::now());
+            self.meter = unsafe {
+                CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                    .ok()
+                    .and_then(|en| en.GetDefaultAudioEndpoint(eCapture, eConsole).ok())
+                    .and_then(|d| d.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).ok())
+            };
+        }
+        let Some(m) = self.meter.as_ref() else { return 0.0 };
+        match unsafe { m.GetPeakValue() } {
+            Ok(p) => p,
+            Err(_) => {
+                self.meter = None;
+                0.0
+            }
+        }
+    }
+}
+
 /// Microphone events (posted as `Kind::Microphone` data).
 #[derive(Clone, Debug, PartialEq)]
 pub enum MicMsg {

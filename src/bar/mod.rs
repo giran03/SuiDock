@@ -347,6 +347,16 @@ enum Entry {
 struct MoreMenu {
     entries: Vec<Entry>,
     sel: usize,
+    /// Where it was right-clicked open; None when the keyboard opened it.
+    at: Option<Pt>,
+}
+
+/// A menu of `size` with a corner at the pointer `at`, flipped and kept inside the card `r`.
+fn menu_at_pointer(r: Rect, at: Pt, size: (f32, f32)) -> Rect {
+    let (w, h) = size;
+    let x = if at.x + w <= r.right() - 4.0 { at.x } else { at.x - w };
+    let y = if at.y + h <= r.bottom() - 4.0 { at.y } else { at.y - h };
+    Rect::new(x.min(r.right() - 4.0 - w).max(r.x + 4.0), y.min(r.bottom() - 4.0 - h).max(r.y + 4.0), w, h)
 }
 
 struct Bar {
@@ -624,7 +634,7 @@ impl Bar {
         if !h.details.is_empty() {
             entries.push(Entry::Details);
         }
-        self.more = Some(MoreMenu { entries, sel: 0 });
+        self.more = Some(MoreMenu { entries, sel: 0, at: None });
         Reply::Redraw
     }
 
@@ -666,9 +676,18 @@ impl Bar {
         (self.top..self.hits.len().min(self.top + VISIBLE)).find(|&i| self.row_rect(r, i).contains(at))
     }
 
+    /// Row height of the actions menu, less than usual when a short bar has many actions.
+    fn more_row(&self, r: Rect) -> f32 {
+        let n = self.more.as_ref().map_or(0, |m| m.entries.len()).max(1) as f32;
+        MORE_ROW.min((r.h - 16.0) / n)
+    }
+
     fn more_rect(&self, r: Rect) -> Rect {
         let n = self.more.as_ref().map(|m| m.entries.len()).unwrap_or(0) as f32;
-        let h = n * MORE_ROW + 8.0;
+        let h = n * self.more_row(r) + 8.0;
+        if let Some(at) = self.more.as_ref().and_then(|m| m.at) {
+            return menu_at_pointer(r, at, (MORE_W, h));
+        }
         let row = self.row_rect(r, self.sel.max(self.top));
         let list_bottom = Self::list_top(r) + self.visible_rows() as f32 * ROW_H;
         let y = if row.bottom() + h <= list_bottom.max(r.bottom() - FOOT_H) { row.bottom() } else { (row.y - h).max(r.y + 4.0) };
@@ -678,7 +697,8 @@ impl Bar {
     fn more_at(&self, r: Rect, at: Pt) -> Option<usize> {
         let m = self.more.as_ref()?;
         let mr = self.more_rect(r);
-        (0..m.entries.len()).find(|&i| Rect::new(mr.x + 4.0, mr.y + 4.0 + i as f32 * MORE_ROW, mr.w - 8.0, MORE_ROW).contains(at))
+        let row = self.more_row(r);
+        (0..m.entries.len()).find(|&i| Rect::new(mr.x + 4.0, mr.y + 4.0 + i as f32 * row, mr.w - 8.0, row).contains(at))
     }
 
     fn visible_rows(&self) -> usize {
@@ -758,7 +778,8 @@ impl Bar {
         cv.fill_rrect(mr, theme::RADIUS_SM, t.surface_solid);
         cv.stroke_rrect(mr.inset(0.5, 0.5), theme::RADIUS_SM, t.line_strong, 1.0);
         for (i, e) in m.entries.iter().enumerate() {
-            let rr = Rect::new(mr.x + 4.0, mr.y + 4.0 + i as f32 * MORE_ROW, mr.w - 8.0, MORE_ROW);
+            let row = self.more_row(r);
+            let rr = Rect::new(mr.x + 4.0, mr.y + 4.0 + i as f32 * row, mr.w - 8.0, row);
             if i == m.sel {
                 cv.fill_rrect(rr, theme::RADIUS_SM, t.accent_soft);
             }
@@ -932,7 +953,11 @@ impl Panel for Bar {
             (Btn::Left, Some(i)) => self.click_row(i),
             (Btn::Right, Some(i)) => {
                 self.select(i);
-                self.open_more()
+                let reply = self.open_more();
+                if let Some(m) = self.more.as_mut() {
+                    m.at = Some(at);
+                }
+                reply
             }
             (Btn::Left, None) if self.chip().is_some() && at.y < r.y + ui::PAD + FIELD_H && at.x < r.x + 120.0 => Reply::redraw(self.back()),
             _ => Reply::None,

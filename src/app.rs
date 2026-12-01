@@ -178,7 +178,7 @@ pub fn sync_monitors() {
         let wanted: Vec<windows::Win32::Foundation::RECT> = if a.cfg.all_monitors {
             crate::sys::monitor_descs()
                 .into_iter()
-                .filter(|m| !m.primary && a.cfg.monitor_opts(&m.device).any_visible())
+                .filter(|m| !m.primary && a.cfg.hosts_dock(&m.device))
                 .map(|m| m.rect)
                 .collect()
         } else {

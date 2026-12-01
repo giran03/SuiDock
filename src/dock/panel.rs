@@ -12,11 +12,14 @@
 use std::cell::RefCell;
 use std::time::Instant;
 
+use super::song_tint;
+
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -120,6 +123,10 @@ pub trait Panel {
     }
     /// Called once when the panel closes (save edits here).
     fn closed(&mut self, _env: &Env) {}
+    /// Screen x to centre a widget's panel on, when it belongs to one part of the widget.
+    fn anchor_x(&self) -> Option<i32> {
+        None
+    }
     /// True for chrome that follows the theme setting (Light/Dark/System and the dock
     /// style) instead of the wallpaper behind the dock: the menu and the customize window.
     fn own_theme(&self) -> bool {
@@ -275,6 +282,12 @@ pub struct Host {
     standalone: bool,
     placing: bool,
     params: glass::Params,
+    /// How far the animated gradient has run, and when it last advanced.
+    grad_phase: f32,
+    grad_last: Option<Instant>,
+    /// The popup on screen shows a moving gradient, so it needs frames of its own.
+    grad_moving: bool,
+    song_tint: song_tint::SongTint,
     backdrop: Option<backdrop::Backdrop>,
     backdrop_key: String,
     backdrop_lum: Option<f32>,
@@ -342,6 +355,47 @@ fn fit_zoom(want: f32, size: (f32, f32), room: (i32, i32), scale: f32) -> f32 {
 fn fit_size(size: (f32, f32), min: (f32, f32), room: (i32, i32), scale: f32) -> (f32, f32) {
     let fit = |len: f32, min: f32, room: i32| len.min((room as f32 / scale).floor()).max(min);
     (fit(size.0, min.0, room.0), fit(size.1, min.1, room.1))
+}
+
+/// Turns `g` into an opaque card of `base` colour with its tint colours washed over it,
+/// light enough that text stays readable.
+fn wash_over(g: &mut theme::Glass, base: theme::C) {
+    let strength = (g.tint.a * 1.2).clamp(0.14, 0.42);
+    let mix = |c: theme::C| {
+        let to = |from: f32, to: f32| from + (to - from) * strength;
+        theme::C { r: to(base.r, c.r), g: to(base.g, c.g), b: to(base.b, c.b), a: 1.0 }
+    };
+    g.tint = mix(g.tint);
+    g.tint2 = g.tint2.map(mix);
+    g.tint3 = g.tint3.map(mix);
+    g.tint4 = g.tint4.map(mix);
+    g.solid = true;
+}
+
+/// Top-left corner of a context menu's card, in screen pixels. A corner of the `card` sits at
+/// the pointer: to its right and away from the dock edge, flipped to the other side where
+/// that would leave `bounds`, and kept inside them where neither side has room.
+fn menu_origin(at: (i32, i32), card: (i32, i32), bounds: RECT, edge: Edge, gap: i32, pad: i32) -> (i32, i32) {
+    let ((px, py), (w, h)) = (at, card);
+    let (left, right) = (bounds.left + pad, bounds.right - pad);
+    let (top, bottom) = (bounds.top + pad, bounds.bottom - pad);
+    let x = if px + w <= right { px } else { px - w };
+    let (above, below) = (py - gap - h, py + gap);
+    let (fits_above, fits_below) = (above >= top, below + h <= bottom);
+    let y = match edge {
+        Edge::Bottom if !fits_above && fits_below => below,
+        Edge::Bottom => above,
+        Edge::Top if !fits_below && fits_above => above,
+        Edge::Top => below,
+    };
+    (x.min(right - w).max(left), y.min(bottom - h).max(top))
+}
+
+/// The scale of the monitor under `pt`, 1.0 being 96 DPI.
+fn monitor_scale(pt: POINT) -> Option<f32> {
+    let (mut x, mut y) = (0u32, 0u32);
+    unsafe { GetDpiForMonitor(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut x, &mut y) }.ok()?;
+    Some(x.max(96) as f32 / 96.0)
 }
 
 /// Activates the panel so it gets the keyboard. Windows refuses this when the click that
@@ -772,11 +826,24 @@ impl Host {
         // stays there.
         let (m, work) = match cur.place {
             Place::Center => home_point(cur.window, cursor_position()).and_then(monitor_and_work).unwrap_or((base.monitor, base.monitor)),
-            _ => (base.monitor, base.monitor),
+            // A context menu belongs to the monitor it was asked for on, which need not be
+            // this dock's, and takes that monitor's scale.
+            Place::Point(x, y) => {
+                let at = POINT { x, y };
+                let found = monitor_and_work(at).unwrap_or((base.monitor, base.monitor));
+                if found.0 != base.monitor {
+                    cur.dpi_scale = monitor_scale(at);
+                }
+                found
+            }
+            Place::Widget(_) => (base.monitor, base.monitor),
         };
         // The space this dock leaves free on its own monitor, else the other monitor's work
         // area.
-        let (top, bottom) = if m == base.monitor {
+        // A context menu may cover the dock, so it has its whole monitor.
+        let (top, bottom) = if matches!(cur.place, Place::Point(..)) {
+            (m.top, m.bottom)
+        } else if m == base.monitor {
             match base.edge {
                 Edge::Bottom => (m.top, base.window.top.clamp(m.top, m.bottom)),
                 Edge::Top => (base.window.bottom.clamp(m.top, m.bottom), m.bottom),
@@ -794,7 +861,8 @@ impl Host {
                 cur.p.resized(size, &env);
             }
         }
-        cur.zoom = if want == 1.0 && cur.place != Place::Center {
+        // A context menu too tall or wide for its monitor shrinks to fit.
+        cur.zoom = if want == 1.0 && matches!(cur.place, Place::Widget(_)) {
             1.0
         } else {
             fit_zoom(want, size, room, base.scale)
@@ -806,23 +874,17 @@ impl Host {
         let ms = (MARGIN * s) as i32;
         let (x, y) = match cur.place {
             Place::Widget(_) => (
-                cur.anchor.0 - wp / 2,
+                cur.p.anchor_x().unwrap_or(cur.anchor.0) - wp / 2,
                 match base.edge {
                     Edge::Bottom => cur.anchor.1 - ((GAP + MARGIN + size.1) * s) as i32,
                     Edge::Top => cur.anchor.1 + ((GAP - MARGIN) * s) as i32,
                 },
             ),
             Place::Point(px, py) => {
-                // Card corner at the pointer, growing away from the dock edge and flipping
-                // left near the monitor's right edge; a small gap keeps the pointer clear.
+                // A small gap keeps the pointer clear of the card.
                 let gap = (4.0 * s) as i32;
-                let cw = wp - 2 * ms;
-                let cx = if px + cw > m.right - pad { px - cw } else { px };
-                let cy = match base.edge {
-                    Edge::Bottom => py - gap - (hp - ms),
-                    Edge::Top => py + gap - ms,
-                };
-                (cx - ms, cy)
+                let (cx, cy) = menu_origin((px, py), (wp - 2 * ms, hp - 2 * ms), m, base.edge, gap, pad);
+                (cx - ms, cy - ms)
             }
             Place::Center => ((work.left + work.right) / 2 - wp / 2, (top + bottom) / 2 - hp / 2),
         };
@@ -893,12 +955,31 @@ impl Host {
         let r = content(cur.size);
         let t = &tk;
         let radius = cur.p.corner_radius(&env);
-        if !self.standalone && base.cfg.panel_glass && cur.p.glass() && !cur.p.force_solid(&env) {
-            let cfg = base.cfg;
-            let mut g = theme::resolve_glass(cfg.style, t.dark, Some(t.accent), &cfg.glass);
-            if let Some(ov) = cur.p.glass_override(&env) {
-                g = theme::apply_glass_overrides(g, &ov, Some(t.accent));
-            }
+        let cfg = base.cfg;
+        let mut g = theme::resolve_glass(cfg.style, t.dark, Some(t.accent), &cfg.glass);
+        if let Some(ov) = cur.p.glass_override(&env) {
+            g = theme::apply_glass_overrides(g, &ov, Some(t.accent));
+        }
+        let glassy = !self.standalone && cfg.panel_glass && cur.p.glass() && !cur.p.force_solid(&env);
+        let now = Instant::now();
+        let song = cfg.glass.gradient_from_music.then(|| song_tint::playing_colors(now)).flatten();
+        let surface = song_tint::Surface { dark: t.dark, own_opacity: cfg.glass.tint_opacity.is_some() };
+        let animations = crate::sys::animations_enabled();
+        let fading = !self.standalone && self.song_tint.apply(&mut g, song, surface, !animations, now);
+        // A solid popup goes through the shader too while the gradient is animated, as an
+        // opaque card with the gradient washed over it.
+        let wash = !self.standalone && !glassy && g.grad_anim;
+        if wash {
+            wash_over(&mut g, t.surface_solid);
+        }
+        let motion = g.grad_anim && !self.standalone && animations;
+        if motion {
+            let dt = self.grad_last.map_or(0.0, |at| now.duration_since(at).as_secs_f32().min(0.2));
+            self.grad_phase = (self.grad_phase + dt * g.grad_speed).rem_euclid(std::f32::consts::TAU * 100.0);
+        }
+        self.grad_last = motion.then_some(now);
+        self.grad_moving = (motion || fading) && (glassy || wash);
+        if glassy || wash {
             let remote = crate::sys::remote_session();
             if remote || !crate::sys::transparency_enabled() {
                 g.solid = true;
@@ -908,6 +989,8 @@ impl Host {
             }
             let s = cur.dpi_scale.unwrap_or(base.scale) * cur.zoom;
             self.params.set_style(&g, s, cfg.light_angle);
+            self.params.grad_anim = if motion { 1.0 } else { 0.0 };
+            self.params.grad_time = if motion { self.grad_phase } else { 0.0 };
             self.params.clear_shapes();
             self.params.push_shape(r.x * s, r.y * s, r.w * s, r.h * s, radius * s, 1.0);
             let cap_rect = Self::capture_rect(cur.window);
@@ -918,7 +1001,7 @@ impl Host {
             let bd = self.live.as_ref().filter(|l| l.filled).map(|l| &l.backdrop).or(self.backdrop.as_ref()).unwrap_or(&gpu.blank);
             let mut cv = sf.begin(gpu, Some((&self.params, bd)));
             if g.solid {
-                cv.stroke_rrect(r.inset(0.5, 0.5), radius, t.line, 1.0);
+                cv.stroke_rrect(r.inset(0.5, 0.5), radius, if wash { t.line_strong } else { t.line }, 1.0);
             } else {
                 cv.set_text_shadow(crate::render::canvas::TextShadow::from_config(&cfg.text_shadow));
             }
@@ -992,9 +1075,11 @@ impl Host {
     }
 
     fn schedule(&mut self, env: &Env) {
-        let pause = self.should_pause_anim();
+        let out_of_sight = self.out_of_sight();
+        let pause = out_of_sight || super::pulse::away::game_or_fullscreen_active() || super::pulse::away::locked();
+        let gradient = self.grad_moving;
         let (Some(cur), Some(h)) = (self.cur.as_mut(), self.hwnd) else { return };
-        let due = cur.p.tick_ms(env);
+        let due = (!out_of_sight).then(|| cur.p.tick_ms(env)).flatten();
         let keep = cur.p.steady_tick() && due == cur.tick_due;
         unsafe {
             match due.filter(|_| !keep) {
@@ -1002,15 +1087,15 @@ impl Host {
                     let ms = ms.max(16);
                     let _ = SetCoalescableTimer(Some(h), T_TICK, ms, None, (ms / 20).clamp(1, 100));
                 }
-                None if !keep && cur.tick_due.is_some() => {
+                None if (!keep || out_of_sight) && cur.tick_due.is_some() => {
                     let _ = KillTimer(Some(h), T_TICK);
                 }
                 None => {}
             }
             cur.tick_due = due;
-            let want_ms = if cur.p.animating() && !pause {
+            let want_ms = if (cur.p.animating() || gradient) && !pause {
                 let cpu = crate::render::running_on_cpu();
-                Some(if cur.p.ambient_only() {
+                Some(if cur.p.ambient_only() || !cur.p.animating() {
                     if cpu { 66 } else { 33 }
                 } else if cpu {
                     33
@@ -1183,6 +1268,8 @@ impl Host {
                     }
                     if need_render {
                         self.render(gpu, base);
+                    } else if self.cur.as_ref().is_some_and(|c| c.tick_due.is_none()) {
+                        self.schedule(&env);
                     }
                 }
                 return Some(LRESULT(0));
@@ -1359,7 +1446,7 @@ impl Host {
                             Reply::None
                         } else {
                             let moved = self.cur.as_mut()?.p.step(&env);
-                            if moved {
+                            if moved || self.grad_moving {
                                 Reply::Redraw
                             } else {
                                 self.schedule(&env);
@@ -1447,6 +1534,43 @@ fn hit_test_window(p: Pt, r: Rect, resizable: bool, caption: bool) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popup_overrides_keep_the_animated_gradient_and_solid_popups_wash_it() {
+        let dock = crate::config::GlassOverrides {
+            gradient_animated: true,
+            gradient_speed: Some(2.0),
+            tint_color: Some("#ff0000".into()),
+            tint_color2: Some("#0000ff".into()),
+            ..Default::default()
+        };
+        let g = theme::resolve_glass(Style::LiquidGlass, true, None, &dock);
+        let popup = crate::config::GlassOverrides { frost: Some(3.0), ..Default::default() };
+        let mut g = theme::apply_glass_overrides(g, &popup, None);
+        assert!(g.grad_anim);
+        assert_eq!(g.grad_speed, 2.0);
+        let base = theme::C::rgb(0x000000);
+        wash_over(&mut g, base);
+        assert!(g.solid);
+        let (first, second) = (g.tint, g.tint2.expect("second stop kept"));
+        assert!(first.r > 0.0 && first.r < 0.5 && first.a == 1.0);
+        assert!(second.b > 0.0 && second.b < 0.5 && second.r == 0.0);
+    }
+
+    #[test]
+    fn context_menu_opens_at_the_pointer_and_stays_on_screen() {
+        // A second monitor, left of and above the first.
+        let m = RECT { left: -1920, top: -200, right: 0, bottom: 880 };
+        let at = |x, y, edge| menu_origin((x, y), (200, 300), m, edge, 4, 4);
+        assert_eq!(at(-1000, 700, Edge::Bottom), (-1000, 396));
+        assert_eq!(at(-1000, 0, Edge::Top), (-1000, 4));
+        // No room to the right or on the preferred side: flipped.
+        assert_eq!(at(-50, 0, Edge::Bottom), (-250, 4));
+        assert_eq!(at(-1000, 870, Edge::Top), (-1000, 566));
+        // Past the edges, or no room on either side: kept inside.
+        assert_eq!(at(-1925, 900, Edge::Bottom), (-1916, 576));
+        assert_eq!(menu_origin((-100, 300), (200, 700), m, Edge::Bottom, 4, 4), (-300, -196));
+    }
 
     #[test]
     fn zoom_is_kept_when_it_fits_and_reduced_when_it_does_not() {

@@ -61,10 +61,6 @@ pub struct Targets {
 }
 
 impl Targets {
-    pub fn read(zones: &[Vec<Slot>; 3], gap: Option<(usize, Rect)>) -> Targets {
-        Self::read_with(zones, &[], gap)
-    }
-
     pub fn read_with(zones: &[Vec<Slot>; 3], inline: &[(Rect, &[Slot])], gap: Option<(usize, Rect)>) -> Targets {
         let spans = |z: &[Slot]| z.iter().filter(|s| s.visible).map(|s| Span { kind: s.w.kind(), x: s.rect.x, w: s.rect.w }).collect();
         let inline = inline.iter().map(|(r, sl)| (*r, spans(sl))).collect();
@@ -718,7 +714,7 @@ mod tests {
 
     #[test]
     fn motion_comes_to_rest_on_the_layout() {
-        let slot = |k, x| Slot { w: widgets::create(k), rect: Rect::new(x, 0.0, 40.0, 40.0), visible: true };
+        let slot = |k, x| Slot { w: widgets::create(k), rect: Rect::new(x, 0.0, 40.0, 40.0), inner: Rect::new(x, 0.0, 40.0, 40.0), nat_w: 40.0, visible: true };
         let mut zones = [vec![slot(Kind::Start, 10.0)], Vec::new(), Vec::new()];
         let mut capsules = vec![(Rect::new(4.0, 0.0, 52.0, 40.0), 0)];
         let mut m = Motion::from(&zones, &capsules);

@@ -45,6 +45,14 @@ pub enum IndicatorStyle {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum IndicatorColor {
+    #[default]
+    Accent,
+    AppColor,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LabelMode {
     #[default]
     Never,
@@ -84,6 +92,8 @@ fn default_true() -> bool {
 #[serde(default)]
 pub struct Opts {
     pub indicator: IndicatorStyle,
+    #[serde(default)]
+    pub indicator_color: IndicatorColor,
     pub labels: LabelMode,
     pub group_windows: bool,
     pub middle_click: MiddleAction,
@@ -98,6 +108,7 @@ impl Default for Opts {
     fn default() -> Self {
         Opts {
             indicator: IndicatorStyle::Dot,
+            indicator_color: IndicatorColor::Accent,
             labels: LabelMode::Never,
             group_windows: true,
             middle_click: MiddleAction::NewInstance,
@@ -600,11 +611,11 @@ pub(crate) fn highlight_rect(cell_r: Rect) -> (Rect, f32) {
     (pill, rad)
 }
 
-fn indicator(style: IndicatorStyle, c: &Cell, t: &theme::Tokens) -> Option<Mark> {
+fn indicator(style: IndicatorStyle, c: &Cell, t: &theme::Tokens, accent: theme::C) -> Option<Mark> {
     if !c.running() || style == IndicatorStyle::None {
         return None;
     }
-    let lit = if c.flashing { Some(t.warn) } else { c.active.then_some(t.accent) };
+    let lit = if c.flashing { Some(t.warn) } else { c.active.then_some(accent) };
     let (w, h, color) = match (style, lit) {
         (IndicatorStyle::Dot, Some(color)) => (14.0, 4.0, color),
         (IndicatorStyle::Dot, None) => (4.0, 4.0, if c.minimized { t.text3.a(0.55) } else { t.text3 }),
@@ -1135,6 +1146,7 @@ impl Widget for Apps {
             opts: &Opts,
             env: &Env,
             icons: &HashMap<String, Option<Pixels>>,
+            hues: &mut HashMap<String, Option<theme::C>>,
             hover: Option<usize>,
             hot: Option<usize>,
             mag: &Magnify,
@@ -1148,6 +1160,20 @@ impl Widget for Apps {
         ) {
             let t = env.t;
             let on = env.cfg.effects;
+            let ind_accent = if opts.indicator_color == IndicatorColor::AppColor {
+                if let Some(hue) = hues.get(&c.key) {
+                    *hue
+                } else if let Some(px) = icons.get(&c.key).and_then(|o| o.as_ref()) {
+                    let hue = px.accent();
+                    hues.insert(c.key.clone(), hue);
+                    hue
+                } else {
+                    None
+                }
+                .unwrap_or(t.accent)
+            } else {
+                t.accent
+            };
             let (pill_r, pill_rad) = highlight_rect(cr);
             if opts.indicator == IndicatorStyle::Glow && c.running() {
                 if c.minimized && !c.flashing && !c.active {
@@ -1157,7 +1183,7 @@ impl Widget for Apps {
                     let gc = if c.flashing {
                         t.warn.a(0.22)
                     } else if c.active {
-                        t.accent.a(0.22)
+                        ind_accent.a(0.22)
                     } else {
                         t.surface2
                     };
@@ -1255,7 +1281,7 @@ impl Widget for Apps {
                 let lr = Rect::new(cr.x + base - 2.0, cr.y, (cr.w - base - 4.0).max(0.0), cr.h);
                 cv.text(&lbl, lr, 12.0, if c.active { 600 } else { 500 }, if c.active { t.text } else { t.text2 }, Align::Leading);
             }
-            match indicator(opts.indicator, c, t) {
+            match indicator(opts.indicator, c, t, ind_accent) {
                 Some(target) => {
                     let mark = if on.indicator_morph && motion { fx.mark(&c.id, target, now) } else { target };
                     if mark.w > 0.5 && mark.color.a > 0.01 {
@@ -1267,6 +1293,7 @@ impl Widget for Apps {
             }
         }
 
+        let mut hues = self.hues.borrow_mut();
         let mut x = r.x;
         for (i, (c, &cw)) in st.cells.iter().zip(widths.iter()).enumerate() {
             let k = mag.scale(i);
@@ -1278,13 +1305,13 @@ impl Widget for Apps {
                 dragged_slot = Some((cr, c, i, k));
                 continue;
             }
-            render_cell(cv, c, cr, i, k, st.fg, base, cap, &opts, env, &icons, hover, hot, &mag, &mut fx, now, hop, primed, motion, Some(&mut placed), false);
+            render_cell(cv, c, cr, i, k, st.fg, base, cap, &opts, env, &icons, &mut hues, hover, hot, &mag, &mut fx, now, hop, primed, motion, Some(&mut placed), false);
         }
         if let (Some(d), Some((orig_cr, c, i, k))) = (active_drag, dragged_slot) {
             let max_x = (r.right() - orig_cr.w).max(unpinned_left);
             let dx = (d.cur_x - d.grab_dx).clamp(unpinned_left, max_x);
             let drag_cr = Rect::new(dx, orig_cr.y, orig_cr.w, orig_cr.h);
-            render_cell(cv, c, drag_cr, i, k, st.fg, base, cap, &opts, env, &icons, hover, hot, &mag, &mut fx, now, hop, primed, motion, None, true);
+            render_cell(cv, c, drag_cr, i, k, st.fg, base, cap, &opts, env, &icons, &mut hues, hover, hot, &mag, &mut fx, now, hop, primed, motion, None, true);
         }
         for (g, pose) in fx.ghosts(now) {
             draw_icon(cv, &g.icon, icons.get(&g.icon).and_then(Option::as_ref), (g.cx, g.cy, g.size), pose, t.text2);
@@ -1444,6 +1471,17 @@ impl Widget for Apps {
         let hover_preview = env.cfg.opt::<Opts>(Kind::Apps.id()).hover_preview;
         let mut changed = false;
         let effect = env.cfg.effective_hover();
+        // Where the preview goes. An open one stays put while the pointer is on one icon.
+        let icon_x = at.zip(hit).and_then(|(p, (i, f))| {
+            let width = self.widths_for(&self.st.borrow(), r, env).get(i).copied()? * self.mag.borrow().scale(i);
+            Some(env.to_screen(Pt { x: p.x + (0.5 - f) * width, y: p.y }).0)
+        });
+        {
+            let mut pv = self.preview.borrow_mut();
+            if icon_x.is_some() && (!pv.open || idx != self.hover.get()) {
+                pv.icon_x = icon_x;
+            }
+        }
         if idx != self.hover.get() {
             self.hover.set(idx);
             self.hover_changed(idx, hover_preview);
@@ -1579,48 +1617,18 @@ impl Widget for Apps {
             MenuItem::new(11, "Indicator: Pill", o.indicator == IndicatorStyle::Pill),
             MenuItem::new(12, "Indicator: Glow", o.indicator == IndicatorStyle::Glow),
             MenuItem::new(13, "Indicator: None", o.indicator == IndicatorStyle::None),
-            MenuItem::separator(),
-            MenuItem::new(20, "Labels: Never", o.labels == LabelMode::Never),
-            MenuItem::new(21, "Labels: Active", o.labels == LabelMode::Active),
-            MenuItem::new(22, "Labels: All", o.labels == LabelMode::All),
-            MenuItem::separator(),
-            MenuItem::new(30, "Group windows", o.group_windows),
-            MenuItem::new(31, "Middle-click closes window", o.middle_click == MiddleAction::CloseWindow),
-            MenuItem::new(32, "Scroll wheel cycles windows", o.wheel_cycle),
-            MenuItem::new(33, "Hover window preview", o.hover_preview),
         ]
     }
 
     fn menu_pick(&mut self, id: u32, env: &Env) -> bool {
         let mut o = env.cfg.opt::<Opts>(Kind::Apps.id());
-        match id {
-            10 => o.indicator = IndicatorStyle::Dot,
-            11 => o.indicator = IndicatorStyle::Pill,
-            12 => o.indicator = IndicatorStyle::Glow,
-            13 => o.indicator = IndicatorStyle::None,
-            20 => o.labels = LabelMode::Never,
-            21 => o.labels = LabelMode::Active,
-            22 => o.labels = LabelMode::All,
-            30 => {
-                o.group_windows = !o.group_windows;
-                self.st.borrow_mut().dirty = true;
-            }
-            31 => {
-                o.middle_click = if o.middle_click == MiddleAction::CloseWindow {
-                    MiddleAction::NewInstance
-                } else {
-                    MiddleAction::CloseWindow
-                };
-            }
-            32 => o.wheel_cycle = !o.wheel_cycle,
-            33 => {
-                o.hover_preview = !o.hover_preview;
-                if !o.hover_preview {
-                    self.hover_since.set(None);
-                }
-            }
+        o.indicator = match id {
+            10 => IndicatorStyle::Dot,
+            11 => IndicatorStyle::Pill,
+            12 => IndicatorStyle::Glow,
+            13 => IndicatorStyle::None,
             _ => return false,
-        }
+        };
         app::update_config(move |c| c.set_opt(Kind::Apps.id(), &o));
         true
     }

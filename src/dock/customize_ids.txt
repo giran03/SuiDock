@@ -1,0 +1,333 @@
+Accent
+AdvClearThumbs
+AdvFactoryReset
+AdvHideTaskbar
+AdvOpenDataDir
+AdvOpenLogFile
+AdvRebuildGpu
+AdvRestoreTaskbar
+AllMonitors
+AppBadges
+AppsPerMonitor
+AutoProfileBat
+AutoProfileFs
+BarClear
+BarDetails
+BarDouble
+BarEngine
+BarEsc
+BarFullscreen
+BarHotkey
+BarImport
+BarKeep
+BarPinKeys
+BarPlace
+BarProvider(0)
+BarProvider(1)
+BarProvider(10)
+BarProvider(11)
+BarProvider(12)
+BarProvider(13)
+BarProvider(14)
+BarProvider(15)
+BarProvider(16)
+BarProvider(17)
+BarProvider(18)
+BarProvider(19)
+BarProvider(2)
+BarProvider(20)
+BarProvider(3)
+BarProvider(4)
+BarProvider(5)
+BarProvider(6)
+BarProvider(7)
+BarProvider(8)
+BarProvider(9)
+BarStart
+BarWidth
+BatteryStyle
+BgClipboard
+BgScreenTime
+BinEmpty
+BinOpen
+CalendarClear
+CalendarImport
+CapsCenterAlign
+CapsCenterLock
+CapsCenterMax
+CapsCenterMin
+CapsCustom
+CapsDimInactive
+CapsEdgeFade
+CapsEdgePan
+CapsGap
+CapsIndicator
+CapsLeftAlign
+CapsLoop
+CapsPad
+CapsRightAlign
+CapsScroll
+CapsSideMax
+CapsSideMin
+CapsSnap
+CapsTaper
+CapsWheelPriority
+ClipsClear
+ClipsMaxItems
+Clock24
+ClockSeconds
+ClockStyle
+CustomDockAdd
+CustomDockAlign(0)
+CustomDockDelete(0)
+CustomDockEnabled(0)
+CustomDockPlacement(0)
+CustomDockScroll(0)
+CustomDockWidth(0)
+CustomSize
+DesktopPeek
+DockTextMode
+DockTextSwatch
+DownloadsFolderPick
+DragResize
+DragResizeSync
+Edge
+Effect(0)
+Effect(1)
+Effect(10)
+Effect(11)
+Effect(12)
+Effect(13)
+Effect(2)
+Effect(3)
+Effect(4)
+Effect(5)
+Effect(6)
+Effect(7)
+Effect(8)
+Effect(9)
+Export
+FeaturedGlass
+FeaturedStartIcon
+FilesMaxItems(Downloads)
+FilesMaxItems(Recent)
+FilesMaxItems(Screenshots)
+FilesMaxItems(Stack)
+FocusMode
+FolderOpen(Downloads)
+GlassBezel
+GlassCapsules
+GlassDispersion
+GlassFrost
+GlassGradAnim
+GlassGradScaleX
+GlassGradScaleY
+GlassGradSong
+GlassGradSpeed
+GlassGradientAngle
+GlassGradientPreset
+GlassGrain
+GlassHoverLift
+GlassIor
+GlassLightAngle
+GlassPreset
+GlassReflection
+GlassReset
+GlassRim
+GlassSaturation
+GlassShadow
+GlassSmoothK
+GlassStops
+GlassThickness
+GlassTint2Swatch
+GlassTint3Swatch
+GlassTint4Swatch
+GlassTintColor
+GlassTintColor2
+GlassTintColor3
+GlassTintColor4
+GlassTintOpacity
+GlassTintSwatch
+Guard
+HoverFx
+HoverLiftRise
+HoverLiftShadow
+HoverPreset
+HoverResponse
+Import
+LiveFps
+LiveMode
+MediaMaxWidth
+Minimal
+Mode
+MonitorWarnThreshold(Cpu)
+MonitorWarnThreshold(Ram)
+MonitorWarnThreshold(Storage)
+MonitorWarnThreshold(Temperature)
+More(Capsules)
+More(Gradient)
+More(Optics)
+More(TextShadow)
+More(Tray)
+OpenBarSettings
+OverlapWindows
+PanelGlass
+PinnedPrimaryOnly
+PomodoroFocus
+PomodoroLong
+PomodoroRounds
+PomodoroShort
+Profile
+PulseBackdrop
+PulseBattery
+PulseBlend
+PulseCapsules
+PulseColor
+PulseCopy
+PulseDemo
+PulseDirection
+PulseFine
+PulseFocus
+PulseKnob(Fall)
+PulseKnob(GlowWidth)
+PulseKnob(Intensity)
+PulseKnob(Sensitivity)
+PulseKnob(Smooth)
+PulseKnob(Softness)
+PulseMonitors
+PulseOn
+PulseOpen
+PulseOutputMenu
+PulsePaste
+PulsePreset
+PulseReact
+PulseReaction
+PulseSave
+PulseStyle
+Quit
+Renderer
+Restart
+SecondaryMinimal
+Shape
+Size
+StackFolderPick
+StartAtDock
+StartImagePick
+Startup
+SupportCoffee
+SupportEmail
+SwitchToGlass
+TaskViewOpen
+TextShadowEnabled
+TextShadowIcons
+TextShadowOpacity
+TextShadowSoftness
+TextShadowSwatch
+TextShadowX
+TextShadowY
+Theme
+TimerMinutes
+TrayBarIconSize
+TrayPopupFrost
+TrayPopupIconSize
+TrayPopupRadius
+TrayPopupTintOpacity
+UpdateCheck
+UpdateMode
+WidgetMenu(Search, 1)
+WidgetOptSeg(Apps, 0)
+WidgetOptSeg(Apps, 1)
+WidgetOptSeg(Apps, 2)
+WidgetOptSeg(Apps, 3)
+WidgetOptSeg(Brightness, 0)
+WidgetOptSeg(Clock, 0)
+WidgetOptSeg(Cpu, 0)
+WidgetOptSeg(Cpu, 1)
+WidgetOptSeg(Downloads, 0)
+WidgetOptSeg(Network, 0)
+WidgetOptSeg(Network, 1)
+WidgetOptSeg(Network, 2)
+WidgetOptSeg(Network, 3)
+WidgetOptSeg(NowPlaying, 0)
+WidgetOptSeg(Ram, 0)
+WidgetOptSeg(Ram, 1)
+WidgetOptSeg(Recent, 0)
+WidgetOptSeg(Screenshots, 0)
+WidgetOptSeg(Stack, 0)
+WidgetOptSeg(Start, 0)
+WidgetOptSeg(Storage, 0)
+WidgetOptSeg(Temperature, 0)
+WidgetOptSeg(Temperature, 1)
+WidgetOptSeg(Temperature, 2)
+WidgetOptSeg(Tray, 0)
+WidgetOptSeg(Tray, 1)
+WidgetOptSeg(Tray, 2)
+WidgetOptSeg(TrayPins, 0)
+WidgetOptSeg(TrayPins, 1)
+WidgetOptSeg(TrayPins, 2)
+WidgetOptSeg(VirtualDesktops, 0)
+WidgetOptSeg(Volume, 0)
+WidgetOptSeg(Volume, 1)
+WidgetOptToggle(Apps, 0)
+WidgetOptToggle(Apps, 1)
+WidgetOptToggle(Apps, 2)
+WidgetOptToggle(Apps, 3)
+WidgetOptToggle(AudioOutput, 0)
+WidgetOptToggle(Brightness, 0)
+WidgetOptToggle(Clipboard, 0)
+WidgetOptToggle(Clipboard, 1)
+WidgetOptToggle(Clipboard, 2)
+WidgetOptToggle(Clock, 0)
+WidgetOptToggle(Clock, 1)
+WidgetOptToggle(Notes, 0)
+WidgetOptToggle(Notes, 1)
+WidgetOptToggle(NowPlaying, 0)
+WidgetOptToggle(NowPlaying, 1)
+WidgetOptToggle(Pomodoro, 0)
+WidgetOptToggle(Pomodoro, 1)
+WidgetOptToggle(Pomodoro, 2)
+WidgetOptToggle(Pomodoro, 3)
+WidgetOptToggle(RecycleBin, 0)
+WidgetOptToggle(RecycleBin, 1)
+WidgetOptToggle(ScreenTime, 0)
+WidgetOptToggle(ShowDesktop, 0)
+WidgetOptToggle(SunTimes, 0)
+WidgetOptToggle(Timeline, 0)
+WidgetOptToggle(Todos, 0)
+WidgetOptToggle(Todos, 1)
+WidgetOptToggle(Todos, 2)
+WidgetOptToggle(Tray, 0)
+WidgetOptToggle(Tray, 1)
+WidgetOptToggle(Tray, 2)
+WidgetOptToggle(Tray, 3)
+WidgetOptToggle(Tray, 4)
+WidgetOptToggle(Tray, 5)
+WidgetOptToggle(Tray, 6)
+WidgetOptToggle(TrayPins, 0)
+WidgetOptToggle(TrayPins, 1)
+WidgetOptToggle(TrayPins, 2)
+WidgetOptToggle(TrayPins, 3)
+WidgetOptToggle(TrayPins, 4)
+WidgetOptToggle(TrayPins, 5)
+WidgetOptToggle(TrayPins, 6)
+WidgetOptToggle(VirtualDesktops, 0)
+WidgetOptToggle(Volume, 0)
+WidgetOptToggle(Volume, 1)
+WidgetOptToggle(Volume, 2)
+WidgetOptToggle(Wifi, 0)
+WidgetOptToggle(WorldClock, 0)
+WidgetPopup(SunTimes)
+WidgetPopup(WorldClock)
+WidgetPreset(Alert(Cpu))
+WidgetPreset(Alert(Ram))
+WidgetPreset(Alert(Storage))
+WidgetPreset(Alert(Temperature))
+WidgetPreset(FileItems(Downloads))
+WidgetPreset(FileItems(Recent))
+WidgetPreset(FileItems(Screenshots))
+WidgetPreset(FileItems(Stack))
+WidgetPreset(MediaWidth)
+WidgetPreset(Pomodoro)
+WidgetPreset(Timer)
+WindowsSettings(AudioOutput)
+WindowsSettings(Wifi)

@@ -95,9 +95,12 @@ fn concat(a: Matrix3x2, b: Matrix3x2) -> Matrix3x2 {
 thread_local! {
     /// Device bitmaps by key (app icons, cover art). Cleared on device loss.
     static BITMAPS: RefCell<HashMap<String, (ID2D1Bitmap1, u64)>> = RefCell::new(HashMap::new());
+    /// Single-slot reusable device bitmaps for animated icons, keyed by image name.
+    static DYNAMIC_BITMAPS: RefCell<HashMap<String, (ID2D1Bitmap1, u64, u32, u32)>> = RefCell::new(HashMap::new());
     static USE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 const BITMAP_CAP: usize = 192;
+const DYNAMIC_BITMAP_CAP: usize = 8;
 /// Two-colour gradient ramps by their colours. Building one costs far more than the brush
 /// that uses it. They live in the `Gpu`, so they go with their device, and the cache is
 /// emptied when full.
@@ -111,6 +114,7 @@ const ICON_WEIGHT: u32 = 200;
 
 pub fn clear_bitmaps() {
     BITMAPS.with(|b| b.borrow_mut().clear());
+    DYNAMIC_BITMAPS.with(|b| b.borrow_mut().clear());
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -654,10 +658,21 @@ impl<'a> Canvas<'a> {
     /// Draws cached pixels under `key`, creating the device bitmap on first use.
     pub fn image(&self, key: &str, px: &Pixels, r: Rect, radius: f32) {
         let Some(bmp) = self.bitmap(key, px) else { return };
+        self.draw_bitmap(&bmp, px, r, radius);
+    }
+
+    /// Draws an animated image frame under `key`, reusing a single device bitmap per `key`
+    /// and uploading new pixels only when `frame_tag` or dimensions change.
+    pub fn image_frame(&self, key: &str, frame_tag: u64, px: &Pixels, r: Rect, radius: f32) {
+        let Some(bmp) = self.dynamic_bitmap(key, frame_tag, px) else { return };
+        self.draw_bitmap(&bmp, px, r, radius);
+    }
+
+    fn draw_bitmap(&self, bmp: &ID2D1Bitmap1, px: &Pixels, r: Rect, radius: f32) {
         unsafe {
             if radius > 0.0 {
                 // Rounded image: paint with a bitmap brush through a rounded rectangle.
-                let Ok(brush) = self.dc().CreateBitmapBrush(&bmp, None, None) else { return };
+                let Ok(brush) = self.dc().CreateBitmapBrush(bmp, None, None) else { return };
                 let sx = r.w / px.w.max(1) as f32;
                 let sy = r.h / px.h.max(1) as f32;
                 let m = windows_numerics::Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sy, M31: r.x, M32: r.y };
@@ -668,7 +683,7 @@ impl<'a> Canvas<'a> {
                 self.dc().FillRoundedRectangle(&rr, &brush);
             } else {
                 self.dc().DrawBitmap(
-                    &bmp,
+                    bmp,
                     Some(&r.d2d()),
                     *self.opacity.last().unwrap_or(&1.0),
                     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
@@ -677,6 +692,56 @@ impl<'a> Canvas<'a> {
                 );
             }
         }
+    }
+
+    fn create_bitmap(&self, px: &Pixels) -> Option<ID2D1Bitmap1> {
+        if px.w == 0 || px.h == 0 || px.pbgra.len() < (px.w * px.h * 4) as usize {
+            return None;
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        unsafe {
+            self.dc()
+                .CreateBitmap(D2D_SIZE_U { width: px.w, height: px.h }, Some(px.pbgra.as_ptr() as *const _), px.w * 4, &props)
+                .ok()
+        }
+    }
+
+    fn dynamic_bitmap(&self, key: &str, frame_tag: u64, px: &Pixels) -> Option<ID2D1Bitmap1> {
+        if px.w == 0 || px.h == 0 || px.pbgra.len() < (px.w * px.h * 4) as usize {
+            return None;
+        }
+        if let Some(existing) = DYNAMIC_BITMAPS.with(|m| {
+            let mut m = m.borrow_mut();
+            if let Some((bmp, tag, w, h)) = m.get_mut(key) {
+                if *w == px.w && *h == px.h {
+                    if *tag != frame_tag {
+                        let ok = unsafe { bmp.CopyFromMemory(None, px.pbgra.as_ptr() as *const _, px.w * 4) }.is_ok();
+                        if ok {
+                            *tag = frame_tag;
+                        }
+                    }
+                    return Some(bmp.clone());
+                }
+            }
+            None
+        }) {
+            return Some(existing);
+        }
+        let bmp = self.create_bitmap(px)?;
+        DYNAMIC_BITMAPS.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.len() >= DYNAMIC_BITMAP_CAP && !m.contains_key(key) {
+                m.clear();
+            }
+            m.insert(key.to_string(), (bmp.clone(), frame_tag, px.w, px.h));
+        });
+        Some(bmp)
     }
 
     fn bitmap(&self, key: &str, px: &Pixels) -> Option<ID2D1Bitmap1> {

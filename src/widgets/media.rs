@@ -26,6 +26,7 @@ pub enum MediaLayout {
     ArtTitleControls,
     TitleControls,
     Compact,
+    Wide,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -35,6 +36,8 @@ pub struct Opts {
     pub max_width: f32,
     pub hide_idle: bool,
     pub show_controls: bool,
+    #[serde(default)]
+    pub art_backdrop: bool,
 }
 
 impl Default for Opts {
@@ -44,6 +47,7 @@ impl Default for Opts {
             max_width: 200.0,
             hide_idle: false,
             show_controls: true,
+            art_backdrop: false,
         }
     }
 }
@@ -60,7 +64,7 @@ impl Opts {
 
 pub struct NowPlaying {
     info: Option<MediaInfo>,
-    art: Option<(u64, Pixels)>,
+    art: Option<(u64, Pixels, Option<crate::theme::C>)>,
     hover: Option<usize>,
 }
 
@@ -77,7 +81,7 @@ impl NowPlaying {
         Some(info)
     }
 
-    fn fixed_for(opts: &Opts) -> f32 {
+    fn fixed_for(opts: &Opts, art_sz: f32) -> f32 {
         let ctrl = if !opts.show_controls {
             0.0
         } else if opts.layout == MediaLayout::Compact {
@@ -87,9 +91,9 @@ impl NowPlaying {
         };
         let right_pad = if opts.show_controls { 0.0 } else { PAD };
         match opts.layout {
-            MediaLayout::ArtTitleControls => PAD + ART + 8.0 + 6.0 + ctrl + right_pad,
+            MediaLayout::ArtTitleControls | MediaLayout::Wide => PAD + art_sz + 8.0 + 6.0 + ctrl + right_pad,
             MediaLayout::TitleControls => PAD + 6.0 + ctrl + right_pad,
-            MediaLayout::Compact => PAD + ART + 6.0 + ctrl + right_pad,
+            MediaLayout::Compact => PAD + art_sz + 6.0 + ctrl + right_pad,
         }
     }
 
@@ -143,8 +147,10 @@ impl Widget for NowPlaying {
         if self.visible(&opts).is_none() {
             return 0.0;
         }
-        let cap = max.min(opts.clamped_max_width());
-        let fixed = Self::fixed_for(&opts);
+        let wide = opts.layout == MediaLayout::Wide && env.bar >= 40.0 && max >= 220.0;
+        let art_sz = if wide { (env.bar - 14.0).clamp(28.0, 36.0) } else { ART };
+        let cap = if wide { max.min(opts.clamped_max_width().max(260.0)) } else { max.min(opts.clamped_max_width()) };
+        let fixed = Self::fixed_for(&opts, art_sz);
         let tw = self.text_width_for(cap, fixed, opts.layout == MediaLayout::Compact);
         (fixed + tw).min(cap)
     }
@@ -153,28 +159,51 @@ impl Widget for NowPlaying {
         let opts = env.cfg.opt::<Opts>(Kind::NowPlaying.id());
         let Some(info) = self.visible(&opts) else { return };
         let t = env.t;
+        let wide = opts.layout == MediaLayout::Wide && env.bar >= 40.0 && r.w >= 220.0;
+        if opts.art_backdrop {
+            if let Some((key, _, Some(c))) = &self.art {
+                if *key == info.track_key() {
+                    cv.fill_rrect(r.inset(1.0, 4.0), crate::theme::RADIUS_MD, c.a(0.18));
+                }
+            }
+        }
         let show_art = opts.layout != MediaLayout::TitleControls;
         let compact = opts.layout == MediaLayout::Compact;
+        let art_sz = if wide { (env.bar - 14.0).clamp(28.0, 36.0) } else { ART };
         if show_art {
-            let art = Rect::new(r.x + PAD, r.cy() - ART / 2.0, ART, ART);
+            let art = Rect::new(r.x + PAD, r.cy() - art_sz / 2.0, art_sz, art_sz);
             match &self.art {
-                Some((key, px)) if *key == info.track_key() => cv.image(&format!("art:{key}"), px, art, 7.0),
+                Some((key, px, _)) if *key == info.track_key() => cv.image(&format!("art:{key}"), px, art, 7.0),
                 _ => {
                     cv.fill_rrect(art, 7.0, t.surface3);
                     cv.icon("music_note", art.cx(), art.cy(), 16.0, t.text2, false);
                 }
             }
         }
-        let fixed = Self::fixed_for(&opts);
+        let fixed = Self::fixed_for(&opts, art_sz);
         let tw = self.text_width_for(r.w + 1000.0, fixed, compact).min((r.w - fixed).max(0.0));
         if tw >= MIN_TEXT * 0.5 {
-            let x = if show_art { r.x + PAD + ART + 8.0 } else { r.x + PAD };
+            let x = if show_art { r.x + PAD + art_sz + 8.0 } else { r.x + PAD };
             let title = if info.title.is_empty() { "Unknown" } else { &info.title };
             if compact {
                 cv.text(title, Rect::new(x, r.cy() - 8.5, tw, 17.0), 12.5, 600, t.text, Align::Leading);
             } else {
                 cv.text(title, Rect::new(x, r.cy() - 16.0, tw, 17.0), 13.0, 600, t.text, Align::Leading);
                 cv.text(&info.artist, Rect::new(x, r.cy() + 1.0, tw, 15.0), 11.5, 400, t.text2, Align::Leading);
+            }
+        }
+        if wide {
+            let track = Rect::new(r.x + PAD, r.bottom() - 5.0, (r.w - PAD * 2.0).max(8.0), 2.0);
+            cv.fill_rrect(track, 1.0, t.surface3);
+            let frac = if info.duration_ms > 0 {
+                (info.position_ms as f32 / info.duration_ms as f32).clamp(0.0, 1.0)
+            } else if info.playing {
+                0.35
+            } else {
+                0.0
+            };
+            if frac > 0.0 {
+                cv.fill_rrect(Rect { w: (track.w * frac).max(3.0), ..track }, 1.0, t.accent);
             }
         }
         for (idx, b) in Self::buttons_for(r, &opts) {
@@ -230,7 +259,7 @@ impl Widget for NowPlaying {
         Some(s)
     }
 
-    fn notify(&mut self, n: &Note, _env: &Env) -> bool {
+    fn notify(&mut self, n: &Note, env: &Env) -> bool {
         match n {
             Note::Event(Event::Media(m)) => {
                 // Position updates arrive often; only redraw when something drawn changed.
@@ -238,11 +267,13 @@ impl Widget for NowPlaying {
                     i.as_ref().map(|i| (i.title.clone(), i.artist.clone(), i.playing, i.app_id.clone()))
                 };
                 if shown(&self.info) == shown(m) {
+                    let wide_pos = matches!((&self.info, m), (Some(a), Some(b)) if (a.position_ms / 500, a.duration_ms) != (b.position_ms / 500, b.duration_ms))
+                        && env.cfg.opt::<Opts>(Kind::NowPlaying.id()).layout == MediaLayout::Wide;
                     self.info = m.clone();
-                    return false;
+                    return wide_pos;
                 }
                 let key = m.as_ref().map(|i| i.track_key());
-                if key.is_none() || self.art.as_ref().is_some_and(|(k, _)| Some(*k) != key) {
+                if key.is_none() || self.art.as_ref().is_some_and(|(k, _, _)| Some(*k) != key) {
                     self.art = None;
                 }
                 self.info = m.clone();
@@ -250,8 +281,8 @@ impl Widget for NowPlaying {
             }
             Note::Event(Event::Artwork { key, art, .. }) => {
                 match art {
-                    Some(px) => self.art = Some((*key, px.clone())),
-                    None if self.art.as_ref().is_some_and(|(k, _)| k == key) => self.art = None,
+                    Some(px) => self.art = Some((*key, px.clone(), px.accent())),
+                    None if self.art.as_ref().is_some_and(|(k, _, _)| k == key) => self.art = None,
                     None => return false,
                 }
                 self.info.as_ref().is_some_and(|i| i.track_key() == *key)
@@ -262,36 +293,21 @@ impl Widget for NowPlaying {
 
     fn menu(&self, env: &Env) -> Vec<MenuItem> {
         let o = env.cfg.opt::<Opts>(Kind::NowPlaying.id());
-        let mw = o.clamped_max_width();
         vec![
             MenuItem::new(10, "Layout: Art, title & controls", o.layout == MediaLayout::ArtTitleControls),
             MenuItem::new(11, "Layout: Title & controls", o.layout == MediaLayout::TitleControls),
             MenuItem::new(12, "Layout: Compact", o.layout == MediaLayout::Compact),
-            MenuItem::separator(),
-            MenuItem::new(20, "Show playback controls", o.show_controls),
-            MenuItem::new(21, "Hide when paused", o.hide_idle),
-            MenuItem::separator(),
-            MenuItem::new(30, "Max width: Narrow (140)", (mw - 140.0).abs() < 1.0),
-            MenuItem::new(31, "Max width: Medium (200)", (mw - 200.0).abs() < 1.0),
-            MenuItem::new(32, "Max width: Wide (280)", (mw - 280.0).abs() < 1.0),
-            MenuItem::new(33, "Max width: Extra wide (340)", (mw - 340.0).abs() < 1.0),
         ]
     }
 
     fn menu_pick(&mut self, id: u32, env: &Env) -> bool {
         let mut o = env.cfg.opt::<Opts>(Kind::NowPlaying.id());
-        match id {
-            10 => o.layout = MediaLayout::ArtTitleControls,
-            11 => o.layout = MediaLayout::TitleControls,
-            12 => o.layout = MediaLayout::Compact,
-            20 => o.show_controls = !o.show_controls,
-            21 => o.hide_idle = !o.hide_idle,
-            30 => o.max_width = 140.0,
-            31 => o.max_width = 200.0,
-            32 => o.max_width = 280.0,
-            33 => o.max_width = 340.0,
+        o.layout = match id {
+            10 => MediaLayout::ArtTitleControls,
+            11 => MediaLayout::TitleControls,
+            12 => MediaLayout::Compact,
             _ => return false,
-        }
+        };
         app::update_config(move |c| c.set_opt(Kind::NowPlaying.id(), &o));
         true
     }
@@ -314,6 +330,7 @@ mod tests {
             max_width: 280.0,
             hide_idle: true,
             show_controls: false,
+            ..Opts::default()
         };
         let json = serde_json::to_string(&custom).unwrap();
         let back: Opts = serde_json::from_str(&json).unwrap();

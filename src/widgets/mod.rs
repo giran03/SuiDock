@@ -22,6 +22,7 @@ pub mod monitors;
 pub mod notes;
 pub mod screentime;
 pub mod start;
+pub mod start_icon;
 pub mod sun;
 pub mod system;
 pub mod todos;
@@ -257,10 +258,13 @@ impl Kind {
     pub fn is_distracting(self) -> bool {
         matches!(
             self,
-            Kind::NowPlaying | Kind::Notifications | Kind::Downloads | Kind::Screenshots | Kind::Recent | Kind::Tray | Kind::TrayPins
+            Kind::NowPlaying | Kind::Notifications | Kind::Downloads | Kind::Screenshots | Kind::Recent | Kind::Tray
         )
     }
 }
+
+/// The percents one wheel notch can change a level by, for Volume and Brightness.
+pub const WHEEL_STEPS: [u32; 5] = [1, 2, 4, 5, 10];
 
 /// Read-only context handed to widgets.
 #[derive(Clone, Copy)]
@@ -282,6 +286,9 @@ pub struct Env<'a> {
     pub primary: bool,
     /// More than one dock is running (one per monitor).
     pub multi: bool,
+    /// The dock itself, for the settings window to preview a widget from. Set only where
+    /// the dock is not being changed (`Dock::with_env`).
+    pub dock: Option<&'a crate::dock::Dock>,
 }
 
 impl Env<'_> {
@@ -419,6 +426,31 @@ pub trait Widget {
     /// True while this widget is actively dragging internally (suppresses click & dock hover).
     fn dragging(&self) -> bool {
         false
+    }
+
+    /// Ms until the widget's picture shows its next frame, or None while it holds still.
+    /// The dock redraws then, without the tick every widget would get.
+    fn frame_ms(&self, _env: &Env) -> Option<u32> {
+        None
+    }
+
+    /// The kinds on the dock this widget sits on, told after every rebuild.
+    fn host_kinds(&mut self, _kinds: &[Kind]) {}
+
+    /// Shift+right-click on an item with a menu of its own. False leaves the click to the
+    /// dock menu.
+    fn shift_click(&mut self, _at: Pt, _r: Rect, _env: &Env) -> bool {
+        false
+    }
+
+    /// An item dragged out of this widget (see `dragging`) was let go over `target`: the
+    /// widget under the pointer, the point in its layout and its rectangle. Not called when
+    /// the drag is cancelled; `press(None)` follows either way.
+    fn drop_item(&mut self, _target: Option<(Kind, Pt, Rect)>, _env: &Env) {}
+
+    /// What letting go of the dragged item over `target` would do.
+    fn drop_hint(&self, _target: Option<(Kind, Pt, Rect)>, _env: &Env) -> Option<&'static str> {
+        None
     }
 
     /// The part of the widget at `at` that the sliding hover pill sits behind, or None for

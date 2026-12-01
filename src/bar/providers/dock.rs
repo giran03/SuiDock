@@ -34,7 +34,7 @@ pub(super) fn trigger<'a>(text: &'a str, words: &[&str]) -> Option<&'a str> {
 
 const THEMES: [(ThemeMode, &str); 3] = [(ThemeMode::System, "System"), (ThemeMode::Dark, "Dark"), (ThemeMode::Light, "Light")];
 const SIZES: [(Size, &str); 3] = [(Size::Small, "Small"), (Size::Medium, "Medium"), (Size::Large, "Large")];
-const SHAPES: [(Shape, &str); 3] = [(Shape::Floating, "Floating"), (Shape::Docked, "Docked"), (Shape::Flat, "Flat")];
+const SHAPES: [(Shape, &str); 3] = [(Shape::Floating, "Inset"), (Shape::Docked, "Docked"), (Shape::Flat, "Flat")];
 const PROFILES: [Profile; 4] = [Profile::Default, Profile::Work, Profile::Gaming, Profile::Minimal];
 
 /// An on/off setting: key (in ops and ids), name, icon, getter and setter.

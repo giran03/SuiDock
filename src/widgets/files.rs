@@ -32,7 +32,7 @@ const LIST_ROW: f32 = 40.0;
 pub fn create(kind: Kind) -> Box<dyn Widget> {
     match kind {
         Kind::RecycleBin => Box::new(Bin { items: 0, bytes: 0, last: Instant::now() }),
-        _ => Box::new(Files { kind, st: Rc::new(RefCell::new(Shared::default())), last: Instant::now() }),
+        _ => Box::new(Files { kind, st: Rc::new(RefCell::new(Shared::default())), extra_st: Vec::new(), last: Instant::now() }),
     }
 }
 
@@ -51,6 +51,9 @@ pub struct Opts {
     pub seen: i64,
     /// Stack only.
     pub folder: String,
+    /// Additional folders shown as extra buttons on `Kind::Stack`.
+    #[serde(default)]
+    pub extra_folders: Vec<String>,
     pub sort: FileSort,
     pub max_items: usize,
     pub show_badge: bool,
@@ -62,6 +65,7 @@ impl Default for Opts {
         Opts {
             seen: 0,
             folder: String::new(),
+            extra_folders: Vec::new(),
             sort: FileSort::Newest,
             max_items: 15,
             show_badge: true,
@@ -74,6 +78,24 @@ impl Opts {
     pub fn clamped_max(&self) -> usize {
         self.max_items.clamp(5, 30)
     }
+}
+
+/// Empties the Recycle Bin: after Windows' own confirmation, or at once without it.
+pub fn empty_recycle_bin(confirm: bool) {
+    app::defer(move || {
+        if confirm {
+            folders::empty_bin();
+        } else {
+            unsafe {
+                let _ = windows::Win32::UI::Shell::SHEmptyRecycleBinW(
+                    Some(crate::events::target()),
+                    windows::core::PCWSTR::null(),
+                    windows::Win32::UI::Shell::SHERB_NOCONFIRMATION,
+                );
+            }
+            folders::query_bin_async();
+        }
+    });
 }
 
 pub fn effective_dir(kind: Kind, o: &Opts) -> Option<PathBuf> {
@@ -149,6 +171,7 @@ fn fit(w: u32, h: u32, into: Rect) -> Rect {
 struct Files {
     kind: Kind,
     st: St,
+    extra_st: Vec<St>,
     last: Instant,
 }
 
@@ -168,7 +191,20 @@ impl Files {
         let seen_prev = std::mem::replace(&mut self.st.borrow_mut().seen, now);
         let o: Opts = env.cfg.opt(self.kind.id());
         folders::scan(self.kind, dir);
-        panel::open(self.kind, Box::new(FilesPanel::new(self.kind, self.st.clone(), seen_prev, &o)));
+        panel::open(self.kind, Box::new(FilesPanel::new(self.kind, self.st.clone(), seen_prev, &o, false)));
+    }
+
+    fn extra_paths(&self, env: &Env) -> Vec<PathBuf> {
+        if self.kind != Kind::Stack {
+            return Vec::new();
+        }
+        let o: Opts = env.cfg.opt(Kind::Stack.id());
+        o.extra_folders.into_iter().filter(|s| !s.trim().is_empty()).map(PathBuf::from).collect()
+    }
+
+    fn cell_at(at: Pt, r: Rect, env: &Env) -> usize {
+        let cell = icon_cell(env).max(1.0);
+        ((at.x - r.x) / cell).floor().max(0.0) as usize
     }
 }
 
@@ -196,26 +232,67 @@ impl Widget for Files {
         self.rescan();
     }
 
-    fn width(&self, env: &Env, _max: f32) -> f32 {
-        icon_cell(env)
+    fn width(&self, env: &Env, max: f32) -> f32 {
+        let cell = icon_cell(env);
+        let extras = self.extra_paths(env).len();
+        let fit = ((max / cell).floor().max(1.0) as usize).min(1 + extras);
+        fit as f32 * cell
     }
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
         let t = env.t;
-        cv.icon(icon_name(self.kind), r.cx(), r.cy(), env.icon, t.text, false);
+        let cell = icon_cell(env);
+        let c0 = Rect::new(r.x, r.y, cell.min(r.w), r.h);
+        cv.icon(icon_name(self.kind), c0.cx(), c0.cy(), env.icon, t.text, false);
         let s = self.st.borrow();
         let n = folders::count_new(&s.entries, s.seen);
         if n > 0 {
-            let (bx, by) = (r.cx() + env.icon / 2.0, r.cy() - env.icon / 2.0 + 1.0);
+            let (bx, by) = (c0.cx() + env.icon / 2.0, c0.cy() - env.icon / 2.0 + 1.0);
             cv.fill_circle(bx, by, 6.5, t.accent);
             let label = if n > 9 { "9+".to_string() } else { n.to_string() };
             cv.text(&label, Rect::new(bx - 8.0, by - 8.0, 16.0, 16.0), 8.5, 700, t.on_accent, Align::Center);
         }
+        for (i, _) in self.extra_paths(env).iter().enumerate() {
+            let x = r.x + (i + 1) as f32 * cell;
+            if x + cell > r.right() + 0.5 {
+                break;
+            }
+            cv.icon("folder", x + cell * 0.5, r.cy(), env.icon, t.accent, false);
+        }
     }
 
-    fn click(&mut self, _at: Pt, _r: Rect, btn: Btn, _mods: Mods, env: &Env) -> bool {
+    fn hover_rect(&self, at: Pt, r: Rect, env: &Env) -> Option<Rect> {
+        if self.kind != Kind::Stack {
+            return Some(r);
+        }
+        let cell = icon_cell(env);
+        let idx = Self::cell_at(at, r, env);
+        let x = r.x + idx as f32 * cell;
+        Some(if x + cell <= r.right() + 0.5 { Rect::new(x, r.y, cell, r.h) } else { r })
+    }
+
+    fn click(&mut self, at: Pt, r: Rect, btn: Btn, _mods: Mods, env: &Env) -> bool {
         if btn != Btn::Left {
             return false;
+        }
+        let idx = if self.kind == Kind::Stack { Self::cell_at(at, r, env) } else { 0 };
+        if idx > 0 {
+            if let Some(dir) = self.extra_paths(env).into_iter().nth(idx - 1) {
+                let st = self
+                    .extra_st
+                    .iter()
+                    .find(|s| s.borrow().dir.as_ref() == Some(&dir))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let s = Rc::new(RefCell::new(Shared { dir: Some(dir.clone()), entries: Vec::new(), seen: 0 }));
+                        self.extra_st.push(s.clone());
+                        s
+                    });
+                let o: Opts = env.cfg.opt(self.kind.id());
+                folders::scan(self.kind, dir);
+                panel::open(self.kind, Box::new(FilesPanel::new(self.kind, st, 0, &o, true)));
+                return true;
+            }
         }
         if self.st.borrow().dir.is_none() {
             if self.kind == Kind::Stack {
@@ -227,7 +304,16 @@ impl Widget for Files {
         true
     }
 
-    fn tooltip(&self, _at: Pt, _r: Rect, _env: &Env) -> Option<String> {
+    fn tooltip(&self, at: Pt, r: Rect, env: &Env) -> Option<String> {
+        if self.kind == Kind::Stack {
+            let idx = Self::cell_at(at, r, env);
+            if idx > 0 {
+                if let Some(dir) = self.extra_paths(env).into_iter().nth(idx - 1) {
+                    let name = dir.file_name().and_then(|n| n.to_str()).filter(|s| !s.is_empty());
+                    return Some(name.map(str::to_string).unwrap_or_else(|| dir.to_string_lossy().into_owned()));
+                }
+            }
+        }
         let s = self.st.borrow();
         let n = folders::count_new(&s.entries, s.seen);
         Some(match (n, self.kind) {
@@ -250,10 +336,6 @@ impl Widget for Files {
         m.push(MenuItem::new(10, "Sort: Newest", o.sort == FileSort::Newest));
         m.push(MenuItem::new(11, "Sort: Name", o.sort == FileSort::Name));
         m.push(MenuItem::new(12, "Sort: Size", o.sort == FileSort::Size));
-        m.push(MenuItem::separator());
-        m.push(MenuItem::new(20, "Show 5 items", o.clamped_max() == 5));
-        m.push(MenuItem::new(21, "Show 15 items", o.clamped_max() == 15));
-        m.push(MenuItem::new(22, "Show 30 items", o.clamped_max() == 30));
         m
     }
 
@@ -275,9 +357,6 @@ impl Widget for Files {
             10 => o.sort = FileSort::Newest,
             11 => o.sort = FileSort::Name,
             12 => o.sort = FileSort::Size,
-            20 => o.max_items = 5,
-            21 => o.max_items = 15,
-            22 => o.max_items = 30,
             _ => return false,
         }
         let kind = self.kind;
@@ -289,6 +368,8 @@ impl Widget for Files {
         match n {
             Note::Setting => {
                 let o: Opts = env.cfg.opt(self.kind.id());
+                let keep = self.extra_paths(env);
+                self.extra_st.retain(|s| s.borrow().dir.as_ref().is_some_and(|d| keep.contains(d)));
                 let new_dir = effective_dir(self.kind, &o);
                 let changed = {
                     let mut s = self.st.borrow_mut();
@@ -307,9 +388,22 @@ impl Widget for Files {
             }
             Note::Event(Event::Data { kind, data }) if *kind == self.kind => {
                 if let Some(l) = data.downcast_ref::<Listed>() {
-                    let mut s = self.st.borrow_mut();
-                    if s.dir.as_ref() == Some(&l.dir) {
-                        s.entries = l.entries.clone();
+                    let mut hit = false;
+                    {
+                        let mut s = self.st.borrow_mut();
+                        if s.dir.as_ref() == Some(&l.dir) {
+                            s.entries = l.entries.clone();
+                            hit = true;
+                        }
+                    }
+                    for est in &self.extra_st {
+                        let mut s = est.borrow_mut();
+                        if s.dir.as_ref() == Some(&l.dir) {
+                            s.entries = l.entries.clone();
+                            hit = true;
+                        }
+                    }
+                    if hit {
                         return true;
                     }
                 } else if let Some(Picked(p)) = data.downcast_ref::<Picked>() {
@@ -371,6 +465,7 @@ enum Hit {
 struct FilesPanel {
     kind: Kind,
     st: St,
+    is_extra: bool,
     shown: Vec<Entry>,
     seen_prev: i64,
     images: HashMap<PathBuf, Pixels>,
@@ -381,14 +476,14 @@ struct FilesPanel {
 }
 
 impl FilesPanel {
-    fn new(kind: Kind, st: St, seen_prev: i64, opts: &Opts) -> Self {
+    fn new(kind: Kind, st: St, seen_prev: i64, opts: &Opts, is_extra: bool) -> Self {
         let dir = st.borrow().dir.clone();
         let watcher = dir.and_then(|d| {
             let wd = d.clone();
             Watcher::start(&d, move || folders::scan(kind, wd.clone()))
         });
         let shown = sort_and_limit(&st.borrow().entries, opts);
-        let mut p = FilesPanel { kind, st, shown, seen_prev, images: HashMap::new(), requested: HashSet::new(), scroll: ui::Scroll::default(), hover: None, watcher };
+        let mut p = FilesPanel { kind, st, is_extra, shown, seen_prev, images: HashMap::new(), requested: HashSet::new(), scroll: ui::Scroll::default(), hover: None, watcher };
         p.request_images();
         p
     }
@@ -621,7 +716,9 @@ impl Panel for FilesPanel {
         self.watcher = None;
         folders::cancel_thumbs();
         self.images.clear();
-        save_opts(self.kind, &self.st);
+        if !self.is_extra {
+            save_opts(self.kind, &self.st);
+        }
     }
 }
 
@@ -669,51 +766,15 @@ impl Widget for Bin {
         Some(if self.items > 0 { format!("Recycle Bin: {} items, {}", self.items, folders::human_size(self.bytes.max(0) as u64)) } else { "Recycle Bin: empty".into() })
     }
 
-    fn menu(&self, env: &Env) -> Vec<MenuItem> {
-        let o: Opts = env.cfg.opt(Kind::RecycleBin.id());
-        let mut m = Vec::new();
-        if self.items > 0 {
-            m.push(MenuItem::new(1, "Empty Recycle Bin", false));
-            m.push(MenuItem::separator());
-        }
-        m.push(MenuItem::new(2, "Show item count badge", o.show_badge));
-        m.push(MenuItem::new(3, "Confirm before emptying", o.confirm_empty));
-        m
+    fn menu(&self, _env: &Env) -> Vec<MenuItem> {
+        if self.items > 0 { vec![MenuItem::new(1, "Empty Recycle Bin", false)] } else { Vec::new() }
     }
 
     fn menu_pick(&mut self, id: u32, env: &Env) -> bool {
-        let mut o: Opts = env.cfg.opt(Kind::RecycleBin.id());
-        match id {
-            1 => {
-                let confirm = o.confirm_empty;
-                app::defer(move || {
-                    if confirm {
-                        folders::empty_bin();
-                    } else {
-                        unsafe {
-                            let _ = windows::Win32::UI::Shell::SHEmptyRecycleBinW(
-                                Some(crate::events::target()),
-                                windows::core::PCWSTR::null(),
-                                windows::Win32::UI::Shell::SHERB_NOCONFIRMATION,
-                            );
-                        }
-                        folders::query_bin_async();
-                    }
-                });
-                false
-            }
-            2 => {
-                o.show_badge = !o.show_badge;
-                app::update_config(move |c| c.set_opt(Kind::RecycleBin.id(), &o));
-                true
-            }
-            3 => {
-                o.confirm_empty = !o.confirm_empty;
-                app::update_config(move |c| c.set_opt(Kind::RecycleBin.id(), &o));
-                false
-            }
-            _ => false,
+        if id == 1 {
+            empty_recycle_bin(env.cfg.opt::<Opts>(Kind::RecycleBin.id()).confirm_empty);
         }
+        false
     }
 
     fn notify(&mut self, n: &Note, _env: &Env) -> bool {
@@ -763,6 +824,7 @@ mod tests {
         let o = Opts {
             seen: 5,
             folder: "C:\\x".into(),
+            extra_folders: vec!["C:\\y".into()],
             sort: FileSort::Size,
             max_items: 50,
             show_badge: false,
@@ -804,5 +866,15 @@ mod tests {
         let custom = Opts { folder: "D:\\CustomDownloads".into(), ..Default::default() };
         assert_eq!(effective_dir(Kind::Downloads, &custom), Some(PathBuf::from("D:\\CustomDownloads")));
         assert_eq!(effective_dir(Kind::Stack, &custom), Some(PathBuf::from("D:\\CustomDownloads")));
+    }
+
+    #[test]
+    fn extra_folder_panel_tracks_is_extra_flag() {
+        let st = Rc::new(RefCell::new(Shared { dir: None, entries: Vec::new(), seen: 0 }));
+        let opts = Opts::default();
+        let extra = FilesPanel::new(Kind::Stack, st.clone(), 0, &opts, true);
+        assert!(extra.is_extra);
+        let primary = FilesPanel::new(Kind::Stack, st, 0, &opts, false);
+        assert!(!primary.is_extra);
     }
 }

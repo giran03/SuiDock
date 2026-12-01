@@ -4,7 +4,7 @@
 
 pub mod brightness;
 mod radio;
-mod sound;
+pub mod sound;
 pub(crate) mod system;
 
 use serde::{Deserialize, Serialize};

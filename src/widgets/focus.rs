@@ -273,6 +273,15 @@ fn set_focusing(on: bool) {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PomodoroBarStyle {
+    #[default]
+    None,
+    SlimBar,
+    CapsuleFill,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PomodoroOpts {
@@ -280,6 +289,7 @@ pub struct PomodoroOpts {
     pub auto_start_focus: bool,
     pub chime: bool,
     pub show_time: bool,
+    pub bar_style: PomodoroBarStyle,
 }
 
 impl Default for PomodoroOpts {
@@ -289,6 +299,7 @@ impl Default for PomodoroOpts {
             auto_start_focus: false,
             chime: true,
             show_time: true,
+            bar_style: PomodoroBarStyle::None,
         }
     }
 }
@@ -386,7 +397,23 @@ impl Widget for Pomodoro {
         let (cx, cy) = if opts.show_time { (r.x + 6.0 + d / 2.0, r.cy()) } else { (r.cx(), r.cy()) };
         let color = if self.core.phase == Phase::Focus { t.accent } else { t.ok };
         let idle = self.core.cd == Cd::Idle;
-        draw_ring(cv, cx, cy, d, self.core.cd.progress(full, now), color, t.line_strong, 2.5);
+        let frac = self.core.cd.progress(full, now);
+        match opts.bar_style {
+            PomodoroBarStyle::None => {}
+            PomodoroBarStyle::CapsuleFill if frac > 0.0 => {
+                let fill = Rect::new(r.x + 2.0, r.y + 4.0, ((r.w - 4.0) * frac).max(4.0), (r.h - 8.0).max(4.0));
+                cv.fill_rrect(fill, crate::theme::RADIUS_MD, color.a(0.18));
+            }
+            PomodoroBarStyle::CapsuleFill => {}
+            PomodoroBarStyle::SlimBar => {
+                let track = Rect::new(r.x + 6.0, r.bottom() - 5.0, (r.w - 12.0).max(4.0), 2.5);
+                cv.fill_rrect(track, 1.25, t.surface3);
+                if frac > 0.0 {
+                    cv.fill_rrect(Rect { w: (track.w * frac).max(3.0), ..track }, 1.25, color);
+                }
+            }
+        }
+        draw_ring(cv, cx, cy, d, frac, color, t.line_strong, 2.5);
         if idle {
             cv.icon("play_arrow", cx, cy, d * 0.5, t.text2, true);
         } else {
@@ -491,29 +518,17 @@ impl Widget for Pomodoro {
 
     fn menu(&self, env: &Env) -> Vec<MenuItem> {
         let o = env.cfg.opt::<PomodoroOpts>(Kind::Pomodoro.id());
-        vec![
-            MenuItem::new(1, "Auto-start breaks", o.auto_start_breaks),
-            MenuItem::new(2, "Auto-start focus", o.auto_start_focus),
-            MenuItem::new(3, "Chime on phase end", o.chime),
-            MenuItem::new(4, "Show remaining time", o.show_time),
-        ]
+        vec![MenuItem::new(4, "Show remaining time", o.show_time)]
     }
 
     fn menu_pick(&mut self, id: u32, _env: &Env) -> bool {
-        if !(1..=4).contains(&id) {
-            return false;
+        if id == 4 {
+            crate::app::update_config(|c| {
+                let mut o: PomodoroOpts = c.opt(Kind::Pomodoro.id());
+                o.show_time = !o.show_time;
+                c.set_opt(Kind::Pomodoro.id(), &o);
+            });
         }
-        crate::app::update_config(move |c| {
-            let mut o: PomodoroOpts = c.opt(Kind::Pomodoro.id());
-            match id {
-                1 => o.auto_start_breaks = !o.auto_start_breaks,
-                2 => o.auto_start_focus = !o.auto_start_focus,
-                3 => o.chime = !o.chime,
-                4 => o.show_time = !o.show_time,
-                _ => {}
-            }
-            c.set_opt(Kind::Pomodoro.id(), &o);
-        });
         false
     }
 }
@@ -964,7 +979,7 @@ mod tests {
         let partial: PomodoroOpts = serde_json::from_str(r#"{"auto_start_breaks":true}"#).unwrap();
         assert!(partial.auto_start_breaks && !partial.auto_start_focus && partial.chime && partial.show_time);
 
-        let custom = PomodoroOpts { auto_start_breaks: true, auto_start_focus: true, chime: false, show_time: false };
+        let custom = PomodoroOpts { auto_start_breaks: true, auto_start_focus: true, chime: false, show_time: false, ..PomodoroOpts::default() };
         let back: PomodoroOpts = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
         assert_eq!(back, custom);
     }

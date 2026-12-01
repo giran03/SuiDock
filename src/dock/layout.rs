@@ -1,7 +1,7 @@
 //! Zone layout: left and right zones hug their edges, the center zone is centred and gets
 //! whatever room is left. Widgets that do not fit are hidden from the end of the zone.
 
-use super::{dnd, shape, Slot, GAP, PAD, SPACING};
+use super::{dnd, shape, widget_look, Slot, GAP, PAD, SPACING};
 use crate::config::{ContentAlign, Shape};
 use crate::render::{Pt, Rect};
 use crate::widgets::{Env, Kind};
@@ -49,12 +49,51 @@ pub struct LayoutOverride {
     /// Transient outer width during an active edge drag-resize:
     /// `Some((Some(zi), w))` for a separated capsule (or inline dock `100 + idx`), or `Some((None, w))` for a floating bar.
     pub live_resize: Option<(Option<usize>, f32)>,
-    /// Manual bar width in DIPs when `!capsules && floating`.
+    /// Manual bar width in DIPs when `!capsules`.
     pub bar_width: Option<f32>,
     /// Optional per-monitor `(min, max)` outer capsule bounds `[left, center, right]`.
     pub capsule_bounds: Option<[(Option<f32>, Option<f32>); 3]>,
     /// Enable horizontal scrolling on overflowing zones even when `!capsules`.
     pub force_scroll: bool,
+}
+
+/// The narrowest a continuous bar can be set to; the settings keep nothing smaller.
+const MIN_BAR_W: f32 = 160.0;
+
+/// The stretch of the edge a continuous bar and the custom docks beside it can use.
+#[derive(Clone, Copy, Debug)]
+pub struct BarRoom {
+    /// Room left at each end of the screen.
+    pub left: f32,
+    pub right: f32,
+    /// The widest the bar can be.
+    pub width: f32,
+}
+
+impl BarRoom {
+    /// Where a group `total` wide starts: centred on the screen, kept inside the room.
+    fn group_start(self, screen: f32, total: f32) -> f32 {
+        ((screen - total) * 0.5).clamp(self.left, (screen - self.right - total).max(self.left))
+    }
+}
+
+/// `inset` is the bar's own margin at the screen's ends; `beside_*` is what the custom docks
+/// on each side take, gaps included. An end with a dock keeps a gap from the screen's edge,
+/// even where the bar alone would touch it.
+pub fn bar_room(screen: f32, inset: f32, gap: f32, beside_left: f32, beside_right: f32) -> BarRoom {
+    let end = |taken: f32| if taken > 0.0 { inset.max(gap) } else { inset };
+    let (left, right) = (end(beside_left), end(beside_right));
+    BarRoom { left, right, width: (screen - left - right - beside_left - beside_right).max(0.0) }
+}
+
+/// How much wider one separated dock can get before it would run into a neighbour or off
+/// the screen: the width left over once every dock and the gaps between them are in.
+pub fn resize_room(docks: &[(Rect, usize)], env: &Env, width: f32, floating: bool) -> f32 {
+    let co = &env.cfg.capsules;
+    let gap_w = if co.custom_caps { co.capsule_gap.unwrap_or(GAP) } else { GAP };
+    let margin = if floating { gap_w } else { shape::side_margin(env.cfg.effective_shape()) };
+    let used: f32 = docks.iter().map(|(r, _)| r.w).sum::<f32>() + gap_w * docks.len().saturating_sub(1) as f32;
+    (width - 2.0 * margin - used).max(0.0)
 }
 
 /// Lays out the slots. `edit` leaves the dragged widget out and makes room where it would
@@ -156,9 +195,67 @@ pub fn layout_with(
         }
         (smin, smax)
     };
+    // Custom docks beside the main one are measured first: a continuous bar leaves them room.
+    let mut inline_widths = vec![0.0f32; inline.len()];
+    let mut inline_cws = vec![0.0f32; inline.len()];
+    let edit_inline = edit.filter(|e| e.gap.zone >= 100).map(|e| (e.gap.zone - 100, e.gap.before, e.gap.width));
+    for (idx, d) in inline.iter_mut().enumerate() {
+        if focusing {
+            for s in d.slots.iter_mut() {
+                if s.w.kind().is_distracting() {
+                    s.visible = false;
+                    s.rect.w = 0.0;
+                }
+            }
+        }
+        let room = edit_inline.filter(|(zi, _, _)| *zi == idx).map(|(_, before, w)| {
+            let at = before.and_then(|b| d.slots.iter().position(|s| s.w.kind() == b)).unwrap_or(d.slots.len());
+            (at, w)
+        });
+        if d.scroll {
+            measure_unclamped(d.slots, env, focusing, skip, room);
+        } else {
+            fit_filtered(d.slots, env, (width * 0.45).max(120.0), focusing, skip, room);
+        }
+        let icw = raw_content_w(d.slots, room);
+        inline_cws[idx] = icw;
+        let live_w = live_zone.and_then(|(z, w)| (z == 100 + idx).then_some(w));
+        let target_w = live_w.or(d.width);
+        let outer_w = if let Some(w) = target_w {
+            w.clamp(80.0, (width - 2.0 * gap_w).max(80.0))
+        } else if icw > 0.0 {
+            let mut w = icw + 2.0 * pad_w;
+            if let Some(min_w) = d.min_width {
+                w = w.max(min_w);
+            }
+            if let Some(max_w) = d.max_width {
+                w = w.min(max_w);
+            }
+            w
+        } else {
+            // Empty custom dock still keeps a small drop target pill so users can drag widgets onto it.
+            80.0
+        };
+        inline_widths[idx] = outer_w;
+    }
+    // What the docks on each side of the bar take, each with the gap beside it.
+    let beside = |side_of: crate::config::InlineSide| -> f32 {
+        inline.iter().zip(&inline_widths).filter(|(d, _)| d.placement == side_of).map(|(_, w)| w + gap_w).sum()
+    };
+    let (beside_left, beside_right) = if capsules { (0.0, 0.0) } else { (beside(crate::config::InlineSide::Left), beside(crate::config::InlineSide::Right)) };
+    let shared = beside_left + beside_right > 0.0;
     let mut content_widths = [0.0f32; 3];
+    // Where a continuous bar lies when it is not floating: it spans the edge, less its
+    // margin, until it is given a width.
+    let bar_inset = if shaped == Shape::Flat { 0.0 } else { side };
+    let room = bar_room(width, if floating { gap_w } else { bar_inset }, gap_w, beside_left, beside_right);
+    let full_bar = room.width;
+    let (mut bar_x, mut bar_w) = (room.left + beside_left, full_bar);
+    // A side zone gets up to a third of the screen, and of a shared bar no more than leaves
+    // the other side and the centre their own.
+    let third = if shared { (width / 3.0).min(full_bar * 0.4) } else { width / 3.0 };
     let (starts, widths) = if floating {
-        let default_side = (width / 3.0 - gap_w - 2.0 * pad_w).max(0.0);
+        let default_side = (third - gap_w - 2.0 * pad_w).max(0.0);
         let (lmin, lmax) = side_bounds(0, default_side);
         let (rmin, rmax) = side_bounds(2, default_side);
         for (zi, smax) in [(0, lmax), (2, rmax)] {
@@ -171,7 +268,7 @@ pub fn layout_with(
         }
         let lw = cap_w_from(&zones[0], content_widths[0], lmin, lmax);
         let rw = cap_w_from(&zones[2], content_widths[2], rmin, rmax);
-        let default_center = (width - lw - rw - 4.0 * gap_w - 2.0 * pad_w).max(0.0);
+        let default_center = (width - lw - rw - 4.0 * gap_w - 2.0 * pad_w - beside_left - beside_right).max(0.0);
         let (cmin_opt, cmax_opt) = zone_bounds(1);
         let mut center_max = cmax_opt.map(|m| (m - 2.0 * pad_w).max(0.0).min(default_center)).unwrap_or(default_center);
         let mut center_min = cmin_opt.map(|m| (m - 2.0 * pad_w).max(0.0).min(center_max)).unwrap_or(0.0);
@@ -181,7 +278,7 @@ pub fn layout_with(
             center_min = live_inner;
         } else if !capsules {
             if let Some(bw) = eff_bar_w {
-                let clamped_bw = bw.clamp(120.0, (width - 2.0 * gap_w).max(120.0));
+                let clamped_bw = bw.clamp(120.0, full_bar.max(120.0));
                 let non_empty_sides = usize::from(lw > 0.0) + usize::from(rw > 0.0);
                 let side_gaps = gap_w * non_empty_sides as f32;
                 let avail_c = (clamped_bw - lw - rw - side_gaps - 2.0 * pad_w).max(0.0).min(default_center);
@@ -219,7 +316,7 @@ pub fn layout_with(
         (starts, widths)
     } else {
         // Side zones first, each limited to a third of the width.
-        let default_side = (width / 3.0 - gap_w - 2.0 * pad_w).max(0.0);
+        let default_side = (third - gap_w - 2.0 * pad_w).max(0.0);
         let (lmin, lmax) = side_bounds(0, default_side);
         let (rmin, rmax) = side_bounds(2, default_side);
         for (zi, smax) in [(0, lmax), (2, rmax)] {
@@ -232,7 +329,24 @@ pub fn layout_with(
         }
         let lw = cap_w_from(&zones[0], content_widths[0], lmin, lmax);
         let rw = cap_w_from(&zones[2], content_widths[2], rmin, rmax);
-        let default_center = (width - lw - rw - 2.0 * side - 2.0 * gap_w - 2.0 * pad_w).max(0.0);
+        // How far in from the ends of the span the side zones begin.
+        let mut edge = side;
+        let (mut from, mut span) = (0.0, width);
+        if !capsules {
+            // Never so narrow that the side zones meet: the centre gives way instead.
+            let centre_room = if zones[1].iter().any(|s| s.visible) { env.bar + 2.0 * pad_w } else { 0.0 };
+            let least = (lw + rw + centre_room + 2.0 * pad_w + 2.0 * gap_w).max(MIN_BAR_W).min(full_bar);
+            let narrowed = eff_bar_w.map_or(full_bar, |wanted| wanted.clamp(least, full_bar));
+            if shared || narrowed < full_bar - 0.5 {
+                bar_w = narrowed;
+                // The bar and the docks beside it are centred as one group.
+                bar_x = room.group_start(width, beside_left + narrowed + beside_right) + beside_left;
+                // A bar with ends of its own keeps its widgets off them.
+                edge = pad_w;
+                (from, span) = (bar_x, narrowed);
+            }
+        }
+        let default_center = (span - lw - rw - 2.0 * edge - 2.0 * gap_w - 2.0 * pad_w).max(0.0);
         let (cmin_opt, cmax_opt) = zone_bounds(1);
         let mut center_max = cmax_opt.map(|m| (m - 2.0 * pad_w).max(0.0).min(default_center)).unwrap_or(default_center);
         let mut center_min = cmin_opt.map(|m| (m - 2.0 * pad_w).max(0.0).min(center_max)).unwrap_or(0.0);
@@ -249,8 +363,8 @@ pub fn layout_with(
         content_widths[1] = raw_content_w(&zones[1], rooms[1]);
         let cw = cap_w_from(&zones[1], content_widths[1], center_min, center_max);
 
-        let lx = side;
-        let rx = width - side - rw;
+        let lx = from + edge;
+        let rx = from + span - edge - rw;
         let min_c = lx + lw + gap_w;
         let max_c = (rx - gap_w - cw).max(min_c);
         let cx = ((width - cw) / 2.0).clamp(min_c, max_c);
@@ -283,6 +397,7 @@ pub fn layout_with(
             rooms[zi],
             co.align(zi),
             false,
+            env,
         ) {
             gap = Some(g);
         }
@@ -307,7 +422,7 @@ pub fn layout_with(
                 let mut bar_x = min_x;
                 let mut bar_w = max_r - min_x;
                 if let Some(bw) = eff_bar_w {
-                    let target_w = bw.clamp(120.0, (width - 2.0 * gap_w).max(120.0));
+                    let target_w = bw.clamp(120.0, full_bar.max(120.0));
                     if target_w > bar_w {
                         let max_bx = (width - gap_w - target_w).max(gap_w);
                         let new_x = ((width - target_w) * 0.5).clamp(gap_w, max_bx);
@@ -320,7 +435,7 @@ pub fn layout_with(
                             for z in zones.iter_mut() {
                                 for s in z.iter_mut() {
                                     if s.visible {
-                                        s.rect.x += shift;
+                                        s.shift_x(shift);
                                     }
                                 }
                             }
@@ -339,57 +454,15 @@ pub fn layout_with(
                 }
                 out.push((Rect::new(bar_x, y, bar_w, h), 1));
             }
-        } else {
-            // A flat bar spans the screen; the others stop short of its sides.
-            let inset = if shaped == Shape::Flat { 0.0 } else { side };
-            out.push((Rect::new(inset, y, (width - 2.0 * inset).max(0.0), h), 1));
+        } else if inline.is_empty() || widths.iter().any(|w| *w > 0.0) {
+            // A flat bar spans the screen; the others stop short of its sides. With nothing
+            // of its own to hold, as on a monitor given only custom docks, there is no bar.
+            out.push((Rect::new(bar_x, y, bar_w, h), 1));
         }
     }
     // Measure inline custom docks and center [left-inline..., main center, right-inline...] by average.
     let mut inline_out = vec![InlineDockOut::default(); inline.len()];
     if !inline.is_empty() {
-        let mut inline_widths = vec![0.0f32; inline.len()];
-        let mut inline_cws = vec![0.0f32; inline.len()];
-        let edit_inline = edit.filter(|e| e.gap.zone >= 100).map(|e| (e.gap.zone - 100, e.gap.before, e.gap.width));
-        for (idx, d) in inline.iter_mut().enumerate() {
-            if focusing {
-                for s in d.slots.iter_mut() {
-                    if s.w.kind().is_distracting() {
-                        s.visible = false;
-                        s.rect.w = 0.0;
-                    }
-                }
-            }
-            let room = edit_inline.filter(|(zi, _, _)| *zi == idx).map(|(_, before, w)| {
-                let at = before.and_then(|b| d.slots.iter().position(|s| s.w.kind() == b)).unwrap_or(d.slots.len());
-                (at, w)
-            });
-            if d.scroll {
-                measure_unclamped(d.slots, env, focusing, skip, room);
-            } else {
-                fit_filtered(d.slots, env, (width * 0.45).max(120.0), focusing, skip, room);
-            }
-            let icw = raw_content_w(d.slots, room);
-            inline_cws[idx] = icw;
-            let live_w = live_zone.and_then(|(z, w)| (z == 100 + idx).then_some(w));
-            let target_w = live_w.or(d.width);
-            let outer_w = if let Some(w) = target_w {
-                w.clamp(80.0, (width - 2.0 * gap_w).max(80.0))
-            } else if icw > 0.0 {
-                let mut w = icw + 2.0 * pad_w;
-                if let Some(min_w) = d.min_width {
-                    w = w.max(min_w);
-                }
-                if let Some(max_w) = d.max_width {
-                    w = w.min(max_w);
-                }
-                w
-            } else {
-                // Empty custom dock still keeps a small drop target pill so users can drag widgets onto it.
-                80.0
-            };
-            inline_widths[idx] = outer_w;
-        }
         let main_idx = out.iter().position(|c| c.1 == 1);
         let main_rect = main_idx.map(|i| out[i].0);
         let main_w = main_rect.map_or(0.0, |r| r.w);
@@ -398,7 +471,33 @@ pub fn layout_with(
         let total_group_w = left_inline_w + main_w + right_inline_w;
         let min_c = if let Some(lc) = out.iter().find(|c| c.1 == 0) { lc.0.right() + gap_w } else { gap_w };
         let max_c = if let Some(rc) = out.iter().find(|c| c.1 == 2) { (rc.0.x - gap_w).max(min_c) } else { width - gap_w };
-        let mut gx = ((width - total_group_w) * 0.5).clamp(min_c, (max_c - total_group_w).max(min_c));
+        // Floating side capsules hug the centre group, so they move out to clear the inline docks.
+        let hug = floating && capsules;
+        // Without a main centre capsule, the last inline dock's trailing gap is not part of the group.
+        let extent = total_group_w - if main_idx.is_none() { gap_w } else { 0.0 };
+        let mut gx = if !capsules && !floating {
+            room.group_start(width, total_group_w)
+        } else if hug {
+            let before = if widths[0] > 0.0 { widths[0] + gap_w } else { 0.0 };
+            let after = if widths[2] > 0.0 { widths[2] + gap_w } else { 0.0 };
+            ((width - before - extent - after) * 0.5).max(gap_w) + before
+        } else {
+            ((width - total_group_w) * 0.5).clamp(min_c, (max_c - total_group_w).max(min_c))
+        };
+        if hug {
+            for (zi, x) in [(0, gx - gap_w - widths[0]), (2, gx + extent + gap_w)] {
+                let Some(c) = out.iter_mut().find(|c| c.1 == zi) else { continue };
+                let shift = x - c.0.x;
+                c.0.x = x;
+                for s in zones[zi].iter_mut().filter(|s| s.visible) {
+                    s.shift_x(shift);
+                }
+                inner_rects[zi].x += shift;
+                if let Some(g) = gap.as_mut().filter(|_| edit.is_some_and(|e| e.gap.zone == zi)) {
+                    g.x += shift;
+                }
+            }
+        }
 
         let placements: Vec<crate::config::InlineSide> = inline.iter().map(|d| d.placement).collect();
         let mut inline_gap: Option<Rect> = None;
@@ -418,7 +517,7 @@ pub fn layout_with(
                 (at, w)
             });
             let align = inline[idx].align;
-            if let Some(g) = place_slots(inline[idx].slots, inner_x, y, inner_w, h, icw, iroom, align, true) {
+            if let Some(g) = place_slots(inline[idx].slots, inner_x, y, inner_w, h, icw, iroom, align, true, env) {
                 inline_gap = Some(g);
             }
             let r = Rect::new(x_pos, y, w, h);
@@ -439,7 +538,7 @@ pub fn layout_with(
                 if capsules {
                     for s in zones[1].iter_mut() {
                         if s.visible {
-                            s.rect.x += shift;
+                            s.shift_x(shift);
                         }
                     }
                     if inner_rects[1].w > 0.0 {
@@ -449,7 +548,7 @@ pub fn layout_with(
                     for z in zones.iter_mut() {
                         for s in z.iter_mut() {
                             if s.visible {
-                                s.rect.x += shift;
+                                s.shift_x(shift);
                             }
                         }
                     }
@@ -459,7 +558,8 @@ pub fn layout_with(
                         }
                     }
                 }
-                if let Some(ref mut g) = gap {
+                // With separate capsules, only the centre's own drop room moves with it.
+                if let Some(g) = gap.as_mut().filter(|_| !capsules || edit.is_some_and(|e| e.gap.zone == 1)) {
                     g.x += shift;
                 }
             }
@@ -493,6 +593,7 @@ fn place_slots(
     mut room: Room,
     align: ContentAlign,
     clamp_gap: bool,
+    env: &Env,
 ) -> Option<Rect> {
     let slack = (inner_w - content_w).max(0.0);
     let item_count = slots.iter().filter(|s| s.visible).count() + usize::from(room.is_some());
@@ -520,6 +621,8 @@ fn place_slots(
         }
         if s.visible {
             s.rect = Rect::new(x, y, s.rect.w, h);
+            let look = env.cfg.look_ref(s.w.kind());
+            s.inner = widget_look::inner_rect(s.rect, s.nat_w, look);
             x += s.rect.w + step_gap;
         }
     }
@@ -535,11 +638,18 @@ fn measure_unclamped(zone: &mut [Slot], env: &Env, focusing: bool, skip: Option<
         if skip == Some(s.w.kind()) || (focusing && s.w.kind().is_distracting()) {
             s.visible = false;
             s.rect.w = 0.0;
+            s.inner = Rect::default();
+            s.nat_w = 0.0;
             continue;
         }
-        let w = s.w.width(env, 10_000.0).max(0.0);
-        s.visible = w > 0.0;
-        s.rect.w = w;
+        let look = env.cfg.look_ref(s.w.kind());
+        let slot_tokens = widget_look::effective_tokens(env.t, look);
+        let slot_env = Env { t: &slot_tokens, icon: widget_look::effective_icon(env.icon, look), ..*env };
+        let nat = s.w.width(&slot_env, 10_000.0).max(0.0);
+        let (outer_w, _, _) = widget_look::measure_outer(nat, env.bar, look);
+        s.visible = outer_w > 0.0;
+        s.nat_w = nat;
+        s.rect.w = outer_w;
     }
     room
 }
@@ -562,14 +672,23 @@ fn fit_filtered(zone: &mut [Slot], env: &Env, max: f32, focusing: bool, skip: Op
         if skip == Some(s.w.kind()) || (focusing && s.w.kind().is_distracting()) {
             s.visible = false;
             s.rect.w = 0.0;
+            s.inner = Rect::default();
+            s.nat_w = 0.0;
             continue;
         }
+        let look = env.cfg.look_ref(s.w.kind());
+        let slot_tokens = widget_look::effective_tokens(env.t, look);
+        let slot_env = Env { t: &slot_tokens, icon: widget_look::effective_icon(env.icon, look), ..*env };
         let left = (max - used).max(0.0);
-        let w = s.w.width(env, left).max(0.0);
-        s.visible = w > 0.0 && used + w <= max + 0.5;
-        s.rect.w = w;
+        let (_, mb, ma) = widget_look::measure_outer(1.0, env.bar, look);
+        let avail = (left - mb - ma - look.pad.unwrap_or(0.0) * 2.0).max(0.0);
+        let nat = s.w.width(&slot_env, avail).max(0.0);
+        let (outer_w, _, _) = widget_look::measure_outer(nat, env.bar, look);
+        s.visible = outer_w > 0.0 && used + outer_w <= max + 0.5;
+        s.nat_w = nat;
+        s.rect.w = outer_w;
         if s.visible {
-            used += w + SPACING;
+            used += outer_w + SPACING;
         }
     }
     if let Some(r) = room.filter(|r| r.0 >= zone.len()) {
@@ -614,7 +733,7 @@ mod tests {
     use windows::Win32::Foundation::{HWND, RECT};
 
     fn slot(k: Kind) -> Slot {
-        Slot { w: widgets::create(k), rect: Rect::default(), visible: true }
+        Slot { w: widgets::create(k), rect: Rect::default(), inner: Rect::default(), nat_w: 0.0, visible: true }
     }
 
     #[test]
@@ -632,7 +751,7 @@ mod tests {
             monitor: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
             window: RECT { left: 0, top: 1000, right: 1920, bottom: 1080 },
             primary: true,
-            multi: false,
+            multi: false, dock: None,
         };
         let mut zones = [vec![slot(Kind::Start)], vec![slot(Kind::Apps)], vec![slot(Kind::Notifications), slot(Kind::ShowDesktop)]];
         let caps = layout(&mut zones, &env, 1000.0, true, true, true, None).capsules;
@@ -661,7 +780,7 @@ mod tests {
             monitor: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
             window: RECT { left: 0, top: 1000, right: 1920, bottom: 1080 },
             primary: true,
-            multi: false,
+            multi: false, dock: None,
         };
         let mut zones = [vec![slot(Kind::Start)], Vec::new(), vec![slot(Kind::Notifications), slot(Kind::ShowDesktop)]];
         // Start goes between the two on the right; its own zone empties.
@@ -699,7 +818,7 @@ mod tests {
             monitor: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
             window: RECT { left: 0, top: 1000, right: 1920, bottom: 1080 },
             primary: true,
-            multi: false,
+            multi: false, dock: None,
         };
         let mut zones = [
             vec![slot(Kind::Start)],
@@ -744,7 +863,7 @@ mod tests {
             monitor: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
             window: RECT { left: 0, top: 1000, right: 1920, bottom: 1080 },
             primary: true,
-            multi: false,
+            multi: false, dock: None,
         };
         let mut zones = [vec![slot(Kind::Start)], vec![slot(Kind::Search)], vec![slot(Kind::ShowDesktop)]];
         let laid = layout(&mut zones, &env, 1200.0, true, true, false, None);
@@ -785,7 +904,7 @@ mod tests {
             monitor: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
             window: RECT { left: 0, top: 1000, right: 1920, bottom: 1080 },
             primary: true,
-            multi: false,
+            multi: false, dock: None,
         };
         let mut zones = [vec![slot(Kind::Start)], vec![slot(Kind::Search)], vec![slot(Kind::ShowDesktop)]];
         let laid = layout_with(
@@ -820,6 +939,129 @@ mod tests {
     }
 
     #[test]
+    fn a_bar_that_spans_the_edge_takes_a_width_of_its_own() {
+        for shape_of_dock in [crate::config::Shape::Floating, crate::config::Shape::Docked, crate::config::Shape::Flat] {
+            let cfg = Config { shape: shape_of_dock, ..Config::default() };
+            let env = Env {
+                t: &theme::DARK,
+                cfg: &cfg,
+                now: chrono::Local::now(),
+                hwnd: HWND::default(),
+                scale: 1.0,
+                bar: 52.0,
+                icon: 24.0,
+                edge: cfg.edge,
+                monitor: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+                window: RECT { left: 0, top: 1000, right: 1920, bottom: 1080 },
+                primary: true,
+                multi: false, dock: None,
+            };
+            let lay = |bar_width: Option<f32>, live: Option<f32>| {
+                let mut zones = [vec![slot(Kind::Start)], vec![slot(Kind::Search)], vec![slot(Kind::ShowDesktop)]];
+                let ov = LayoutOverride { bar_width, live_resize: live.map(|w| (None, w)), ..Default::default() };
+                let laid = layout_with(&mut zones, &mut [], &env, 1200.0, false, false, false, None, ov);
+                (laid.capsules[0].0, zones)
+            };
+            let (full, _) = lay(None, None);
+            // Wider than the screen is the whole edge again.
+            assert_eq!(lay(Some(5000.0), None).0, full);
+            for (bar, zones) in [lay(Some(600.0), None), lay(Some(900.0), Some(600.0))] {
+                assert!((bar.w - 600.0).abs() < 0.5 && (bar.cx() - 600.0).abs() < 0.5, "{shape_of_dock:?} {bar:?}");
+                for s in zones.iter().flatten() {
+                    assert!(s.visible && s.rect.x >= bar.x - 0.5 && s.rect.right() <= bar.right() + 0.5, "{:?} outside {bar:?}", s.rect);
+                }
+                // The sides follow the bar's ends.
+                assert!(zones[0][0].rect.x - bar.x < 20.0 && bar.right() - zones[2][0].rect.right() < 20.0);
+            }
+            // However narrow it is asked to be, the side zones stay apart and in it.
+            let (bar, zones) = lay(Some(1.0), None);
+            assert!(bar.w >= MIN_BAR_W - 0.5);
+            assert!(zones[0][0].rect.right() <= zones[2][0].rect.x);
+        }
+    }
+
+    #[test]
+    fn a_continuous_bar_leaves_room_for_custom_docks() {
+        use crate::config::{InlineSide, Shape};
+        for shape_of_dock in [Shape::Floating, Shape::Docked, Shape::Flat] {
+            let cfg = Config { shape: shape_of_dock, ..Config::default() };
+            let env = Env {
+                t: &theme::DARK,
+                cfg: &cfg,
+                now: chrono::Local::now(),
+                hwnd: HWND::default(),
+                scale: 1.0,
+                bar: 52.0,
+                icon: 24.0,
+                edge: cfg.edge,
+                monitor: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+                window: RECT { left: 0, top: 1000, right: 1920, bottom: 1080 },
+                primary: true,
+                multi: false, dock: None,
+            };
+            for floating in [false, true] {
+                for sides in [vec![InlineSide::Left], vec![InlineSide::Right], vec![InlineSide::Left, InlineSide::Right]] {
+                    for bar_width in [None, Some(500.0), Some(5000.0)] {
+                        let mut zones = [vec![slot(Kind::Start)], vec![slot(Kind::Search)], vec![slot(Kind::ShowDesktop)]];
+                        let mut held: Vec<Vec<Slot>> = sides.iter().map(|_| vec![slot(Kind::Notes)]).collect();
+                        let mut inline: Vec<InlineDockIn> = held
+                            .iter_mut()
+                            .zip(&sides)
+                            .map(|(slots, &placement)| InlineDockIn { slots, placement, align: ContentAlign::Center, width: Some(150.0), min_width: None, max_width: None, scroll: true })
+                            .collect();
+                        let ov = LayoutOverride { bar_width, ..Default::default() };
+                        let laid = layout_with(&mut zones, &mut inline, &env, 1200.0, false, floating, false, None, ov);
+                        let case = format!("{shape_of_dock:?} floating={floating} {sides:?} {bar_width:?}");
+                        let bar = laid.capsules[0].0;
+                        let mut all: Vec<Rect> = laid.capsules.iter().map(|c| c.0).collect();
+                        all.sort_by(|a, b| a.x.total_cmp(&b.x));
+                        assert_eq!(all.len(), sides.len() + 1, "{case}");
+                        assert!(all.windows(2).all(|w| w[0].right() <= w[1].x + 0.5), "overlap {case}: {all:?}");
+                        assert!(all[0].x >= -0.5 && all[all.len() - 1].right() <= 1200.5, "off screen {case}: {all:?}");
+                        for s in zones.iter().flatten().filter(|s| s.visible) {
+                            assert!(s.rect.x >= bar.x - 0.5 && s.rect.right() <= bar.right() + 0.5, "{case}: {:?} outside {bar:?}", s.rect);
+                        }
+                        // The docks sit on their own sides of the bar.
+                        for (out, side_of) in laid.inline.iter().zip(&sides) {
+                            assert_eq!(out.rect.x < bar.x, *side_of == InlineSide::Left, "{case}");
+                        }
+                        // A bar that is not floating and has no width of its own takes all that is left.
+                        if !floating && bar_width != Some(500.0) {
+                            let used: f32 = all.iter().map(|r| r.w).sum();
+                            assert!(used > 1200.0 - 2.0 * 10.0 - 2.0 * 10.0 - 0.5, "{case}: {all:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_dock_with_only_custom_docks_draws_no_empty_bar() {
+        let cfg = Config::default();
+        let env = Env {
+            t: &theme::DARK,
+            cfg: &cfg,
+            now: chrono::Local::now(),
+            hwnd: HWND::default(),
+            scale: 1.0,
+            bar: 52.0,
+            icon: 24.0,
+            edge: cfg.edge,
+            monitor: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            window: RECT { left: 0, top: 1000, right: 1920, bottom: 1080 },
+            primary: false,
+            multi: true, dock: None,
+        };
+        let mut zones: [Vec<Slot>; 3] = Default::default();
+        let mut held = vec![slot(Kind::Notes)];
+        let mut inline = [InlineDockIn { slots: &mut held, placement: crate::config::InlineSide::Right, align: ContentAlign::Center, width: Some(150.0), min_width: None, max_width: None, scroll: true }];
+        let laid = layout_with(&mut zones, &mut inline, &env, 1200.0, false, false, false, None, LayoutOverride::default());
+        assert_eq!(laid.capsules.len(), 1, "{:?}", laid.capsules);
+        assert!((laid.capsules[0].0.w - 150.0).abs() < 0.5);
+    }
+
+    #[test]
     fn center_and_inline_dock_center_by_average() {
         let cfg = Config::default();
         let env = Env {
@@ -834,7 +1076,7 @@ mod tests {
             monitor: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
             window: RECT { left: 0, top: 1000, right: 1920, bottom: 1080 },
             primary: true,
-            multi: false,
+            multi: false, dock: None,
         };
         let mut zones = [Vec::new(), vec![slot(Kind::Search)], Vec::new()];
         let mut inline_slots = vec![slot(Kind::Notes)];
@@ -864,6 +1106,50 @@ mod tests {
     }
 
     #[test]
+    fn floating_side_capsules_make_room_for_inline_docks_and_leave_resize_room() {
+        let cfg = Config::default();
+        let env = Env {
+            t: &theme::DARK,
+            cfg: &cfg,
+            now: chrono::Local::now(),
+            hwnd: HWND::default(),
+            scale: 1.0,
+            bar: 52.0,
+            icon: 24.0,
+            edge: cfg.edge,
+            monitor: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            window: RECT { left: 0, top: 1000, right: 1920, bottom: 1080 },
+            primary: true,
+            multi: false, dock: None,
+        };
+        for floating in [true, false] {
+            let mut zones = [vec![slot(Kind::Start)], vec![slot(Kind::Search)], vec![slot(Kind::ShowDesktop)]];
+            let (mut a, mut b) = (vec![slot(Kind::Notes)], vec![slot(Kind::Todos)]);
+            let dock = |slots, placement| InlineDockIn { slots, placement, align: ContentAlign::Center, width: Some(150.0), min_width: None, max_width: None, scroll: true };
+            let mut inline = [dock(&mut a, crate::config::InlineSide::Left), dock(&mut b, crate::config::InlineSide::Right)];
+            let laid = layout_with(&mut zones, &mut inline, &env, 1200.0, true, floating, false, None, LayoutOverride::default());
+            let mut rects: Vec<Rect> = laid.capsules.iter().map(|c| c.0).collect();
+            rects.sort_by(|a, b| a.x.total_cmp(&b.x));
+            assert_eq!(rects.len(), 5);
+            assert!(rects.windows(2).all(|w| w[0].right() <= w[1].x + 0.5), "overlap (floating={floating}): {rects:?}");
+            // Side widgets move with their capsule.
+            let left = laid.capsules.iter().find(|c| c.1 == 0).expect("left").0;
+            assert!((zones[0][0].rect.cx() - left.cx()).abs() < 0.5);
+
+            // Growing a dock by exactly the free room leaves every dock clear of the others.
+            let free = resize_room(&laid.capsules, &env, 1200.0, floating);
+            assert!(free > 0.0);
+            inline[0].width = Some(150.0 + free);
+            let grown = layout_with(&mut zones, &mut inline, &env, 1200.0, true, floating, false, None, LayoutOverride::default());
+            let mut rects: Vec<Rect> = grown.capsules.iter().map(|c| c.0).collect();
+            rects.sort_by(|a, b| a.x.total_cmp(&b.x));
+            assert!(rects.windows(2).all(|w| w[0].right() <= w[1].x + 0.5), "overlap after grow (floating={floating}): {rects:?}");
+            assert!(rects[0].x >= -0.5 && rects[4].right() <= 1200.5);
+            assert!(resize_room(&grown.capsules, &env, 1200.0, floating) < 0.5);
+        }
+    }
+
+    #[test]
     fn content_align_anchors_and_distributes_slots() {
         let mut cfg = Config::default();
         cfg.capsules.custom_caps = true;
@@ -881,7 +1167,7 @@ mod tests {
                 monitor: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
                 window: RECT { left: 0, top: 1000, right: 1920, bottom: 1080 },
                 primary: true,
-                multi: false,
+                multi: false, dock: None,
             }
         }
 

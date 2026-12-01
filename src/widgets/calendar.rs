@@ -22,6 +22,7 @@ use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXI
 use super::clock::{date_full, ms_to_boundary, time_text};
 use super::ui;
 use super::{Btn, Env, Kind, Mods};
+use crate::config::ClockStyle;
 use crate::dock::panel::{Panel, Reply};
 use crate::events;
 use crate::render::text::Align;
@@ -39,6 +40,7 @@ pub enum DateDisplay {
     Off,
     Short,
     WeekdayDate,
+    Iso,
 }
 
 /// Calendar options kept in the clock's `cfg.opt`.
@@ -48,6 +50,25 @@ pub struct CalendarCfg {
     pub week_numbers: bool,
     pub show_date: DateDisplay,
     pub week_start_sunday: bool,
+    /// The date was switched off on purpose. `show_date: Off` was saved by default while
+    /// the Digital clock showed a short date all the same, so by itself it keeps that.
+    pub date_off: bool,
+}
+
+impl CalendarCfg {
+    /// The date the clock shows in `style`.
+    pub fn date_in(&self, style: ClockStyle) -> DateDisplay {
+        if style == ClockStyle::Digital && self.show_date == DateDisplay::Off && !self.date_off {
+            DateDisplay::Short
+        } else {
+            self.show_date
+        }
+    }
+
+    pub fn set_date(&mut self, date: DateDisplay) {
+        self.show_date = date;
+        self.date_off = date == DateDisplay::Off;
+    }
 }
 
 // ---------------------------------------------------------------- events
@@ -1001,7 +1022,7 @@ mod tests {
         assert_eq!(partial.show_date, DateDisplay::Off);
         assert!(!partial.week_start_sunday);
 
-        let custom = CalendarCfg { week_numbers: true, show_date: DateDisplay::WeekdayDate, week_start_sunday: true };
+        let custom = CalendarCfg { week_numbers: true, show_date: DateDisplay::WeekdayDate, week_start_sunday: true, date_off: false };
         let back: CalendarCfg = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
         assert_eq!(back, custom);
     }

@@ -228,9 +228,10 @@ pub fn apply_glass_overrides(mut g: Glass, o: &crate::config::GlassOverrides, ac
     if let Some(ang) = o.tint_gradient_angle {
         g.grad_angle = ang;
     }
-    g.grad_anim = o.gradient_animated;
-    g.grad_speed = o.gradient_speed.unwrap_or(1.0);
-    g.grad_scale = [o.gradient_scale_x.unwrap_or(1.8), o.gradient_scale_y.unwrap_or(1.0)];
+    // Only what `o` sets: a popup's own overrides must not switch off the dock's gradient.
+    g.grad_anim |= o.gradient_animated;
+    g.grad_speed = o.gradient_speed.unwrap_or(g.grad_speed);
+    g.grad_scale = [o.gradient_scale_x.unwrap_or(g.grad_scale[0]), o.gradient_scale_y.unwrap_or(g.grad_scale[1])];
     if let Some(a) = o.tint_opacity {
         g.tint.a = a;
     }

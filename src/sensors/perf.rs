@@ -57,6 +57,58 @@ pub fn cpu_percent(prev: SysTimes, cur: SysTimes) -> f32 {
     (total - idle) as f32 * 100.0 / total as f32
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SysProcPerfInfo {
+    idle_time: i64,
+    kernel_time: i64,
+    user_time: i64,
+    dpc_time: i64,
+    interrupt_time: i64,
+    interrupt_count: u32,
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQuerySystemInformation(info_class: u32, info: *mut u8, len: u32, ret_len: *mut u32) -> i32;
+}
+
+/// Per-logical-processor cumulative times (`SystemProcessorPerformanceInformation = 8`).
+pub fn per_core_times() -> Option<Vec<SysTimes>> {
+    let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 256);
+    let mut buf = vec![SysProcPerfInfo::default(); n];
+    let mut ret_len = 0u32;
+    let status = unsafe {
+        NtQuerySystemInformation(
+            8,
+            buf.as_mut_ptr() as *mut u8,
+            (buf.len() * std::mem::size_of::<SysProcPerfInfo>()) as u32,
+            &mut ret_len,
+        )
+    };
+    if status != 0 || ret_len == 0 {
+        return None;
+    }
+    let count = (ret_len as usize / std::mem::size_of::<SysProcPerfInfo>()).min(buf.len());
+    if count == 0 {
+        return None;
+    }
+    Some(
+        buf[..count]
+            .iter()
+            .map(|r| SysTimes {
+                idle: r.idle_time.max(0) as u64,
+                kernel: r.kernel_time.max(0) as u64,
+                user: r.user_time.max(0) as u64,
+            })
+            .collect(),
+    )
+}
+
+pub fn per_core_percents(prev: &[SysTimes], cur: &[SysTimes]) -> Vec<f32> {
+    prev.iter().zip(cur.iter()).map(|(&p, &c)| cpu_percent(p, c).clamp(0.0, 100.0)).collect()
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Memory {
     pub total: u64,
@@ -300,5 +352,17 @@ mod tests {
         assert!(system_times().is_some());
         assert!(memory().is_some_and(|m| m.total > 0));
         assert!(net_octets().is_some());
+        assert!(per_core_times().is_some_and(|c| !c.is_empty()));
+    }
+
+    #[test]
+    fn per_core_math_and_clamping() {
+        let t = |idle, kernel, user| SysTimes { idle, kernel, user };
+        let prev = [t(0, 100, 0), t(10, 50, 50)];
+        let cur = [t(25, 150, 50), t(10, 50, 50)];
+        let pcts = per_core_percents(&prev, &cur);
+        assert_eq!(pcts.len(), 2);
+        assert!((pcts[0] - 75.0).abs() < 0.01);
+        assert_eq!(pcts[1], 0.0);
     }
 }

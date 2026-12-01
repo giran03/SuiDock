@@ -217,6 +217,10 @@ pub enum MonitorView {
     Value,
     Sparkline,
     Bar,
+    Ring,
+    TwoLine,
+    GraphValue,
+    PerCore,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,11 +262,43 @@ impl Default for Opts {
     }
 }
 
+impl Opts {
+    /// How the dock shows the reading: 0 value, 1 sparkline, 2 bar, 3 icon only, 4 ring, 5 two-line.
+    /// Older configs say "sparkline" in either of two fields, and "icon only" only in `style`.
+    pub fn view_index(&self) -> usize {
+        match (self.style, self.view) {
+            (Style::Icon, _) => 3,
+            (Style::Spark, _) | (_, MonitorView::Sparkline) => 1,
+            (_, MonitorView::Bar) => 2,
+            (_, MonitorView::Ring) => 4,
+            (_, MonitorView::TwoLine) => 5,
+            (_, MonitorView::GraphValue) => 6,
+            (_, MonitorView::PerCore) => 7,
+            _ => 0,
+        }
+    }
+
+    /// Picks a view by `view_index`, setting both fields so that they cannot disagree.
+    pub fn set_view_index(&mut self, i: usize) {
+        (self.style, self.view) = match i {
+            1 => (Style::Spark, MonitorView::Sparkline),
+            2 => (Style::Value, MonitorView::Bar),
+            3 => (Style::Icon, MonitorView::Value),
+            4 => (Style::Value, MonitorView::Ring),
+            5 => (Style::Value, MonitorView::TwoLine),
+            6 => (Style::Value, MonitorView::GraphValue),
+            7 => (Style::Value, MonitorView::PerCore),
+            _ => (Style::Value, MonitorView::Value),
+        };
+    }
+}
+
 // ---- shared state ----------------------------------------------------------------------
 
 #[derive(Default)]
 struct Shared {
     cpu: Ring,
+    core_pcts: Vec<f32>,
     ram: Ring,
     down: Ring,
     up: Ring,
@@ -297,6 +333,7 @@ struct Monitor {
     text: String,
     last_tick: Option<Instant>,
     cpu_prev: Option<SysTimes>,
+    core_prev: Vec<SysTimes>,
     net_prev: Option<((u64, u64), Instant)>,
     vol_inflight: bool,
     temp_state: TempState,
@@ -314,6 +351,7 @@ impl Monitor {
             text: String::new(),
             last_tick: None,
             cpu_prev: None,
+            core_prev: Vec::new(),
             net_prev: None,
             vol_inflight: false,
             temp_state: TempState::Probing,
@@ -334,12 +372,24 @@ impl Monitor {
     }
 
     fn effective_view(&self) -> MonitorView {
-        if self.opts.style == Style::Spark || self.opts.view == MonitorView::Sparkline {
-            MonitorView::Sparkline
-        } else if self.opts.view == MonitorView::Bar {
-            MonitorView::Bar
-        } else {
-            MonitorView::Value
+        match self.opts.view_index() {
+            1 => MonitorView::Sparkline,
+            2 => MonitorView::Bar,
+            4 => MonitorView::Ring,
+            5 => MonitorView::TwoLine,
+            6 => MonitorView::GraphValue,
+            7 if self.kind == Kind::Cpu => MonitorView::PerCore,
+            _ => MonitorView::Value,
+        }
+    }
+
+    fn short_tag(&self) -> &'static str {
+        match self.kind {
+            Kind::Cpu => "CPU",
+            Kind::Ram => "RAM",
+            Kind::Network => "NET",
+            Kind::Storage => "DSK",
+            _ => "TMP",
         }
     }
 
@@ -419,9 +469,18 @@ impl Monitor {
     }
 
     fn sample_cpu(&mut self) {
-        let Some(cur) = perf::system_times() else { return };
-        if let Some(prev) = self.cpu_prev.replace(cur) {
-            self.sh.borrow_mut().cpu.push(perf::cpu_percent(prev, cur));
+        if let Some(cur) = perf::system_times() {
+            if let Some(prev) = self.cpu_prev.replace(cur) {
+                self.sh.borrow_mut().cpu.push(perf::cpu_percent(prev, cur));
+            }
+        }
+        if self.effective_view() == MonitorView::PerCore {
+            if let Some(cur_cores) = perf::per_core_times() {
+                if self.core_prev.len() == cur_cores.len() {
+                    self.sh.borrow_mut().core_pcts = perf::per_core_percents(&self.core_prev, &cur_cores);
+                }
+                self.core_prev = cur_cores;
+            }
         }
     }
 
@@ -494,7 +553,7 @@ impl Monitor {
         if self.sh.borrow().panel_open {
             panel::refresh();
         }
-        changed || (sampled && self.opts.style == Style::Spark)
+        changed || (sampled && !matches!(self.opts.view_index(), 0 | 3))
     }
 
     fn reload_opts(&mut self, env: &Env) {
@@ -540,6 +599,17 @@ fn start_procs(kind: Kind, sh: &Sh) {
     });
 }
 
+fn core_bin_avg(cores: &[f32], bar: usize, bars: usize) -> f32 {
+    let start = bar * cores.len() / bars;
+    let end = (bar + 1) * cores.len() / bars;
+    let slice = &cores[start..end];
+    if slice.is_empty() {
+        0.0
+    } else {
+        slice.iter().sum::<f32>() / slice.len() as f32
+    }
+}
+
 impl Widget for Monitor {
     fn kind(&self) -> Kind {
         self.kind
@@ -554,16 +624,29 @@ impl Widget for Monitor {
         self.text = self.display();
     }
 
-    fn width(&self, env: &Env, _max: f32) -> f32 {
+    fn width(&self, env: &Env, max: f32) -> f32 {
         if self.kind == Kind::Temperature && self.temp_state != TempState::Ok {
             return 0.0;
         }
         if self.opts.style == Style::Icon {
             return icon_cell(env);
         }
+        let val_w = PAD * 2.0 + env.icon + 4.0 + env.measure(self.template(), crate::render::text::Font::Text, TEXT_SIZE, 600);
         match self.effective_view() {
             MonitorView::Sparkline | MonitorView::Bar => PAD * 2.0 + env.icon + 4.0 + SPARK_W,
-            MonitorView::Value => PAD * 2.0 + env.icon + 4.0 + env.measure(self.template(), crate::render::text::Font::Text, TEXT_SIZE, 600),
+            MonitorView::Ring => {
+                let d = (env.bar - 16.0).clamp(16.0, 28.0);
+                PAD * 2.0 + d + 6.0 + env.measure(self.template(), crate::render::text::Font::Text, TEXT_SIZE, 600)
+            }
+            MonitorView::TwoLine if env.bar >= 40.0 => {
+                PAD * 2.0 + env.measure(self.template(), crate::render::text::Font::Text, TEXT_SIZE, 600).max(28.0)
+            }
+            MonitorView::GraphValue if max >= 72.0 => val_w.max(84.0),
+            MonitorView::PerCore if max >= 48.0 => {
+                let n = self.sh.borrow().core_pcts.len().clamp(4, 16);
+                (PAD * 2.0 + env.icon + 4.0 + n as f32 * 4.0).min(max)
+            }
+            MonitorView::Value | MonitorView::TwoLine | MonitorView::GraphValue | MonitorView::PerCore => val_w,
         }
     }
 
@@ -575,11 +658,74 @@ impl Widget for Monitor {
             cv.icon(icon_name(self.kind), r.cx(), r.cy(), env.icon, color, false);
             return;
         }
+        let view = self.effective_view();
+        if view == MonitorView::TwoLine && env.bar >= 40.0 {
+            let top = r.cy() - 14.0;
+            cv.text(self.short_tag(), Rect::new(r.x + PAD * 0.5, top, r.w - PAD, 12.0), 10.0, 600, t.text2, Align::Center);
+            cv.text(&self.text, Rect::new(r.x + PAD * 0.5, top + 12.0, r.w - PAD, 16.0), TEXT_SIZE, 600, color, Align::Center);
+            return;
+        }
+        if view == MonitorView::Ring {
+            let d = (env.bar - 16.0).clamp(16.0, 28.0);
+            let rad = d * 0.5 - 1.5;
+            let cx = r.x + PAD + d * 0.5;
+            let frac = if self.kind == Kind::Network {
+                let s = self.sh.borrow();
+                let max = s.down.max().max(s.up.max()).max(1.0);
+                let rate = match self.opts.dir {
+                    Dir::Down => s.down_bps,
+                    Dir::Up => s.up_bps,
+                    Dir::Both => s.down_bps + s.up_bps,
+                };
+                (rate as f32 / max).clamp(0.0, 1.0)
+            } else {
+                (level / 100.0).clamp(0.0, 1.0)
+            };
+            let ring_c = threshold_bar_color(t, self.kind, level, self.opts.warn_threshold);
+            cv.stroke_circle(cx, r.cy(), rad, t.surface3, 2.2);
+            if frac > 0.0 {
+                cv.arc(cx, r.cy(), rad, 0.0, frac, ring_c, 2.2);
+            }
+            let x = r.x + PAD + d + 6.0;
+            cv.text(&self.text, Rect::new(x, r.y, (r.right() - x - PAD).max(0.0), r.h), TEXT_SIZE, 600, color, Align::Leading);
+            return;
+        }
         let ix = r.x + PAD + env.icon / 2.0;
         cv.icon(icon_name(self.kind), ix, r.cy(), env.icon, t.text2, false);
         let x = r.x + PAD + env.icon + 4.0;
-        match self.effective_view() {
-            MonitorView::Value => {
+        match view {
+            MonitorView::Value | MonitorView::TwoLine | MonitorView::Ring => {
+                cv.text(&self.text, Rect::new(x, r.y, r.right() - x - PAD, r.h), TEXT_SIZE, 600, color, Align::Leading);
+            }
+            MonitorView::PerCore if r.w >= 48.0 => {
+                let cores = &self.sh.borrow().core_pcts;
+                let area = Rect::new(x, r.cy() - 9.0, (r.right() - x - PAD).max(16.0), 18.0);
+                if cores.is_empty() {
+                    cv.text(&self.text, Rect::new(x, r.y, r.right() - x - PAD, r.h), TEXT_SIZE, 600, color, Align::Leading);
+                } else {
+                    let bars = cores.len().min(16);
+                    let step = (area.w / bars as f32).max(2.0);
+                    let bw = (step - 1.0).max(1.5);
+                    for i in 0..bars {
+                        let avg = core_bin_avg(cores, i, bars);
+                        let bx = area.x + i as f32 * step;
+                        cv.fill_rrect(Rect::new(bx, area.y, bw, area.h), 1.0, t.surface3);
+                        let h = (area.h * (avg / 100.0).clamp(0.0, 1.0)).max(2.0);
+                        let bc = threshold_bar_color(t, self.kind, avg, self.opts.warn_threshold);
+                        cv.fill_rrect(Rect::new(bx, area.bottom() - h, bw, h), 1.0, bc);
+                    }
+                }
+            }
+            MonitorView::PerCore => {
+                cv.text(&self.text, Rect::new(x, r.y, r.right() - x - PAD, r.h), TEXT_SIZE, 600, color, Align::Leading);
+            }
+            MonitorView::GraphValue => {
+                if r.w >= 72.0 {
+                    let g_rect = Rect::new(r.x + PAD, r.cy() - 9.0, (r.w - PAD * 2.0).max(16.0), 18.0);
+                    cv.push_opacity(0.45);
+                    self.draw_spark(cv, g_rect, t);
+                    cv.pop_opacity();
+                }
                 cv.text(&self.text, Rect::new(x, r.y, r.right() - x - PAD, r.h), TEXT_SIZE, 600, color, Align::Leading);
             }
             MonitorView::Sparkline => {
@@ -644,6 +790,8 @@ impl Widget for Monitor {
                 self.reload_opts(env);
                 if self.kind == Kind::Storage {
                     self.read_volumes();
+                } else if self.kind == Kind::Cpu && self.effective_view() == MonitorView::PerCore && self.core_prev.is_empty() {
+                    self.core_prev = perf::per_core_times().unwrap_or_default();
                 }
                 self.refresh_text(false) || before != self.opts
             }
@@ -659,82 +807,23 @@ impl Widget for Monitor {
     }
 
     fn menu(&self, _env: &Env) -> Vec<MenuItem> {
-        let o = &self.opts;
-        let view = self.effective_view();
-        let mut m = vec![
-            MenuItem::new(0, "Show value", o.style != Style::Icon && view == MonitorView::Value),
-            MenuItem::new(1, "Show sparkline", o.style != Style::Icon && view == MonitorView::Sparkline),
-            MenuItem::new(3, "Show bar", o.style != Style::Icon && view == MonitorView::Bar),
-            MenuItem::new(2, "Icon only", o.style == Style::Icon),
-        ];
-        match self.kind {
-            Kind::Network => {
-                m.push(MenuItem::separator());
-                m.push(MenuItem::new(40, "Download", o.dir == Dir::Down));
-                m.push(MenuItem::new(41, "Upload", o.dir == Dir::Up));
-                m.push(MenuItem::new(42, "Both", o.dir == Dir::Both));
-                m.push(MenuItem::separator());
-                m.push(MenuItem::new(61, "Show Mbps", o.net_mbps));
-            }
-            Kind::Storage => {
-                let s = self.sh.borrow();
-                let shown = self.shown_volume(&s.volumes).map(|v| v.letter);
-                if !s.volumes.is_empty() {
-                    m.push(MenuItem::separator());
-                }
-                for v in &s.volumes {
-                    m.push(MenuItem::new(10 + (v.letter as u32 - 'A' as u32), format!("Drive {}:", v.letter), shown == Some(v.letter)));
-                }
-            }
-            Kind::Temperature => {
-                m.push(MenuItem::separator());
-                m.push(MenuItem::new(60, "Fahrenheit (°F)", o.fahrenheit));
-            }
-            _ => {}
-        }
-        if self.kind != Kind::Network {
-            m.push(MenuItem::separator());
-            m.push(MenuItem::new(62, "Warning highlight", o.warn_threshold > 0.0));
-        }
-        if self.kind != Kind::Storage {
-            let poll = o.poll_secs.clamp(1, 10);
-            m.push(MenuItem::separator());
-            m.push(MenuItem::new(50, "Poll: 1s", poll == 1));
-            m.push(MenuItem::new(51, "Poll: 2s", poll == 2));
-            m.push(MenuItem::new(52, "Poll: 5s", poll == 5));
-            m.push(MenuItem::new(53, "Poll: 10s", poll == 10));
-        }
-        m
+        let view = self.opts.view_index();
+        vec![
+            MenuItem::new(0, "Show value", view == 0),
+            MenuItem::new(1, "Show sparkline", view == 1),
+            MenuItem::new(3, "Show bar", view == 2),
+            MenuItem::new(2, "Icon only", view == 3),
+        ]
     }
 
     fn menu_pick(&mut self, id: u32, _env: &Env) -> bool {
-        match id {
-            0 => {
-                self.opts.style = Style::Value;
-                self.opts.view = MonitorView::Value;
-            }
-            1 => {
-                self.opts.style = Style::Spark;
-                self.opts.view = MonitorView::Sparkline;
-            }
-            2 => self.opts.style = Style::Icon,
-            3 => {
-                self.opts.style = Style::Value;
-                self.opts.view = MonitorView::Bar;
-            }
-            10..=35 => self.opts.drive = ((b'A' + (id - 10) as u8) as char).to_string(),
-            40 => self.opts.dir = Dir::Down,
-            41 => self.opts.dir = Dir::Up,
-            42 => self.opts.dir = Dir::Both,
-            50 => self.opts.poll_secs = 1,
-            51 => self.opts.poll_secs = 2,
-            52 => self.opts.poll_secs = 5,
-            53 => self.opts.poll_secs = 10,
-            60 => self.opts.fahrenheit = !self.opts.fahrenheit,
-            61 => self.opts.net_mbps = !self.opts.net_mbps,
-            62 => self.opts.warn_threshold = if self.opts.warn_threshold > 0.0 { 0.0 } else { 85.0 },
+        self.opts.set_view_index(match id {
+            0 => 0,
+            1 => 1,
+            3 => 2,
+            2 => 3,
             _ => return false,
-        }
+        });
         self.text = self.display();
         self.save_opts();
         true
@@ -1132,5 +1221,44 @@ mod tests {
         assert_eq!(fmt_mbps(125_000), "1.0 Mbps");
         assert_eq!(threshold_color(&crate::theme::DARK, Kind::Cpu, 90.0, 0.0), crate::theme::DARK.text);
         assert_eq!(threshold_color(&crate::theme::DARK, Kind::Cpu, 85.0, 85.0), crate::theme::DARK.warn);
+    }
+
+    #[test]
+    fn graph_value_falls_back_when_crowded() {
+        let mut cfg = crate::config::Config::default();
+        let mut o = Opts::default();
+        o.set_view_index(6);
+        cfg.set_opt(Kind::Cpu.id(), &o);
+        let env = Env {
+            t: &crate::theme::DARK,
+            cfg: &cfg,
+            now: chrono::Local::now(),
+            hwnd: windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+            scale: 1.0,
+            bar: 52.0,
+            icon: 24.0,
+            edge: crate::config::Edge::Bottom,
+            monitor: windows::Win32::Foundation::RECT::default(),
+            window: windows::Win32::Foundation::RECT::default(),
+            primary: true,
+            multi: false,
+            dock: None,
+        };
+        let mut m = Monitor::new(Kind::Cpu);
+        m.reload_opts(&env);
+        assert!(m.width(&env, 200.0) >= 84.0);
+        assert!(m.width(&env, 68.0) < 84.0);
+    }
+
+    #[test]
+    fn per_core_binning_handles_any_core_count_without_panic() {
+        for n in [1, 4, 16, 17, 20, 24, 32, 64] {
+            let cores: Vec<f32> = (0..n).map(|i| i as f32).collect();
+            let bars = cores.len().min(16);
+            for i in 0..bars {
+                let avg = core_bin_avg(&cores, i, bars);
+                assert!(avg.is_finite() && avg >= 0.0, "n={n}, i={i}, avg={avg}");
+            }
+        }
     }
 }

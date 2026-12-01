@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_BACK;
 
-use super::{icon_cell, ui, Btn, Env, Kind, MenuItem, Mods, Note, Widget};
+use super::{icon_cell, ui, Btn, Env, Kind, Mods, Note, Widget};
 use crate::app;
 use crate::dock::panel::{self, Panel, Reply};
 use crate::events::Event;
@@ -88,40 +88,6 @@ impl Widget for Clipboard {
         } else {
             format!("Clipboard history ({} item{})", self.count, if self.count == 1 { "" } else { "s" })
         })
-    }
-
-    fn menu(&self, env: &Env) -> Vec<MenuItem> {
-        let cfg: ClipsCfg = env.cfg.opt(Kind::Clipboard.id());
-        vec![
-            MenuItem::new(1, "Clear unpinned on exit", cfg.clear_on_exit),
-            MenuItem::separator(),
-            MenuItem::new(10, "Keep 15 items", cfg.clamped_max() == 15),
-            MenuItem::new(11, "Keep 30 items", cfg.clamped_max() == 30),
-            MenuItem::new(12, "Keep 50 items", cfg.clamped_max() == 50),
-        ]
-    }
-
-    fn menu_pick(&mut self, id: u32, env: &Env) -> bool {
-        let mut cfg: ClipsCfg = env.cfg.opt(Kind::Clipboard.id());
-        match id {
-            1 => {
-                cfg.clear_on_exit = !cfg.clear_on_exit;
-                self.clear_on_exit = cfg.clear_on_exit;
-                app::update_config(move |c| c.set_opt(Kind::Clipboard.id(), &cfg));
-                false
-            }
-            10 | 11 | 12 => {
-                cfg.max_items = match id {
-                    10 => 15,
-                    11 => 30,
-                    _ => 50,
-                };
-                self.count = clips::snapshot().len().min(cfg.clamped_max());
-                app::update_config(move |c| c.set_opt(Kind::Clipboard.id(), &cfg));
-                false
-            }
-            _ => false,
-        }
     }
 
     fn notify(&mut self, n: &Note, env: &Env) -> bool {

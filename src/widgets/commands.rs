@@ -22,6 +22,8 @@ pub struct Command {
     pub command: String,
     pub args: String,
     pub admin: bool,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -74,7 +76,7 @@ pub fn from_form(name: &str, command: &str, args: &str, admin: bool) -> Option<C
         "" => stem_of(command),
         n => n.to_string(),
     };
-    Some(Command { name, icon: "play_circle".into(), command: command.into(), args: args.trim().into(), admin })
+    Some(Command { name, icon: "play_circle".into(), command: command.into(), args: args.trim().into(), admin, pinned: false })
 }
 
 // ---- widget -------------------------------------------------------------------------------
@@ -85,28 +87,75 @@ pub fn create(_kind: Kind) -> Box<dyn Widget> {
 
 struct Commands;
 
+impl Commands {
+    fn cell_at(at: Pt, r: Rect, env: &Env) -> usize {
+        let cell = icon_cell(env).max(1.0);
+        ((at.x - r.x) / cell).floor().max(0.0) as usize
+    }
+}
+
 impl Widget for Commands {
     fn kind(&self) -> Kind {
         Kind::Commands
     }
 
-    fn width(&self, env: &Env, _max: f32) -> f32 {
-        icon_cell(env)
+    fn width(&self, env: &Env, max: f32) -> f32 {
+        let cell = icon_cell(env);
+        let pinned = configured(env.cfg).into_iter().filter(|c| c.pinned).count();
+        let fit = ((max / cell).floor().max(1.0) as usize).min(1 + pinned);
+        fit as f32 * cell
     }
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
-        cv.icon("terminal", r.cx(), r.cy(), env.icon, env.t.text, false);
+        let cell = icon_cell(env);
+        cv.icon("terminal", r.x + cell * 0.5, r.cy(), env.icon, env.t.text, false);
+        let pinned: Vec<Command> = configured(env.cfg).into_iter().filter(|c| c.pinned).collect();
+        for (i, c) in pinned.iter().enumerate() {
+            let x = r.x + (i + 1) as f32 * cell;
+            if x + cell > r.right() + 0.5 {
+                break;
+            }
+            let ic = if c.icon.is_empty() { "play_circle" } else { c.icon.as_str() };
+            cv.icon(ic, x + cell * 0.5, r.cy(), env.icon, env.t.accent, false);
+        }
     }
 
-    fn click(&mut self, _at: Pt, _r: Rect, btn: Btn, _mods: Mods, env: &Env) -> bool {
-        if btn == Btn::Left {
+    fn hover_rect(&self, at: Pt, r: Rect, env: &Env) -> Option<Rect> {
+        let cell = icon_cell(env);
+        let idx = Self::cell_at(at, r, env);
+        let x = r.x + idx as f32 * cell;
+        if x + cell <= r.right() + 0.5 {
+            Some(Rect::new(x, r.y, cell, r.h))
+        } else {
+            Some(r)
+        }
+    }
+
+    fn click(&mut self, at: Pt, r: Rect, btn: Btn, _mods: Mods, env: &Env) -> bool {
+        if btn != Btn::Left {
+            return false;
+        }
+        let idx = Self::cell_at(at, r, env);
+        if idx == 0 {
             panel::open(Kind::Commands, Box::new(CmdPanel::new(env.cfg.opt::<Opts>(Kind::Commands.id()).list)));
+        } else if let Some(c) = configured(env.cfg).into_iter().filter(|c| c.pinned).nth(idx - 1) {
+            let (file, args) = resolve(&c);
+            app::defer(move || launch::launch(&file, &args, c.admin));
         }
         false
     }
 
-    fn tooltip(&self, _at: Pt, _r: Rect, _env: &Env) -> Option<String> {
-        Some("Commands".into())
+    fn tooltip(&self, at: Pt, r: Rect, env: &Env) -> Option<String> {
+        let idx = Self::cell_at(at, r, env);
+        if idx == 0 {
+            return Some("Commands".into());
+        }
+        configured(env.cfg)
+            .into_iter()
+            .filter(|c| c.pinned)
+            .nth(idx - 1)
+            .map(|c| c.name)
+            .or_else(|| Some("Commands".into()))
     }
 }
 
@@ -115,6 +164,7 @@ impl Widget for Commands {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
     Run(usize),
+    Pin(usize),
     Delete(usize),
     Field(usize),
     Admin,
@@ -176,7 +226,14 @@ impl CmdPanel {
                 return None;
             }
             let i = i as usize;
-            return Some(if del_rect(self.row_rect(lr, i)).contains(at) { Hit::Delete(i) } else { Hit::Run(i) });
+            let row = self.row_rect(lr, i);
+            return Some(if del_rect(row).contains(at) {
+                Hit::Delete(i)
+            } else if pin_rect(row).contains(at) {
+                Hit::Pin(i)
+            } else {
+                Hit::Run(i)
+            });
         }
         let (f, admin, add, _) = self.form(r);
         if let Some(i) = f.iter().position(|x| x.contains(at)) {
@@ -216,6 +273,10 @@ fn del_rect(row: Rect) -> Rect {
     Rect::new(row.right() - 32.0, row.cy() - 13.0, 26.0, 26.0)
 }
 
+fn pin_rect(row: Rect) -> Rect {
+    Rect::new(row.right() - 60.0, row.cy() - 13.0, 26.0, 26.0)
+}
+
 impl Panel for CmdPanel {
     fn size(&self, _env: &Env) -> (f32, f32) {
         (PANEL_W, ui::PAD + 30.0 + self.view_h() + 8.0 + 22.0 + 3.0 * 36.0 + 36.0 + 32.0 + ui::PAD)
@@ -233,9 +294,13 @@ impl Panel for CmdPanel {
             if row.bottom() < lr.y || row.y > lr.bottom() {
                 continue;
             }
-            let hovered = matches!(self.hover, Some(Hit::Run(j) | Hit::Delete(j)) if j == i);
+            let hovered = matches!(self.hover, Some(Hit::Run(j) | Hit::Pin(j) | Hit::Delete(j)) if j == i);
             let detail = if c.admin { Some("admin") } else { None };
-            ui::row(cv, Rect { w: row.w - if hovered { 30.0 } else { 0.0 }, ..row }, Some(&c.icon), &c.name, detail, hovered, env);
+            let trim = if hovered { 60.0 } else if c.pinned { 32.0 } else { 0.0 };
+            ui::row(cv, Rect { w: row.w - trim, ..row }, Some(&c.icon), &c.name, detail, hovered, env);
+            if hovered || c.pinned {
+                ui::icon_button(cv, pin_rect(row), "keep", c.pinned, self.hover == Some(Hit::Pin(i)), env);
+            }
             if hovered {
                 ui::icon_button(cv, del_rect(row), "close", false, self.hover == Some(Hit::Delete(i)), env);
             }
@@ -292,6 +357,11 @@ impl Panel for CmdPanel {
                 let (file, args) = resolve(&c);
                 app::defer(move || launch::launch(&file, &args, c.admin));
                 Reply::Close
+            }
+            Some(Hit::Pin(i)) => {
+                self.list[i].pinned = !self.list[i].pinned;
+                self.persist();
+                Reply::Redraw
             }
             Some(Hit::Delete(i)) => {
                 self.list.remove(i);

@@ -65,7 +65,7 @@ pub enum BatteryStyle { #[default] Battery, Ring, Core, Dots, Gauge }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum ClockStyle { #[default] Digital, Flip, Analog, Minimal }
+pub enum ClockStyle { #[default] Digital, Flip, Analog, Minimal, Stacked, Wide }
 
 /// Who shades the glass. `Cpu` (WARP) costs ~1 MB and starts in milliseconds; `Gpu` costs
 /// the graphics driver's ~50 MB and ~300 ms but frees the CPU during animations.
@@ -190,6 +190,9 @@ pub struct GlassOverrides {
     pub tint_gradient_angle: Option<f32>,
     /// Animate gradient colors with a smooth Neat-inspired multi-wave flow.
     pub gradient_animated: bool,
+    /// Gradient colours from the playing song's cover art, while it plays. Read from the
+    /// dock's overrides only.
+    pub gradient_from_music: bool,
     /// Animated gradient speed multiplier (0.2..=4.0, default 1.0).
     pub gradient_speed: Option<f32>,
     /// Horizontal and vertical gradient tightness/scale (0.5..=6.0).
@@ -317,8 +320,11 @@ pub struct CustomDockCfg {
     pub placement: InlineSide,
     /// Where widgets anchor inside this dock when it has extra width.
     pub align: ContentAlign,
-    /// Show only on the main (primary) monitor by default.
+    /// Show only on the main (primary) monitor by default: what a monitor does that has
+    /// no entry in `monitors`.
     pub main_only: bool,
+    /// Monitors this dock was switched on or off for, by Windows device name.
+    pub monitors: std::collections::BTreeMap<String, bool>,
     /// Manual dock width in DIPs (`None` = auto-fit content).
     pub width: Option<f32>,
     pub min_width: Option<f32>,
@@ -336,11 +342,37 @@ impl Default for CustomDockCfg {
             placement: InlineSide::Right,
             align: ContentAlign::Center,
             main_only: true,
+            monitors: Default::default(),
             width: None,
             min_width: None,
             max_width: None,
             scroll_on_overflow: true,
             widgets: vec!["notes".into(), "todos".into()],
+        }
+    }
+}
+
+impl CustomDockCfg {
+    /// Whether this dock appears on the monitor `device`.
+    pub fn shown_on(&self, device: &str, primary: bool) -> bool {
+        self.monitors.get(device).copied().unwrap_or(primary || !self.main_only)
+    }
+
+    /// Shows or hides the dock on `device`. `connected` lists every monitor there is now,
+    /// with whether it is the main one: choosing all of them, or the main one alone, also
+    /// settles what a monitor plugged in later does.
+    pub fn set_shown_on(&mut self, device: &str, shown: bool, connected: &[(String, bool)]) {
+        if device.trim().is_empty() {
+            return;
+        }
+        self.monitors.insert(device.to_string(), shown);
+        let on: Vec<bool> = connected.iter().map(|(d, primary)| self.shown_on(d, *primary)).collect();
+        if connected.len() > 1 {
+            if on.iter().all(|&o| o) {
+                self.main_only = false;
+            } else if connected.iter().zip(&on).all(|((_, primary), &o)| o == *primary) {
+                self.main_only = true;
+            }
         }
     }
 }
@@ -631,6 +663,9 @@ pub struct Config {
     pub timer_minutes: u32,
     /// Per-widget settings owned by each widget module, keyed by widget id (see `opt`).
     pub widgets: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Shared per-widget visual style overrides (`Look`), keyed by widget id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub widget_looks: std::collections::BTreeMap<String, crate::dock::widget_look::Look>,
     /// One dock per monitor; false = primary monitor only.
     pub all_monitors: bool,
     /// Secondary docks show only Apps (plus Start and Clock) when true; else they mirror.
@@ -732,6 +767,7 @@ impl Default for Config {
             pomodoro: Pomodoro::default(),
             timer_minutes: 10,
             widgets: Default::default(),
+            widget_looks: Default::default(),
             all_monitors: true,
             secondary_minimal: true,
             apps_per_monitor: true,
@@ -773,9 +809,33 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn look(&self, k: Kind) -> crate::dock::widget_look::Look {
+        self.widget_looks.get(k.id()).cloned().unwrap_or_default()
+    }
+
+    pub fn look_ref(&self, k: Kind) -> &crate::dock::widget_look::Look {
+        self.widget_looks.get(k.id()).unwrap_or(&crate::dock::widget_look::DEFAULT_LOOK)
+    }
+
+    pub fn set_look(&mut self, k: Kind, look: crate::dock::widget_look::Look) {
+        let clean = look.sanitized();
+        if clean.is_default() {
+            self.widget_looks.remove(k.id());
+        } else {
+            self.widget_looks.insert(k.id().to_string(), clean);
+        }
+    }
+
     /// Returns per-monitor dock visibility options for `device`, defaulting to all enabled.
     pub fn monitor_opts(&self, device: &str) -> MonitorDockOpts {
         self.monitor_docks.get(device).cloned().unwrap_or_default()
+    }
+
+    /// Whether another monitor than the main one needs a dock window: for one of its own
+    /// zones, or for a custom dock shown there.
+    pub fn hosts_dock(&self, device: &str) -> bool {
+        let m = self.monitor_opts(device);
+        m.any_visible() || (m.enabled && self.custom_docks.iter().any(|d| d.enabled && d.shown_on(device, false)))
     }
 
     /// Updates per-monitor dock visibility options for `device` (prunes default entries).
@@ -871,7 +931,7 @@ impl Config {
     /// A widget's own settings (`T` is defined in the widget module), defaults when absent
     /// or unreadable.
     pub fn opt<T: DeserializeOwned + Default>(&self, id: &str) -> T {
-        self.widgets.get(id).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+        self.widgets.get(id).and_then(|v| T::deserialize(v).ok()).unwrap_or_default()
     }
 
     pub fn set_opt<T: Serialize>(&mut self, id: &str, value: &T) {
@@ -930,7 +990,7 @@ impl Config {
         }
         self.capsules.capsule_gap = self.capsules.capsule_gap.filter(|v| v.is_finite()).map(|v| v.clamp(2.0, 48.0));
         self.capsules.capsule_pad = self.capsules.capsule_pad.filter(|v| v.is_finite()).map(|v| v.clamp(2.0, 28.0));
-        self.bar_width = self.bar_width.filter(|v| v.is_finite() && *v > 0.0).map(|v| v.clamp(160.0, 3840.0));
+        self.bar_width = self.bar_width.filter(|v| v.is_finite() && *v > 0.0).map(|v| v.clamp(160.0, 7680.0));
         self.monitor_docks.retain(|k, _| !k.trim().is_empty());
         let clamp_pair = |min_f: &mut Option<f32>, max_f: &mut Option<f32>, lo: f32, hi_min: f32, hi_max: f32| {
             *min_f = min_f.filter(|v| v.is_finite() && *v > 0.0).map(|v| v.clamp(lo, hi_max));
@@ -945,7 +1005,7 @@ impl Config {
             if k.trim().is_empty() {
                 return false;
             }
-            mr.bar_width = mr.bar_width.filter(|v| v.is_finite() && *v > 0.0).map(|v| v.clamp(160.0, 3840.0));
+            mr.bar_width = mr.bar_width.filter(|v| v.is_finite() && *v > 0.0).map(|v| v.clamp(160.0, 7680.0));
             clamp_pair(&mut mr.min_center_width, &mut mr.max_center_width, 80.0, 200.0, 2400.0);
             clamp_pair(&mut mr.min_left_width, &mut mr.max_left_width, 60.0, 100.0, 1200.0);
             clamp_pair(&mut mr.min_right_width, &mut mr.max_right_width, 60.0, 100.0, 1200.0);
@@ -962,6 +1022,7 @@ impl Config {
                 return false;
             }
             d.id = id;
+            d.monitors.retain(|device, _| !device.trim().is_empty());
             if d.name.trim().is_empty() {
                 d.name = "Custom Dock".into();
             }
@@ -1011,6 +1072,14 @@ impl Config {
         clamp_f(&mut self.hover.response, def_h.response, 0.06, 0.30);
         self.pulse.look.sanitize();
         crate::pulse_config::sanitize_presets(&mut self.pulse_presets);
+        self.widget_looks = std::mem::take(&mut self.widget_looks)
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let _ = Kind::from_id(&k)?;
+                let clean = v.sanitized();
+                (!clean.is_default()).then_some((k, clean))
+            })
+            .collect();
         let clamp_opt = |v: &mut Option<f32>, min: f32, max: f32| {
             *v = v.filter(|x| x.is_finite()).map(|x| x.clamp(min, max));
         };
@@ -1099,6 +1168,48 @@ pub fn save_json<T: Serialize>(name: &str, value: &T) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_custom_dock_is_switched_per_monitor() {
+        let connected: Vec<(String, bool)> = [("A", true), ("B", false), ("C", false)].map(|(d, p)| (d.to_string(), p)).to_vec();
+        let on = |d: &CustomDockCfg| connected.iter().map(|(dev, p)| d.shown_on(dev, *p)).collect::<Vec<_>>();
+        // Settings saved before monitors could be picked behave as they did.
+        let mut dock: CustomDockCfg = serde_json::from_str(r#"{"id":"custom-1","main_only":false}"#).unwrap();
+        assert_eq!(on(&dock), [true, true, true]);
+        dock = CustomDockCfg::default();
+        assert_eq!(on(&dock), [true, false, false]);
+        dock.set_shown_on("C", true, &connected);
+        assert_eq!(on(&dock), [true, false, true]);
+        // Only a monitor not seen before follows `main_only`.
+        assert!(!dock.shown_on("D", false));
+        dock.set_shown_on("B", true, &connected);
+        assert!(!dock.main_only && dock.shown_on("D", false));
+        dock.set_shown_on("A", false, &connected);
+        assert_eq!(on(&dock), [false, true, true]);
+        for (dev, shown) in [("A", true), ("B", false), ("C", false)] {
+            dock.set_shown_on(dev, shown, &connected);
+        }
+        assert!(dock.main_only);
+        // A single monitor says nothing about others.
+        dock.main_only = false;
+        dock.set_shown_on("A", true, &connected[..1]);
+        assert!(!dock.main_only);
+    }
+
+    #[test]
+    fn a_monitor_with_only_a_custom_dock_still_gets_a_window() {
+        let mut c = Config::default();
+        let parts_off = MonitorDockOpts { show_left: false, show_center: false, show_right: false, ..Default::default() };
+        c.set_monitor_opts("B".into(), parts_off.clone());
+        assert!(!c.hosts_dock("B"));
+        c.custom_docks.push(CustomDockCfg { id: "custom-1".into(), monitors: [("B".to_string(), true)].into(), ..Default::default() });
+        assert!(c.hosts_dock("B"));
+        c.custom_docks[0].enabled = false;
+        assert!(!c.hosts_dock("B"));
+        c.custom_docks[0].enabled = true;
+        c.set_monitor_opts("B".into(), MonitorDockOpts { enabled: false, ..parts_off });
+        assert!(!c.hosts_dock("B"));
+    }
 
     #[test]
     fn hover_effect_follows_the_old_magnify_switch_until_chosen() {

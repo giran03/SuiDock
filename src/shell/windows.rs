@@ -67,6 +67,8 @@ struct State {
     /// The monitor handle each window was last seen on.
     monitors: HashMap<isize, isize>,
     fg: isize,
+    /// The window in front and its shape, as last seen when it moved.
+    front_shape: (isize, bool, Option<[i32; 4]>),
     flashing: Vec<isize>,
     pending: bool,
 }
@@ -159,6 +161,17 @@ fn moved_to_another_monitor(id: isize) -> bool {
     }
     let monitor = monitor_handle(id);
     STATE.with(|s| s.try_borrow_mut().is_ok_and(|mut s| changed_monitor(&mut s.monitors, id, monitor)))
+}
+
+/// The window in front started or stopped filling its screen, or moved while it has no
+/// frame: the docks have to look again at whether to make way for it.
+fn front_reshaped(hwnd: HWND) -> bool {
+    if unsafe { GetForegroundWindow() } != hwnd {
+        return false;
+    }
+    let (fills, frameless) = crate::dock::pulse::away::shape_of(hwnd, monitor_rect(hwnd.0 as isize));
+    let shape = (hwnd.0 as isize, fills, frameless);
+    STATE.with(|s| s.try_borrow_mut().is_ok_and(|mut s| std::mem::replace(&mut s.front_shape, shape) != shape))
 }
 
 /// Rectangle (physical px) of the monitor showing most of `hwnd`.
@@ -389,7 +402,7 @@ fn on_win_event(event: u32, hwnd: HWND, id_object: i32, id_child: i32) {
                 })
             }
             EV_MOVESIZE_END => is_tracked(hwnd.0 as isize),
-            EV_LOCATIONCHANGE => moved_to_another_monitor(hwnd.0 as isize),
+            EV_LOCATIONCHANGE => moved_to_another_monitor(hwnd.0 as isize) | front_reshaped(hwnd),
             _ => false,
         }
     } else {

@@ -70,15 +70,6 @@ pub enum Status {
 }
 
 impl Status {
-    pub fn version(&self) -> Option<&str> {
-        match self {
-            Self::Available(release) | Self::InstallFailed { release, .. } => Some(&release.version),
-            Self::Ready(download) => Some(&download.release.version),
-            Self::Downloading(version) | Self::Installing(version) | Self::Installed(version) => Some(version),
-            _ => None,
-        }
-    }
-
     pub fn release(&self) -> Option<&Release> {
         match self {
             Self::Available(r) | Self::InstallFailed { release: r, .. } => Some(r),

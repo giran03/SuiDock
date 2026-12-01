@@ -30,7 +30,32 @@ pub fn parse(md: &str) -> Vec<Block> {
 
 /// Drops inline Markdown marks the page cannot style.
 fn plain(s: &str) -> String {
-    s.replace("**", "").replace('`', "").trim().to_string()
+    without_italics(&s.replace("**", "").replace('`', "")).trim().to_string()
+}
+
+/// Removes the asterisks around italic text. One on its own, as in `*.png`, stays: an
+/// opening mark starts a word and a closing one ends it.
+fn without_italics(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let at = |i: usize| chars.get(i).copied().unwrap_or(' ');
+    let opens = |i: usize| (i == 0 || at(i - 1).is_whitespace() || "([\"'".contains(at(i - 1))) && !at(i + 1).is_whitespace() && at(i + 1) != '.';
+    let closes = |i: usize| i > 0 && !at(i - 1).is_whitespace() && !at(i + 1).is_alphanumeric();
+    let mut drop = vec![false; chars.len()];
+    let mut open = None;
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch != '*' {
+            continue;
+        }
+        match open {
+            Some(from) if closes(i) => {
+                (drop[from], drop[i]) = (true, true);
+                open = None;
+            }
+            _ if opens(i) => open = Some(i),
+            _ => {}
+        }
+    }
+    chars.into_iter().zip(drop).filter_map(|(ch, gone)| (!gone).then_some(ch)).collect()
 }
 
 /// Greedy word wrap; `width_of` measures a candidate line.
@@ -69,6 +94,15 @@ mod tests {
                 Block::Bullet("Preview theme".into()),
             ]
         );
+    }
+
+    #[test]
+    fn italic_marks_are_dropped_and_lone_asterisks_stay() {
+        assert_eq!(plain("In *Customize > Widgets*, pick one"), "In Customize > Widgets, pick one");
+        assert_eq!(plain("(*Customize > General*): extras"), "(Customize > General): extras");
+        assert_eq!(plain("Copies *.png and *.gif files"), "Copies *.png and *.gif files");
+        assert_eq!(plain("2 * 3 * 4"), "2 * 3 * 4");
+        assert_eq!(plain("Watches src/*, docs/*"), "Watches src/*, docs/*");
     }
 
     #[test]
