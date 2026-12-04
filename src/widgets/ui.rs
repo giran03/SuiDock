@@ -630,6 +630,10 @@ impl Scroll {
 
     /// Applies a wheel delta (notches); returns true when the offset or target changed.
     pub fn wheel(&mut self, delta: f32, content_h: f32, view_h: f32) -> bool {
+        self.wheel_as(delta, content_h, view_h, crate::sys::animations_enabled())
+    }
+
+    fn wheel_as(&mut self, delta: f32, content_h: f32, view_h: f32, animated: bool) -> bool {
         let max = (content_h - view_h).max(0.0);
         self.max_off = max;
         if max <= 0.0 || delta == 0.0 {
@@ -656,7 +660,7 @@ impl Scroll {
         };
         self.coasting = false;
         let next = (base - delta * ROW * 1.45 * self.wheel_boost).clamp(0.0, max);
-        if !crate::sys::animations_enabled() {
+        if !animated {
             let changed = (next - self.offset).abs() > 0.01;
             self.offset = next;
             self.target = next;
@@ -793,6 +797,10 @@ impl Scroll {
     /// Ends an active drag and launches inertial coasting if velocity is high enough.
     /// Returns true when the panel should redraw or start the frame timer.
     pub fn release(&mut self) -> bool {
+        self.release_as(crate::sys::animations_enabled())
+    }
+
+    fn release_as(&mut self, animated: bool) -> bool {
         let Some(d) = self.drag.take() else {
             return false;
         };
@@ -806,7 +814,7 @@ impl Scroll {
                 if !active {
                     return false;
                 }
-                if !crate::sys::animations_enabled()
+                if !animated
                     || last_t.elapsed().as_millis() > 90
                     || self.velocity.abs() < 40.0
                 {
@@ -1676,7 +1684,7 @@ mod tests {
         assert!(s.offset > 150.0);
         assert!(s.drag_step(pt(294.0, 10.0), Some(0.016)));
         assert_eq!(s.offset, 0.0);
-        assert!(s.release());
+        assert!(s.release_as(true));
         assert!(s.take_dragged());
 
         // Fast flick builds velocity and coasts via exponential inertia decay.
@@ -1684,7 +1692,7 @@ mod tests {
         assert!(s.drag_step(pt(40.0, 110.0), Some(0.016)));
         let after_drag = s.offset;
         assert!(s.velocity > 100.0);
-        let _ = s.release();
+        let _ = s.release_as(true);
         assert!(s.step_dt(0.016, true));
         assert!(s.offset > after_drag);
         for _ in 0..180 {
@@ -1705,12 +1713,12 @@ mod tests {
     #[test]
     fn scroll_wheel_preserves_momentum_and_glides_smoothly() {
         let mut s = Scroll::default();
-        assert!(s.wheel(-1.0, 800.0, 200.0));
+        assert!(s.wheel_as(-1.0, 800.0, 200.0, true));
         assert!(s.step_dt(1.0 / 60.0, true));
         assert!(s.velocity > 0.0);
         let v_before = s.velocity;
         // A second wheel notch adds to the target without resetting velocity.
-        assert!(s.wheel(-1.0, 800.0, 200.0));
+        assert!(s.wheel_as(-1.0, 800.0, 200.0, true));
         assert_eq!(s.velocity, v_before);
         for _ in 0..120 {
             let _ = s.step_dt(1.0 / 60.0, true);
