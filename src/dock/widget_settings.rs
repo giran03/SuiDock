@@ -144,12 +144,7 @@ pub(super) fn apply_widget_seg(c: &mut Config, k: Kind, slot: u8, i: usize) {
             o.indicator_color = [IndicatorColor::Accent, IndicatorColor::AppColor][i.min(1)];
             c.set_opt(k.id(), &o);
         }
-        (Kind::NowPlaying, 0) => {
-            use crate::widgets::media::{MediaLayout, Opts};
-            let mut o: Opts = c.opt(k.id());
-            o.layout = [MediaLayout::ArtTitleControls, MediaLayout::TitleControls, MediaLayout::Compact, MediaLayout::Wide][i.min(3)];
-            c.set_opt(k.id(), &o);
-        }
+        (Kind::NowPlaying, _) => media_settings::apply_seg(c, slot, i),
         (Kind::Cpu | Kind::Ram | Kind::Network | Kind::Storage | Kind::Temperature, 0..=4) => {
             use crate::widgets::monitors::{Dir, Opts};
             let mut o: Opts = c.opt(k.id());
@@ -207,6 +202,23 @@ pub(super) fn apply_widget_seg(c: &mut Config, k: Kind, slot: u8, i: usize) {
             o.image.clear();
             c.set_opt(k.id(), &o);
         }
+        (Kind::AiLimits, 0) => {
+            use crate::widgets::limits_styles::Style;
+            let mut o = crate::limits::Opts::of(c);
+            o.style = Style::ALL[i.min(Style::ALL.len() - 1)];
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::AiLimits, 1) => {
+            let mut o = crate::limits::Opts::of(c);
+            o.vertical = i == 1;
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::AiLimits, 2) => {
+            use crate::limits::Pools;
+            let mut o = crate::limits::Opts::of(c);
+            o.pools = Pools::ALL[i.min(Pools::ALL.len() - 1)];
+            c.set_opt(k.id(), &o);
+        }
         (Kind::VirtualDesktops, 0) => {
             use crate::widgets::vdesktop::{Opts, VDesktopStyle};
             let mut o: Opts = c.opt(k.id());
@@ -260,15 +272,7 @@ pub(super) fn apply_widget_toggle(c: &mut Config, k: Kind, slot: u8) {
             o.keep_pinned_first = !o.keep_pinned_first;
             c.set_opt(k.id(), &o);
         }
-        (Kind::NowPlaying, 0..=2) => {
-            let mut o: crate::widgets::media::Opts = c.opt(k.id());
-            match slot {
-                0 => o.show_controls = !o.show_controls,
-                1 => o.hide_idle = !o.hide_idle,
-                _ => o.art_backdrop = !o.art_backdrop,
-            }
-            c.set_opt(k.id(), &o);
-        }
+        (Kind::NowPlaying, _) => media_settings::apply_toggle(c, slot),
         (Kind::Volume, 0) => {
             let mut o: crate::widgets::volume::Opts = c.opt(k.id());
             o.show_percent = !o.show_percent;
@@ -307,6 +311,16 @@ pub(super) fn apply_widget_toggle(c: &mut Config, k: Kind, slot: u8) {
         (Kind::Clock, 1) => {
             let mut o: crate::widgets::calendar::CalendarCfg = c.opt(k.id());
             o.week_start_sunday = !o.week_start_sunday;
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::AiLimits, 0) => {
+            let mut o = crate::limits::Opts::of(c);
+            o.still = !o.still;
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::AiLimits, 1) => {
+            let mut o = crate::limits::Opts::of(c);
+            o.letters = !o.letters;
             c.set_opt(k.id(), &o);
         }
         (Kind::WorldClock, 0) => {
@@ -447,6 +461,10 @@ pub(super) fn reset_widget(c: &mut Config, k: Kind) {
             (c.clock_style, c.clock_24h, c.clock_seconds) = (new.clock_style, new.clock_24h, new.clock_seconds);
         }
         Kind::Battery => c.battery_style = new.battery_style,
+        // Which accounts are connected is not a look.
+        Kind::AiLimits => put::<crate::limits::Opts>(c, k.id(), |old, fresh| {
+            (fresh.claude, fresh.codex, fresh.antigravity) = (old.claude, old.codex, old.antigravity);
+        }),
         Kind::Pomodoro => {
             put::<crate::widgets::focus::PomodoroOpts>(c, k.id(), |_, _| {});
             c.pomodoro = new.pomodoro;
@@ -493,7 +511,7 @@ pub(super) fn reset_widget(c: &mut Config, k: Kind) {
 
 impl Customize {
     /// A preset row. True when its sliders are to be laid out.
-    fn preset_row(&self, b: &mut Builder, label: &'static str, hint: Option<&'static str>, p: Preset, cfg: &Config) -> bool {
+    pub(super) fn preset_row(&self, b: &mut Builder, label: &'static str, hint: Option<&'static str>, p: Preset, cfg: &Config) -> bool {
         let shown = if self.custom_open.contains(&p) { p.custom() } else { p.matching(cfg).unwrap_or(p.custom()) };
         b.row(ROW_H, label, hint, Ctl::Seg(p.labels().to_vec(), Some(shown)), Some(Id::WidgetPreset(p)));
         self.searching() || shown == p.custom()
@@ -541,22 +559,7 @@ impl Customize {
                 }
                 b.group(env, "Options", "How app icons and their windows behave", chips);
             }
-            Kind::NowPlaying => {
-                use crate::widgets::media::{MediaLayout, Opts};
-                let o: Opts = cfg.opt(k.id());
-                let lay = match o.layout { MediaLayout::ArtTitleControls => 0, MediaLayout::TitleControls => 1, MediaLayout::Compact => 2, MediaLayout::Wide => 3 };
-                b.row(ROW_H, "Layout", None, Ctl::Seg(vec!["Full", "Text", "Compact", "Wide"], Some(lay)), Some(Id::WidgetOptSeg(k, 0)));
-                if self.preset_row(b, "Max width", None, Preset::MediaWidth, cfg) {
-                    let w = o.clamped_max_width();
-                    b.row(ROW_H, "Custom width", None, Ctl::Slider { value: frac(w, 100.0, 340.0), readout: format!("{} px", w.round() as i32) }, Some(Id::MediaMaxWidth));
-                }
-                let chips = vec![
-                    chip("Playback controls", "Previous, play and next buttons on the dock", o.show_controls, Id::WidgetOptToggle(k, 0)),
-                    chip("Hide when idle", "Leave the dock while nothing is playing", o.hide_idle, Id::WidgetOptToggle(k, 1)),
-                    chip("Cover-art tint", "Soft backdrop tinted by the album art", o.art_backdrop, Id::WidgetOptToggle(k, 2)),
-                ];
-                b.group(env, "Options", "What the widget shows, and when", chips);
-            }
+            Kind::NowPlaying => self.append_media_settings(b, env),
             Kind::Cpu | Kind::Ram | Kind::Network | Kind::Storage | Kind::Temperature => {
                 use crate::widgets::monitors::{Dir, Opts};
                 let o: Opts = cfg.opt(k.id());
@@ -665,6 +668,31 @@ impl Customize {
                 let o: crate::widgets::sun::SunCfg = cfg.opt(k.id());
                 b.group(env, "Show", "What the widget shows", vec![chip("Countdown", "Time until the next sunrise or sunset", o.show_countdown, Id::WidgetOptToggle(k, 0))]);
                 Self::popup_row(b, "Location", "Set your coordinates in the widget's popup", "Set location", k, cfg);
+            }
+            Kind::AiLimits => {
+                use crate::widgets::limits_styles::Style;
+                let o = crate::limits::Opts::of(cfg);
+                pulse_page::chips(
+                    b,
+                    env,
+                    "Style",
+                    Some("How usage is drawn on the dock and in the popup"),
+                    Style::ALL.into_iter().map(|s| s.name().to_string()).collect(),
+                    pos(&Style::ALL, &o.style),
+                    Id::WidgetOptSeg(k, 0),
+                );
+                let round = (!o.style.can_stand()).then_some("Bars, Liquid, Blocks and Chomp only");
+                if o.style.can_stand() || searching {
+                    b.row_disabled(ROW_H, "Direction", None, Ctl::Seg(vec!["Horizontal", "Vertical"], Some(usize::from(o.vertical))), Some(Id::WidgetOptSeg(k, 1)), round);
+                }
+                use crate::limits::Pools;
+                b.row(ROW_H, "Antigravity limits", Some("Shown on the dock"), Ctl::Seg(Pools::ALL.into_iter().map(Pools::name).collect(), pos(&Pools::ALL, &o.pools)), Some(Id::WidgetOptSeg(k, 2)));
+                let chips = vec![
+                    chip("App icons", "Mark each provider with its app's icon instead of letters", !o.letters, Id::WidgetOptToggle(k, 1)),
+                    chip("Animate", "Liquid, Chomp, Orbs, Orbit and Hourglass move", !o.still, Id::WidgetOptToggle(k, 0)),
+                ];
+                b.group(env, "Options", "How the widget looks", chips);
+                Self::popup_row(b, "Accounts", "Connect or disconnect in the widget's popup", "Open popup", k, cfg);
             }
             Kind::Battery => {
                 b.row(ROW_H, "Style", None, Ctl::Seg(vec!["Battery", "Ring", "Core", "Dots", "Gauge"], pos(&BATTERIES, &cfg.battery_style)), Some(Id::BatteryStyle));

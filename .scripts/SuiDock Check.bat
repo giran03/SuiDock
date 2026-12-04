@@ -14,7 +14,7 @@ cargo build --locked || goto :fail
 echo ==== cargo test ====
 cargo test --locked || goto :fail
 echo ==== cargo clippy ====
-cargo clippy --locked --all-targets || goto :fail
+cargo clippy --locked --all-targets -- -D warnings || goto :fail
 
 echo.
 echo All checks passed.

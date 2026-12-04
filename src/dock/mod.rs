@@ -722,6 +722,15 @@ impl Dock {
                 self.zones[zi].push(slot);
             }
         }
+        // A profile's own widgets must not hide the news of an update.
+        let id = Kind::Update.id();
+        if self.primary && profile_zones.is_some() && [&cfg.left, &cfg.center, &cfg.right].into_iter().any(|z| z.iter().any(|w| w == id)) {
+            let slot = match old.iter().position(|s| s.w.kind() == Kind::Update) {
+                Some(i) => old.remove(i),
+                None => Slot { w: widgets::create(Kind::Update), rect: Rect::default(), inner: Rect::default(), nat_w: 0.0, visible: true },
+            };
+            self.zones[2].insert(0, slot);
+        }
         // Pinned tray apps stay on the dock even without a widget configured to show them.
         let listed = |kind: Kind| {
             self.zones.iter().flatten().any(|s| s.w.kind() == kind)
@@ -1275,6 +1284,7 @@ impl Dock {
             accent: self.tokens.accent,
             system: (active_look.color == ColorSource::System).then(crate::sys::system_accent).flatten(),
             app: (active_look.color == ColorSource::ActiveApp).then(|| self.zones.iter().flatten().find_map(|s| s.w.accent_hint())).flatten(),
+            song: set.song_colors,
         };
         let played = self.fx.pulse.played();
         let colors = pulse::color::with_now(|playing| pulse::color::resolve(active_look, sources, playing, played, now));
@@ -2151,9 +2161,18 @@ impl Dock {
         }
     }
 
+    fn tell_unseen(&mut self, unseen: bool) {
+        let inline = self.inline_docks.iter_mut().flat_map(|d| d.slots.iter_mut());
+        for slot in self.zones.iter_mut().flatten().chain(inline) {
+            slot.w.unseen(unseen);
+        }
+    }
+
     /// One coalescable timer for the soonest widget tick.
     fn schedule(&mut self, cfg: &Config) {
         self.schedule_picture(cfg);
+        let tucked = if cfg.minimal { self.reveal_zone.is_none() } else { cfg.slides() && self.shown.value <= 0.01 && self.shown.target <= 0.01 };
+        self.tell_unseen(self.fullscreen || self.session_locked || tucked || pulse::away::game_or_fullscreen_active());
         if self.fullscreen || self.session_locked {
             if self.tick_due.take().is_some() {
                 unsafe {
@@ -2162,7 +2181,6 @@ impl Dock {
             }
             return;
         }
-        let tucked = if cfg.minimal { self.reveal_zone.is_none() } else { cfg.slides() && self.shown.value <= 0.01 && self.shown.target <= 0.01 };
         let pause_fast = tucked || pulse::away::game_or_fullscreen_active();
         let t = self.tokens;
         let env = self.env(&t, cfg);
@@ -3174,6 +3192,7 @@ impl Dock {
         self.fullscreen = true;
         self.fullscreen_hwnd = owner;
         pulse::away::set_fullscreen((self.monitor.left, self.monitor.top), true);
+        self.tell_unseen(true);
         let t = self.tokens;
         let env = self.env(&t, cfg);
         self.panel.close(&env);
@@ -3537,6 +3556,7 @@ impl Dock {
                 }
                 if matches!(wp.0 as u32, 7 | 8) {
                     pulse::away::set_locked(self.session_locked);
+                    self.tell_unseen(self.session_locked || self.fullscreen);
                 }
                 self.sync_live(gpu, cfg);
                 // Unlock: Explorer sometimes re-shows its bar on the way back.
@@ -3843,6 +3863,15 @@ fn dock_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT>
                     }
                     if let Event::Update(ref st) = ev {
                         a.update.receive(st.clone());
+                        // A version not announced before puts the update widget on the dock.
+                        if let crate::update::Status::Available(rel) = st {
+                            if rel.version != a.cfg.update_announced {
+                                let version = rel.version.clone();
+                                app::update_config(move |c| {
+                                    c.place_update_widget(&version);
+                                });
+                            }
+                        }
                     }
                     // The standalone window (Customize) is not on any dock.
                     a.notify_window(&widgets::Note::Event(&ev));

@@ -1,5 +1,5 @@
 //! Command Bar providers. Each one turns a query into items; `collect` asks the right
-//! providers, adds pins, frecency and fallbacks, and ranks what they return.
+//! providers, adds pins, recents, frecency and fallbacks, and ranks what they return.
 //!
 //! Contract for a provider:
 //! - `query`, `home`, `page` and `fallback` run on the UI thread and must stay under ~1 ms.
@@ -39,15 +39,13 @@ use std::sync::Mutex;
 
 use super::item::{Done, Item};
 use super::opts::Opts;
+use super::pinned;
 use super::query::Query;
 use super::rank;
 use super::store::BarStore;
 use crate::config::Config;
 use crate::shell::guard;
 use crate::widgets::{Kind, Note};
-
-/// Score for pinned items on the home page, above everything else.
-const PIN_SCORE: i32 = 1_000_000;
 
 pub struct Cx<'a> {
     pub store: &'a BarStore,
@@ -168,13 +166,6 @@ pub fn collect(ps: &mut [Box<dyn Provider>], at: &At, q: &Query, cx: &Cx, limit:
         }
         return rank::rank(out, limit);
     }
-    if at.scope.is_none() && q.text.is_empty() {
-        out.extend(cx.store.pins.iter().enumerate().map(|(i, p)| {
-            let mut it = Item::new(p.id.clone(), p.title.clone(), p.subtitle.clone(), p.icon.clone(), p.action.clone()).score(PIN_SCORE - i as i32).learn();
-            it.provider = provider_id(ps, &p.provider);
-            it
-        }));
-    }
     for p in ps.iter_mut() {
         let asked = match at.scope {
             Some(id) => p.id() == id,
@@ -191,6 +182,12 @@ pub fn collect(ps: &mut [Box<dyn Provider>], at: &At, q: &Query, cx: &Cx, limit:
                 p.query(q, cx, limit, own);
             }
         });
+    }
+    let ids: Vec<&'static str> = ps.iter().map(|p| p.id()).collect();
+    if at.scope.is_none() && q.text.is_empty() {
+        pinned::add_home(&mut out, cx, &ids);
+    } else {
+        pinned::lift(&mut out, at.scope, &q.text, cx, &ids);
     }
     if !q.text.is_empty() {
         for i in out.iter_mut().filter(|i| i.learn) {
@@ -226,10 +223,6 @@ fn gather(out: &mut Vec<Item>, id: &'static str, fill: impl FnOnce(&mut Vec<Item
         })),
         None => crate::log(&format!("command bar: results from {id} skipped after a fault")),
     }
-}
-
-fn provider_id(ps: &[Box<dyn Provider>], id: &str) -> &'static str {
-    ps.iter().find(|p| p.id() == id).map(|p| p.id()).unwrap_or("")
 }
 
 /// A finished async job, posted as `Event::Data { kind: Kind::Search, .. }`.
@@ -406,6 +399,33 @@ pub mod tests {
         let got = collect(&mut ps, &At::default(), &q, &Cx { store: &store, opts: &opts, cfg: &Config::default(), now: 0, ready: &ready }, 8);
         assert!(got.iter().all(|i| i.provider != "settings"));
         assert!(got.iter().all(|i| !i.provider.is_empty()));
+    }
+
+    fn app_pin(name: &str) -> crate::bar::store::Pin {
+        let target = format!(r"shell:AppsFolder\{name}");
+        crate::bar::store::Pin { id: target.clone(), title: name.into(), subtitle: "App".into(), icon: crate::bar::item::Icon::sym("apps"), provider: "apps".into(), action: crate::bar::item::Action::Open(target) }
+    }
+
+    #[test]
+    fn a_pinned_result_rises_among_its_equals() {
+        let mut ps = with_apps(&["Note One", "Note Two"]);
+        let mut store = BarStore::default();
+        assert_eq!(titles(&mut ps, "note", &store)[0], "Note One");
+        store.pins.push(app_pin("Note Two"));
+        assert_eq!(titles(&mut ps, "note", &store)[0], "Note Two");
+    }
+
+    #[test]
+    fn a_pinned_home_row_keeps_the_apps_other_actions() {
+        let mut ps = with_apps(&["Alpha"]);
+        let mut store = BarStore::default();
+        store.pins.push(app_pin("Alpha"));
+        let (opts, ready) = (Opts::default(), HashMap::new());
+        let q = Query { raw: String::new(), text: String::new(), scope: None };
+        let got = collect(&mut ps, &At::default(), &q, &Cx { store: &store, opts: &opts, cfg: &Config::default(), now: 0, ready: &ready }, 8);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].mark, crate::bar::item::Mark::Pinned);
+        assert!(got[0].more.iter().any(|m| m.label == "Run as administrator"));
     }
 
     /// Fills the list the way a broad search does.

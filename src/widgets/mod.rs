@@ -17,6 +17,9 @@ pub mod controls;
 pub mod files;
 pub mod focus;
 pub mod launcher;
+pub mod limits;
+pub mod limits_icons;
+pub mod limits_styles;
 pub mod media;
 pub mod monitors;
 pub mod notes;
@@ -86,10 +89,12 @@ pub enum Kind {
     Recent,
     Stack,
     RecycleBin,
+    Update,
+    AiLimits,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 44] = [
+    pub const ALL: [Kind; 46] = [
         Kind::Start,
         Kind::Apps,
         Kind::ShowDesktop,
@@ -134,6 +139,8 @@ impl Kind {
         Kind::Recent,
         Kind::Stack,
         Kind::RecycleBin,
+        Kind::Update,
+        Kind::AiLimits,
     ];
 
     pub fn id(self) -> &'static str {
@@ -182,6 +189,8 @@ impl Kind {
             Kind::Recent => "recent",
             Kind::Stack => "stack",
             Kind::RecycleBin => "recycle_bin",
+            Kind::Update => "update",
+            Kind::AiLimits => "limits",
         }
     }
 
@@ -231,18 +240,20 @@ impl Kind {
             Kind::Recent => "Recent files",
             Kind::Stack => "Folder stack",
             Kind::RecycleBin => "Recycle Bin",
+            Kind::Update => "SuiDock update",
+            Kind::AiLimits => "AI limits",
         }
     }
 
     /// Submenu the edit menu lists the widget under.
     pub fn group(self) -> &'static str {
         match self {
-            Kind::Start | Kind::Apps | Kind::ShowDesktop | Kind::Notifications | Kind::Tray | Kind::TrayPins | Kind::VirtualDesktops | Kind::Search => "Shell",
+            Kind::Start | Kind::Apps | Kind::ShowDesktop | Kind::Notifications | Kind::Tray | Kind::TrayPins | Kind::VirtualDesktops | Kind::Search | Kind::Update => "Shell",
             Kind::Cpu | Kind::Ram | Kind::Network | Kind::Storage | Kind::Temperature => "Monitors",
             Kind::Battery | Kind::Wifi | Kind::Bluetooth | Kind::Airplane | Kind::Hotspot | Kind::Brightness | Kind::ThemeToggle | Kind::Dnd | Kind::Language | Kind::Keyboard => "Controls",
             Kind::Volume | Kind::AudioOutput | Kind::Microphone | Kind::NowPlaying => "Audio",
             Kind::Clock | Kind::WorldClock | Kind::SunTimes | Kind::Pomodoro | Kind::Timer | Kind::Stopwatch | Kind::ScreenTime | Kind::Timeline => "Time",
-            Kind::Todos | Kind::Notes | Kind::Commands | Kind::Clipboard => "Productivity",
+            Kind::Todos | Kind::Notes | Kind::Commands | Kind::Clipboard | Kind::AiLimits => "Productivity",
             Kind::Downloads | Kind::Screenshots | Kind::Recent | Kind::Stack | Kind::RecycleBin => "Files",
         }
     }
@@ -361,6 +372,12 @@ impl MenuItem {
 pub trait Widget {
     fn kind(&self) -> Kind;
 
+    /// A stand-in for the settings preview to draw in place of this widget, filled with
+    /// made-up content; None to draw the widget as it is.
+    fn preview_sample(&self, _env: &Env) -> Option<Box<dyn Widget>> {
+        None
+    }
+
     /// Called once after the dock window exists (register notifications here).
     fn attach(&mut self, _env: &Env) {}
 
@@ -433,6 +450,10 @@ pub trait Widget {
     fn frame_ms(&self, _env: &Env) -> Option<u32> {
         None
     }
+
+    /// Told whether the dock is out of sight (locked, fullscreen, tucked away), when
+    /// nothing may draw the widget: what it holds open only while seen is let go.
+    fn unseen(&mut self, _unseen: bool) {}
 
     /// The kinds on the dock this widget sits on, told after every rebuild.
     fn host_kinds(&mut self, _kinds: &[Kind]) {}
@@ -521,6 +542,8 @@ pub fn create(kind: Kind) -> Box<dyn Widget> {
         Kind::Recent => files::create(kind),
         Kind::Stack => files::create(kind),
         Kind::RecycleBin => files::create(kind),
+        Kind::Update => Box::new(system::Update),
+        Kind::AiLimits => Box::new(limits::AiLimits::default()),
     }
 }
 

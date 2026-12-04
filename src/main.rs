@@ -7,6 +7,7 @@ mod changelog;
 mod config;
 mod dock;
 mod events;
+mod limits;
 mod media;
 mod pulse_config;
 mod render;

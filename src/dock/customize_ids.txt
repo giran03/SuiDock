@@ -171,7 +171,9 @@ More(TextShadow)
 More(Tray)
 OpenBarSettings
 OverlapWindows
+PanelFrost
 PanelGlass
+PanelLive
 PinnedPrimaryOnly
 PomodoroFocus
 PomodoroLong

@@ -160,6 +160,7 @@ impl Fx {
     }
 
     /// The combined pose of `id`'s icon.
+    #[cfg(test)]
     pub fn pose(&self, id: &str, now: Instant, hop: f32) -> Pose {
         self.pose_with(id, now, hop, 0.2)
     }

@@ -267,8 +267,8 @@ impl ThumbCache {
     }
 
     fn insert(&mut self, key: ThumbKey, px: Pixels) {
-        if self.map.contains_key(&key) {
-            self.map.insert(key, px);
+        if let Some(slot) = self.map.get_mut(&key) {
+            *slot = px;
             return;
         }
         while self.order.len() >= MAX_THUMB_CACHE {

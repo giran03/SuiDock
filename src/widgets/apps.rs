@@ -219,7 +219,8 @@ fn tray_stands_for(owner: &str, exe: &str) -> bool {
 }
 
 /// Leaves out apps that are tucked away in the tray: they have a tray icon and none of
-/// their windows can be seen. Pinned apps stay (their cell is how to get the window back),
+/// their windows can be seen. A minimized window counts as seen: the app is still running
+/// on the taskbar, not tucked away. Pinned apps stay (their cell is how to get the window back),
 /// and so does an app that is flashing for attention.
 fn drop_tucked(wins: &mut Vec<WinInfo>, pins: &[Pin], flashing: &[isize], tray: &[String], unseen: impl Fn(isize) -> bool) {
     if tray.is_empty() {
@@ -414,16 +415,6 @@ fn icon_key(src: &Option<String>) -> String {
     src.as_deref().map(|s| format!("app:{}", s.to_lowercase())).unwrap_or_default()
 }
 
-/// Cell width and number of cells shown for `n` cells of natural width `base` in `max`.
-fn fit(n: usize, base: f32, max: f32) -> (f32, usize) {
-    if n == 0 || n as f32 * base <= max {
-        return (base, n);
-    }
-    let cell = (max / n as f32).max(base * 0.75);
-    let shown = (((max / cell) + 1e-3).floor() as usize).min(n);
-    (cell, shown)
-}
-
 /// Next (dir = 1) or previous (dir = -1) window of a group relative to the foreground one.
 fn cycle(wins: &[isize], fg: isize, dir: i32) -> Option<isize> {
     if wins.is_empty() {
@@ -438,8 +429,10 @@ fn cycle(wins: &[isize], fg: isize, dir: i32) -> Option<isize> {
 
 /// Peak extra scale of the icon under the pointer and the falloff width, in cells.
 const MAG_PEAK: f32 = 0.45;
+#[cfg(test)]
 const MAG_SIGMA: f32 = 1.6;
 /// Fast, critically-damped spring response and sub-pixel rest thresholds for scale factors.
+#[cfg(test)]
 const MAG_RESPONSE: f32 = 0.14;
 const MAG_REST_DELTA: f32 = 0.0015;
 const MAG_REST_SPEED: f32 = 0.02;
@@ -447,10 +440,6 @@ const MAG_REST_SPEED: f32 = 0.02;
 const PREVIEW_MS: u32 = 500;
 
 /// Largest extra scale that keeps a magnified icon inside the capsule (`bar - 6`).
-fn mag_amp(bar: f32, icon: f32) -> f32 {
-    mag_amp_scaled(bar, icon, 1.0)
-}
-
 fn mag_amp_scaled(bar: f32, icon: f32, scale: f32) -> f32 {
     ((bar - 6.0) / icon.max(1.0) - 1.0).clamp(0.0, MAG_PEAK * scale)
 }
@@ -680,28 +669,29 @@ fn cell_label(c: &Cell, fg: isize) -> String {
     }
 }
 
-/// Fits variable-width cells into `max`, scaling down or truncating if needed.
-fn fit_widths(desired: &[f32], base: f32, max: f32) -> Vec<f32> {
-    if desired.is_empty() {
-        return Vec::new();
-    }
-    let sum: f32 = desired.iter().sum();
-    if sum <= max {
-        return desired.to_vec();
-    }
+/// Widths of cells of natural width `desired` in a row of `max`: cells narrow first, down to
+/// three quarters of `base`, then idle ones are left out (width 0) from the end. A running
+/// app is never left out: when they alone do not fit, they narrow further.
+fn fit_widths(desired: &[f32], running: &[bool], base: f32, max: f32) -> Vec<f32> {
     let min_w = (base * 0.75).max(1.0);
-    let scale = (max / sum).max(0.0);
-    let mut out = Vec::with_capacity(desired.len());
-    let mut used = 0.0;
-    for &w in desired {
-        let cw = (w * scale).max(min_w).min(w);
-        if used + cw > max + 1e-3 && !out.is_empty() {
-            break;
+    let mut kept = vec![true; desired.len()];
+    loop {
+        let sum: f32 = desired.iter().zip(&kept).filter(|(_, k)| **k).map(|(w, _)| w).sum();
+        let scale = if sum > max { (max / sum).max(0.0) } else { 1.0 };
+        let mut out: Vec<f32> = desired.iter().zip(&kept).map(|(&w, &k)| if k { (w * scale).max(min_w).min(w) } else { 0.0 }).collect();
+        let total: f32 = out.iter().sum();
+        if total <= max + 1e-3 {
+            return out;
         }
-        used += cw;
-        out.push(cw);
+        match (0..out.len()).rev().find(|&i| kept[i] && !running[i]) {
+            Some(i) => kept[i] = false,
+            None => {
+                let squeeze = max.max(0.0) / total;
+                out.iter_mut().for_each(|w| *w *= squeeze);
+                return out;
+            }
+        }
     }
-    out
 }
 
 #[derive(Default)]
@@ -846,7 +836,12 @@ impl Apps {
         }
         st.tray = tray_owners();
         let pins: &[Pin] = if !env.primary && env.cfg.pinned_primary_only { &[] } else { &env.cfg.pins };
-        drop_tucked(&mut snap.wins, pins, &snap.flashing, &st.tray, out_of_sight);
+        // A window that is minimizing or being restored is on the taskbar, however small or
+        // far off screen it is for the moment.
+        let minimized: HashSet<isize> = snap.wins.iter().filter(|w| w.minimized).map(|w| w.hwnd).collect();
+        // Nor is the window in front ever tucked away.
+        let fg = snap.fg;
+        drop_tucked(&mut snap.wins, pins, &snap.flashing, &st.tray, |id| id != fg && !minimized.contains(&id) && out_of_sight(id));
         let mut cells = build_cells_with(pins, &snap.wins, snap.fg, &snap.flashing, opts.group_windows);
         if let Some(active_id) = cells.iter().find(|c| c.active).map(|c| c.id.clone()) {
             if active_id != st.last_active_id {
@@ -893,15 +888,11 @@ impl Apps {
             return Vec::new();
         }
         let opts = env.cfg.opt::<Opts>(Kind::Apps.id());
-        if opts.labels == LabelMode::Never {
-            let (cell, shown) = fit(n, base, max);
-            return vec![cell; shown];
-        }
         let desired: Vec<f32> = st
             .cells
             .iter()
             .map(|c| {
-                if show_label(c, opts.labels) {
+                if opts.labels != LabelMode::Never && show_label(c, opts.labels) {
                     let lbl = cell_label(c, st.fg);
                     let lw = env.measure(&lbl, Font::Text, 12.0, if c.active { 600 } else { 500 }).min(MAX_LABEL_W);
                     base + lw + 6.0
@@ -910,7 +901,8 @@ impl Apps {
                 }
             })
             .collect();
-        fit_widths(&desired, base, max)
+        let running: Vec<bool> = st.cells.iter().map(Cell::running).collect();
+        fit_widths(&desired, &running, base, max)
     }
 
     /// Cell widths: the last `width` result if valid for `n`, else a fresh fit.
@@ -1089,7 +1081,8 @@ impl Widget for Apps {
             return widths.iter().sum();
         }
         mag.step();
-        (0..shown).map(|i| widths[i] * mag.scale(i)).sum()
+        // Never more than the room: the layout hides a widget that asks for more.
+        (0..shown).map(|i| widths[i] * mag.scale(i)).sum::<f32>().min(max)
     }
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
@@ -1299,6 +1292,11 @@ impl Widget for Apps {
             let k = mag.scale(i);
             let cr = Rect::new(x, r.y, cw * k, r.h);
             x += cr.w;
+            if cw <= 0.0 {
+                // Left out for lack of room; `placed` stays in step with the cells.
+                placed.push((cr.x, cr.cy(), 0.0));
+                continue;
+            }
             if active_drag.as_ref().is_some_and(|d| d.id == c.id) {
                 placed.push((cr.cx(), cr.cy() - 2.0, (env.icon * k).min(cr.w - 6.0).min(cap).max(12.0)));
                 cv.fill_rrect(cr.inset(2.0, 4.0), theme::RADIUS_MD, t.surface2.a(0.3));
@@ -1800,12 +1798,24 @@ mod tests {
 
     #[test]
     fn sizing() {
-        assert_eq!(fit(3, 40.0, 200.0), (40.0, 3));
-        assert_eq!(fit(0, 40.0, 10.0), (40.0, 0));
-        let (c, n) = fit(10, 40.0, 350.0);
-        assert!((c - 35.0).abs() < 1e-4 && n == 10);
-        let (c, n) = fit(10, 40.0, 150.0);
-        assert!((c - 30.0).abs() < 1e-4 && n == 5);
+        let idle = |n: usize, max: f32| fit_widths(&vec![40.0; n], &vec![false; n], 40.0, max);
+        assert_eq!(idle(3, 200.0), vec![40.0; 3]);
+        assert!(idle(0, 10.0).is_empty());
+        assert!(idle(10, 350.0).iter().all(|w| (w - 35.0).abs() < 1e-4));
+        let w = idle(10, 150.0);
+        assert!(w[..5].iter().all(|w| (w - 30.0).abs() < 1e-4) && w[5..].iter().all(|w| *w == 0.0));
+    }
+
+    #[test]
+    fn running_apps_are_never_left_out_for_lack_of_room() {
+        // Idle cells make way for the running one at the end.
+        let mut running = [false; 10];
+        running[9] = true;
+        let w = fit_widths(&[40.0; 10], &running, 40.0, 150.0);
+        assert!(w[9] > 0.0 && w.iter().filter(|w| **w > 0.0).count() == 5);
+        // Running apps alone overflow: all stay, narrower.
+        let w = fit_widths(&[40.0; 10], &[true; 10], 40.0, 150.0);
+        assert!(w.iter().all(|w| (w - 15.0).abs() < 1e-4));
     }
 
     #[test]
@@ -1821,9 +1831,9 @@ mod tests {
 
     #[test]
     fn magnify_curve() {
-        assert!((mag_amp(48.0, 24.0) - 0.45).abs() < 1e-6);
-        assert!((mag_amp(36.0, 26.0) - (30.0 / 26.0 - 1.0)).abs() < 1e-6);
-        assert_eq!(mag_amp(30.0, 26.0), 0.0);
+        assert!((mag_amp_scaled(48.0, 24.0, 1.0) - 0.45).abs() < 1e-6);
+        assert!((mag_amp_scaled(36.0, 26.0, 1.0) - (30.0 / 26.0 - 1.0)).abs() < 1e-6);
+        assert_eq!(mag_amp_scaled(30.0, 26.0, 1.0), 0.0);
         assert!((mag_target(2, 2.5, 0.45, MAG_SIGMA) - 1.45).abs() < 1e-6);
         assert!(mag_target(1, 2.5, 0.45, MAG_SIGMA) < 1.45 && mag_target(1, 2.5, 0.45, MAG_SIGMA) > mag_target(0, 2.5, 0.45, MAG_SIGMA));
         assert!(mag_target(9, 2.5, 0.45, MAG_SIGMA) < 1.001);

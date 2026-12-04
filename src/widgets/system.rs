@@ -219,6 +219,39 @@ impl Widget for Notifications {
     }
 }
 
+/// Announces a new SuiDock version. Placed on the dock by itself when one is detected
+/// (`Config::place_update_widget`) and taken off once it is installed.
+pub struct Update;
+
+impl Widget for Update {
+    fn kind(&self) -> Kind {
+        Kind::Update
+    }
+    fn width(&self, env: &Env, _max: f32) -> f32 {
+        icon_cell(env)
+    }
+    fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
+        let waiting = env.cfg.waiting_update().is_some();
+        cv.icon("download", r.cx(), r.cy(), env.icon, if waiting { env.t.accent } else { env.t.text3 }, false);
+        if waiting {
+            let d = 7.0;
+            cv.fill_rrect(Rect::new(r.cx() + env.icon * 0.5 - d * 0.5, r.cy() - env.icon * 0.5 - d * 0.5, d, d), d * 0.5, env.t.danger);
+        }
+    }
+    fn click(&mut self, _at: Pt, _r: Rect, btn: Btn, _mods: Mods, _env: &Env) -> bool {
+        if btn == Btn::Left {
+            app::defer(|| crate::dock::customize::open(crate::dock::customize::Tab::Updates));
+        }
+        false
+    }
+    fn tooltip(&self, _at: Pt, _r: Rect, env: &Env) -> Option<String> {
+        Some(match env.cfg.waiting_update() {
+            Some(v) => format!("SuiDock {v} is available"),
+            None => "No new SuiDock update".into(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

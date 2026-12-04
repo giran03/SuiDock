@@ -16,7 +16,6 @@ use crate::render::{Canvas, Pt, Rect};
 use crate::sensors::display::{self, DisplaySnap, MonInfo};
 use crate::widgets::{icon_cell, ui, Btn, Env, Kind, MenuItem, Mods, Note, Widget};
 
-const STEP: i32 = 5;
 const DEFAULT_PCT: u8 = 50;
 /// How long a slider's pre-edit initial value is kept for quick reset before expiring.
 const INITIAL_TTL: Duration = Duration::from_secs(5 * 60);
@@ -40,13 +39,8 @@ impl Default for Opts {
 
 type Shared = Rc<RefCell<Vec<MonInfo>>>;
 
-/// Percent after a wheel movement of `notches` (one step per call direction), clamped.
-pub fn stepped(pct: u8, notches: f32) -> u8 {
-    let dir = if notches > 0.0 { 1 } else if notches < 0.0 { -1 } else { 0 };
-    (pct as i32 + dir * STEP).clamp(0, 100) as u8
-}
-
-/// Percent after a wheel movement of `notches` using a custom step (1..=20), clamped.
+/// Percent after a wheel movement of `notches` (one step per call direction) of `step`
+/// percent (1..=20), clamped.
 pub fn stepped_by(pct: u8, notches: f32, step: u32) -> u8 {
     let dir = if notches > 0.0 { 1 } else if notches < 0.0 { -1 } else { 0 };
     (pct as i32 + dir * step.clamp(1, 20) as i32).clamp(0, 100) as u8
@@ -482,11 +476,11 @@ mod tests {
 
     #[test]
     fn wheel_steps_by_five_and_clamps() {
-        assert_eq!(stepped(50, 1.0), 55);
-        assert_eq!(stepped(50, -3.0), 45);
-        assert_eq!(stepped(98, 1.0), 100);
-        assert_eq!(stepped(2, -1.0), 0);
-        assert_eq!(stepped(40, 0.0), 40);
+        assert_eq!(stepped_by(50, 1.0, 5), 55);
+        assert_eq!(stepped_by(50, -3.0, 5), 45);
+        assert_eq!(stepped_by(98, 1.0, 5), 100);
+        assert_eq!(stepped_by(2, -1.0, 5), 0);
+        assert_eq!(stepped_by(40, 0.0, 5), 40);
         assert_eq!(stepped_by(50, 1.0, 4), 54);
         assert_eq!(stepped_by(50, -1.0, 10), 40);
     }

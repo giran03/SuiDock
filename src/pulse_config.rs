@@ -27,7 +27,7 @@ macro_rules! choices {
 
 choices!(
     /// Where the pulse takes its colour from. The first value is the default.
-    ColorSource { Accent => "Dock accent", System => "Windows", Cover => "Cover art", ActiveApp => "Active app", Custom => "Custom", Drift => "Drift" }
+    ColorSource { Accent => "Dock accent", System => "Windows", Cover => "Cover art", ActiveApp => "Active app", Custom => "Custom", Drift => "Drift", Cycle => "Cover cycle" }
 );
 choices!(Blend { Solid => "Solid", Gradient => "Gradient", TwoTone => "Two-tone" });
 choices!(
@@ -36,6 +36,7 @@ choices!(
 );
 choices!(LineColor { Pale => "Pale tint", White => "White", Band => "Same as glow" });
 choices!(EmberShape { Dots => "Dots", Stars => "Stars", Diamonds => "Diamonds", Sparks => "Sparks" });
+choices!(EmberMotion { Twinkle => "Twinkle", Rise => "Rise", Drift => "Drift" });
 choices!(EmberSpread { Rim => "Rim", Scatter => "Scatter", Both => "Both" });
 choices!(BarStyle { Gradient => "Gradient", Segmented => "LED", Pills => "Pills", Peaks => "Peaks" });
 choices!(BarAnchor { Far => "Outer", Near => "Inner", Center => "Center" });
@@ -144,16 +145,18 @@ pub struct PulseLook {
     pub bar_anchor: BarAnchor,
     pub ember_shape: EmberShape,
     pub ember_spread: EmberSpread,
+    /// Twinkle pulses with the sound and slowly moves stars on; Rise and Drift travel.
+    pub ember_motion: EmberMotion,
     /// Ember particle density multiplier (0.4..=2.5).
     pub ember_density: f32,
     /// Adds a soft starlight halo and gentle twinkle to Ember particles.
     pub ember_starlight: bool,
-    /// Seed controlling Ember scatter layout and twinkle phases (1..=99).
-    pub ember_seed: f32,
     /// Particle size multiplier (0.5..=2.0).
     pub ember_size: f32,
     /// Twinkle speed multiplier (0.5..=2.5).
     pub ember_speed: f32,
+    /// White-hot flash on strong beats, 0 (off) ..1.
+    pub beat_flash: f32,
 }
 
 impl Default for PulseLook {
@@ -189,11 +192,12 @@ impl Default for PulseLook {
             bar_anchor: BarAnchor::Far,
             ember_shape: EmberShape::Dots,
             ember_spread: EmberSpread::Rim,
+            ember_motion: EmberMotion::Twinkle,
             ember_density: 1.0,
             ember_starlight: false,
-            ember_seed: 1.0,
             ember_size: 1.0,
             ember_speed: 1.0,
+            beat_flash: 0.0,
         }
     }
 }
@@ -219,9 +223,9 @@ pub enum Knob {
     Quiet,
     BarsSpacing,
     EmberDensity,
-    EmberSeed,
     EmberSize,
     EmberSpeed,
+    BeatFlash,
 }
 
 impl Knob {
@@ -243,9 +247,9 @@ impl Knob {
         Knob::Quiet,
         Knob::BarsSpacing,
         Knob::EmberDensity,
-        Knob::EmberSeed,
         Knob::EmberSize,
         Knob::EmberSpeed,
+        Knob::BeatFlash,
     ];
 
     pub fn range(self) -> (f32, f32) {
@@ -258,10 +262,9 @@ impl Knob {
             Knob::Punch => (1.0, 5.0),
             Knob::BarsSpacing => (6.0, 28.0),
             Knob::EmberDensity => (0.4, 2.5),
-            Knob::EmberSeed => (1.0, 99.0),
             Knob::EmberSize => (0.5, 2.0),
             Knob::EmberSpeed => (0.5, 2.5),
-            Knob::BandDepth | Knob::Softness | Knob::Smooth | Knob::Sensitivity | Knob::Fall | Knob::Rise => (0.0, 1.0),
+            Knob::BandDepth | Knob::Softness | Knob::Smooth | Knob::Sensitivity | Knob::Fall | Knob::Rise | Knob::BeatFlash => (0.0, 1.0),
         }
     }
 
@@ -284,9 +287,9 @@ impl Knob {
             Knob::Quiet => &mut look.quiet,
             Knob::BarsSpacing => &mut look.bars_spacing,
             Knob::EmberDensity => &mut look.ember_density,
-            Knob::EmberSeed => &mut look.ember_seed,
             Knob::EmberSize => &mut look.ember_size,
             Knob::EmberSpeed => &mut look.ember_speed,
+            Knob::BeatFlash => &mut look.beat_flash,
         }
     }
 
@@ -315,7 +318,7 @@ impl PulseLook {
 
 /// The music pulse's settings. Whether it is on at all is `Effects::music_pulse`, and the
 /// output it listens to is `Config::pulse_output`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PulseSettings {
     pub look: PulseLook,
@@ -326,6 +329,24 @@ pub struct PulseSettings {
     pub in_focus: FocusRule,
     /// Chosen only by its own control: it decides whether played audio is captured.
     pub reaction: Reaction,
+    /// While a song plays, every style takes its colours from the cover art, whatever the
+    /// colour source says. Like the glass gradient's "colors from the playing song".
+    pub song_colors: bool,
+}
+
+impl Default for PulseSettings {
+    fn default() -> Self {
+        PulseSettings {
+            look: Default::default(),
+            monitors: Default::default(),
+            capsules: Default::default(),
+            react_to: Default::default(),
+            on_battery: Default::default(),
+            in_focus: Default::default(),
+            reaction: Default::default(),
+            song_colors: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -446,11 +467,13 @@ pub enum Builtin {
     Orbit,
     Aurora,
     Starlight,
+    Embers,
+    Fireflies,
     Split,
 }
 
 impl Builtin {
-    pub const ALL: [Builtin; 15] = [
+    pub const ALL: [Builtin; 17] = [
         Builtin::Classic,
         Builtin::Album,
         Builtin::Aura,
@@ -465,6 +488,8 @@ impl Builtin {
         Builtin::Orbit,
         Builtin::Aurora,
         Builtin::Starlight,
+        Builtin::Embers,
+        Builtin::Fireflies,
         Builtin::Split,
     ];
 
@@ -484,6 +509,8 @@ impl Builtin {
             Builtin::Orbit => "Orbit",
             Builtin::Aurora => "Aurora",
             Builtin::Starlight => "Starlight",
+            Builtin::Embers => "Embers",
+            Builtin::Fireflies => "Fireflies",
             Builtin::Split => "Split",
         }
     }
@@ -504,6 +531,8 @@ impl Builtin {
             Builtin::Orbit => "Twin glowing comets circling the capsules",
             Builtin::Aurora => "Drifting northern-lights wash over the glass",
             Builtin::Starlight => "Twinkling stars scattered across the dock",
+            Builtin::Embers => "Glowing sparks lifting off the dock, cooling as they fade",
+            Builtin::Fireflies => "Soft lights drifting lazily in the cover's colors",
             Builtin::Split => "Mirrored stereo beams expanding from the center",
         }
     }
@@ -563,7 +592,7 @@ impl Builtin {
                 smoothness: Smoothness::Balanced,
                 ..base
             },
-            Builtin::Beat => PulseLook { wash: 0.32, punch: 5.0, fall: 0.9, quiet: 0.1, ..base },
+            Builtin::Beat => PulseLook { wash: 0.32, punch: 5.0, fall: 0.9, quiet: 0.1, beat_flash: 0.6, ..base },
             Builtin::Stereo => PulseLook { stereo: true, ..base },
             Builtin::Horizon => PulseLook {
                 style: PulseStyle::Horizon,
@@ -592,6 +621,7 @@ impl Builtin {
                 punch: 4.6,
                 fall: 0.85,
                 quiet: 0.1,
+                beat_flash: 0.45,
                 ..base
             },
             Builtin::Spectrum => PulseLook {
@@ -642,6 +672,37 @@ impl Builtin {
                 glow_width: 6.0,
                 line_width: 0.0,
                 wash: 0.08,
+                ..base
+            },
+            Builtin::Embers => PulseLook {
+                style: PulseStyle::Ember,
+                ember_motion: EmberMotion::Rise,
+                ember_shape: EmberShape::Sparks,
+                ember_spread: EmberSpread::Both,
+                ember_density: 1.5,
+                ember_speed: 1.0,
+                color: ColorSource::Custom,
+                custom: ["#ff9a2e".into(), "#ff3b1f".into()],
+                blend: Blend::Gradient,
+                glow_width: 5.0,
+                line_width: 0.0,
+                wash: 0.1,
+                ..base
+            },
+            Builtin::Fireflies => PulseLook {
+                style: PulseStyle::Ember,
+                ember_motion: EmberMotion::Drift,
+                ember_shape: EmberShape::Dots,
+                ember_spread: EmberSpread::Scatter,
+                ember_starlight: true,
+                ember_density: 0.8,
+                ember_size: 1.2,
+                ember_speed: 0.7,
+                color: ColorSource::Cover,
+                blend: Blend::Gradient,
+                glow_width: 5.0,
+                line_width: 0.0,
+                wash: 0.06,
                 ..base
             },
             Builtin::Split => PulseLook {

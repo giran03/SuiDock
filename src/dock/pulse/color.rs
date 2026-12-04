@@ -17,6 +17,10 @@ const FADE_SECS: f32 = 0.6;
 const DRIFT_SECS: f32 = 40.0;
 /// A drift moves on in steps of this many degrees, so it redraws a few times a second.
 const DRIFT_STEP: f32 = 3.0;
+/// Seconds for `Cycle` to sway from the cover's first colour to its second and back.
+const CYCLE_SECS: f32 = 14.0;
+/// `Cycle` moves in steps of this share of the way between the two colours.
+const CYCLE_STEP: f32 = 0.05;
 
 /// What is playing, as far as the colours care.
 #[derive(Default)]
@@ -131,6 +135,8 @@ pub struct Sources {
     pub system: Option<C>,
     /// The colour of the app in front.
     pub app: Option<C>,
+    /// Cover art overrides the look's own colour source while a song plays.
+    pub song: bool,
 }
 
 /// A single colour and the lighter one that goes with it.
@@ -150,6 +156,11 @@ fn drift(accent: C, secs: f32) -> [C; 2] {
 /// `played` is how long sound has played, in seconds.
 pub fn resolve(look: &PulseLook, sources: Sources, now_playing: &NowPlaying, played: f32, now: Instant) -> [C; 2] {
     let accent = pair(sources.accent);
+    if sources.song {
+        if let Some(cover) = now_playing.cover(CoverMode::Vivid, now).or_else(|| now_playing.cover(CoverMode::Soft, now)) {
+            return cover;
+        }
+    }
     match look.color {
         ColorSource::Accent => accent,
         ColorSource::System => sources.system.map_or(accent, pair),
@@ -161,7 +172,19 @@ pub fn resolve(look: &PulseLook, sources: Sources, now_playing: &NowPlaying, pla
             [first, theme::parse_hex(b).unwrap_or_else(|| pale(first, 0.4))]
         }
         ColorSource::Drift => drift(sources.accent, played),
+        ColorSource::Cycle => {
+            let cover = now_playing.cover(CoverMode::Vivid, now).or_else(|| now_playing.cover(CoverMode::Soft, now));
+            cover.map_or(accent, |[a, b]| cycle([a, b], played))
+        }
     }
+}
+
+/// The cover's two colours trading places: `played` seconds in, a smooth sway over
+/// `CYCLE_SECS`, in steps so it redraws only when the colour has visibly moved.
+fn cycle([a, b]: [C; 2], played: f32) -> [C; 2] {
+    let w = 0.5 - 0.5 * (std::f32::consts::TAU * played / CYCLE_SECS).cos();
+    let w = (w / CYCLE_STEP).round() * CYCLE_STEP;
+    [mix(a, b, w), mix(b, a, w)]
 }
 
 fn mix(a: C, b: C, t: f32) -> C {
@@ -264,7 +287,7 @@ mod tests {
     #[test]
     fn a_source_with_nothing_falls_back_to_the_accent() {
         let accent = C::rgb(0x1a6ad3);
-        let sources = Sources { accent, system: None, app: None };
+        let sources = Sources { accent, system: None, app: None, song: false };
         let now = Instant::now();
         for color in [ColorSource::Accent, ColorSource::System, ColorSource::Cover, ColorSource::ActiveApp] {
             let look = PulseLook { color, ..Default::default() };
@@ -272,6 +295,22 @@ mod tests {
         }
         let look = PulseLook { color: ColorSource::Custom, custom: ["#ff0000".into(), "#0000ff".into()], ..Default::default() };
         assert_eq!(resolve(&look, sources, &NowPlaying::default(), 0.0, now), [C::rgb(0xff0000), C::rgb(0x0000ff)]);
+    }
+
+    #[test]
+    fn song_colors_override_any_source_only_while_a_cover_plays() {
+        let t0 = Instant::now();
+        let accent = C::rgb(0x1a6ad3);
+        let sources = Sources { accent, system: None, app: None, song: true };
+        let look = PulseLook { color: ColorSource::Custom, custom: ["#00ff00".into(), "#00ff00".into()], ..Default::default() };
+        let mut n = NowPlaying::default();
+        // Nothing plays: the look's own source stands.
+        assert_eq!(resolve(&look, sources, &n, 0.0, t0)[0], C::rgb(0x00ff00));
+        n.note(&song("a", true), t0);
+        n.note(&art("a", 0xff0000), t0);
+        assert_eq!(resolve(&look, sources, &n, 0.0, t0)[0], C::rgb(0xff0000));
+        // Off: the cover is ignored.
+        assert_eq!(resolve(&look, Sources { song: false, ..sources }, &n, 0.0, t0)[0], C::rgb(0x00ff00));
     }
 
     #[test]
@@ -285,6 +324,41 @@ mod tests {
         let accent = C::rgb(0x1a6ad3);
         assert_eq!(drift(accent, 0.0), drift(accent, 0.2));
         assert_ne!(drift(accent, 0.0), drift(accent, 10.0));
+    }
+
+    fn red_blue_cover() -> NowPlaying {
+        let t0 = Instant::now();
+        let mut n = NowPlaying::default();
+        n.note(&song("a", true), t0);
+        let key = MediaInfo { title: "a".into(), ..Default::default() }.track_key();
+        let pair = Some([C::rgb(0xff0000), C::rgb(0x0000ff)]);
+        n.note(&Event::Artwork { key, art: None, colors: CoverColors { vivid: pair, soft: None } }, t0);
+        n
+    }
+
+    #[test]
+    fn a_cover_cycle_sways_between_the_two_colours_in_steps() {
+        let accent = C::rgb(0x1a6ad3);
+        let sources = Sources { accent, system: None, app: None, song: false };
+        let look = PulseLook { color: ColorSource::Cycle, ..Default::default() };
+        let now = Instant::now();
+        // Nothing playing: the accent pair, as for Cover.
+        assert_eq!(resolve(&look, sources, &NowPlaying::default(), 3.0, now), pair(accent));
+        let n = red_blue_cover();
+        let at = |played: f32| resolve(&look, sources, &n, played, now);
+        let (red, blue) = (C::rgb(0xff0000), C::rgb(0x0000ff));
+        assert_eq!(at(0.0), [red, blue]);
+        let half = at(7.0);
+        assert!((half[0].r - blue.r).abs() < 0.01 && (half[0].b - blue.b).abs() < 0.01, "{half:?}");
+        assert!((half[1].r - red.r).abs() < 0.01 && (half[1].b - red.b).abs() < 0.01, "{half:?}");
+        assert_eq!(at(14.0), [red, blue]);
+        assert_eq!(at(0.0), at(0.1));
+        assert_ne!(at(0.0), at(3.0));
+        let mut changes = 0;
+        for i in 1..=1400 {
+            changes += usize::from(at(i as f32 * 0.01) != at((i - 1) as f32 * 0.01));
+        }
+        assert!((30..=45).contains(&changes), "{changes}");
     }
 
     #[test]

@@ -15,7 +15,7 @@ pub enum Block {
 pub fn parse(md: &str) -> Vec<Block> {
     md.lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !(l.starts_with("# ") || *l == "#"))
+        .filter(|l| !(l.is_empty() || l.starts_with("# ") || *l == "#"))
         .map(|l| {
             if let Some(h) = l.strip_prefix("### ").or_else(|| l.strip_prefix("## ")) {
                 Block::Heading(plain(h))

@@ -145,6 +145,7 @@ impl Page {
             accent: env.t.accent,
             system: (set.look.color == ColorSource::System).then(crate::sys::system_accent).flatten(),
             app: None,
+            song: set.song_colors,
         };
         let played = self.engine.played();
         let colors = color::with_now(|n| color::resolve(&set.look, sources, n, played, now));
@@ -177,7 +178,7 @@ pub(super) fn is_pulse(id: Id) -> bool {
     matches!(
         id,
         PulseOn | PulseOpen | PulseBackdrop | PulseDemo | PulseFine | PulsePreset | PulseColor | PulseGradientPreset | PickerSv(_) | PickerHue(_) | PulseBlend | PulseCoverMode | PulseLine
-            | PulseStyle | PulseBarsEven | PulseBarStyle | PulseBarAnchor | PulseEmberShape | PulseEmberSpread | PulseEmberStarlight | PulseEmberShuffle | PulseDirection | PulseStereo | PulseSmooth | PulseKnob(_) | PulseHsv(..) | PulseSwatch(_)
+            | PulseStyle | PulseBarsEven | PulseBarStyle | PulseBarAnchor | PulseEmberShape | PulseEmberSpread | PulseEmberMotion | PulseSongColors | PulseEmberStarlight | PulseDirection | PulseStereo | PulseSmooth | PulseKnob(_) | PulseHsv(..) | PulseSwatch(_)
             | PulseMonitors | PulseCapsules | PulseReact | PulseBattery | PulseFocus | PulseReaction | PulseMine | PulseSave
             | PulseUpdate | PulseDelete | PulseRename | PulseCopy | PulsePaste
     )
@@ -189,7 +190,7 @@ fn knob_slider(knob: Knob) -> Range {
     let (step, decimals, percent) = match knob {
         Knob::GlowWidth => (0.5, 1, false),
         Knob::LineWidth | Knob::RimWidth | Knob::Punch | Knob::EmberDensity | Knob::EmberSize | Knob::EmberSpeed => (0.1, 1, false),
-        Knob::Tip | Knob::BarsSpacing | Knob::EmberSeed => (1.0, 0, false),
+        Knob::Tip | Knob::BarsSpacing => (1.0, 0, false),
         _ => (0.01, 0, true),
     };
     Range { min, max, step, decimals, percent }
@@ -409,9 +410,11 @@ pub(super) fn rows(b: &mut Builder, page: &Page, picker: Option<ColorTarget>, pi
     b.end();
 
     section(b, "Color");
+    b.row(ROW_H, "Colors from the playing song", Some("Every style takes the cover art's colors while music plays, then goes back to the source below"), Ctl::Toggle(set.song_colors), Some(Id::PulseSongColors));
     chips(b, env, "Color from", None, named(ColorSource::LABELS), Some(look.color.index()), Id::PulseColor);
     match look.color {
         ColorSource::Cover => seg(b, "Cover colors", Some("Soft matches SuiNotch. Your accent is used while nothing plays"), CoverMode::LABELS, look.cover_mode.index(), Id::PulseCoverMode),
+        ColorSource::Cycle => b.row(ROW_H, "Cover cycle", Some("Sways between the cover's two colors. Your accent is used while nothing plays"), Ctl::Detail(String::new()), None),
         ColorSource::ActiveApp => b.row(ROW_H, "Active app", Some("The docks take the app's color. The preview shows your accent"), Ctl::Detail(String::new()), None),
         ColorSource::Custom => {
             let grad_sel = GRADIENT_PRESETS.iter().position(|&(_, a, b)| {
@@ -478,11 +481,10 @@ pub(super) fn rows(b: &mut Builder, page: &Page, picker: Option<ColorTarget>, pi
         section(b, "Ember options");
         seg(b, "Ember shape", None, EmberShape::LABELS, look.ember_shape.index(), Id::PulseEmberShape);
         seg(b, "Placement", Some("Rim follows the edge; Scatter fills the capsule"), EmberSpread::LABELS, look.ember_spread.index(), Id::PulseEmberSpread);
+        seg(b, "Motion", Some("Twinkle pulses in place. Rise lifts sparks that cool and fade. Drift wanders lazily"), EmberMotion::LABELS, look.ember_motion.index(), Id::PulseEmberMotion);
         knob(b, cfg, "Ember density", Some("How many particles appear"), Knob::EmberDensity);
         knob(b, cfg, "Particle size", None, Knob::EmberSize);
-        knob(b, cfg, "Twinkle speed", None, Knob::EmberSpeed);
-        knob(b, cfg, "Pattern seed", Some("Changes scatter layout and twinkle phase"), Knob::EmberSeed);
-        b.row(ROW_H, "Randomize seed", Some("Pick a new scatter layout"), Ctl::Button { label: "Shuffle", icon: "swap_horiz", danger: false }, Some(Id::PulseEmberShuffle));
+        knob(b, cfg, "Motion speed", Some("How fast embers twinkle, rise and drift. Embers keep moving to new spots across the whole area"), Knob::EmberSpeed);
         b.row(ROW_H, "Starlight glow", Some("Adds a soft halo around each particle"), Ctl::Toggle(look.ember_starlight), Some(Id::PulseEmberStarlight));
         b.end();
         section(b, "Global look");
@@ -491,6 +493,7 @@ pub(super) fn rows(b: &mut Builder, page: &Page, picker: Option<ColorTarget>, pi
     knob(b, cfg, "Blur", Some("Softens the inner edge of the glow"), Knob::Softness);
     knob(b, cfg, "Edge blending", Some("Melts the colors together. 0% keeps crisp lines"), Knob::Smooth);
     knob(b, cfg, "Glow width", Some("0 hides the inner glow"), Knob::GlowWidth);
+    knob(b, cfg, "Beat flash", Some("A white-hot flash on strong beats. 0 turns it off"), Knob::BeatFlash);
     if fine {
         knob(b, cfg, "Line thickness", Some("0 hides the bright line"), Knob::LineWidth);
         knob(b, cfg, "Outer rim", None, Knob::RimWidth);
@@ -604,6 +607,7 @@ pub(super) fn choose(page: &mut Page, id: Id, i: usize, cfg: &Config) {
                 Id::PulseBarAnchor => set.look.bar_anchor = nth(BarAnchor::ALL, i),
                 Id::PulseEmberShape => set.look.ember_shape = nth(EmberShape::ALL, i),
                 Id::PulseEmberSpread => set.look.ember_spread = nth(EmberSpread::ALL, i),
+                Id::PulseEmberMotion => set.look.ember_motion = nth(EmberMotion::ALL, i),
                 Id::PulseDirection => set.look.direction = nth(Direction::ALL, i),
                 Id::PulseSmooth => set.look.smoothness = nth(Smoothness::ALL, i),
                 Id::PulseMonitors => set.monitors = nth(Monitors::ALL, i),
@@ -637,6 +641,7 @@ pub(super) fn toggle(page: &mut Page, id: Id) {
         }
         Id::PulseStereo => app::update_config(|c| c.pulse.look.stereo = !c.pulse.look.stereo),
         Id::PulseBarsEven => app::update_config(|c| c.pulse.look.bars_even = !c.pulse.look.bars_even),
+        Id::PulseSongColors => app::update_config(|c| c.pulse.song_colors = !c.pulse.song_colors),
         Id::PulseEmberStarlight => app::update_config(|c| c.pulse.look.ember_starlight = !c.pulse.look.ember_starlight),
         Id::PulseOn => app::update_config(|c| c.effects.music_pulse = !c.effects.music_pulse),
         _ => {}
@@ -718,17 +723,6 @@ pub(super) fn press_button(page: &mut Page, id: Id, cfg: &Config) {
             }
             Err(why) => page.message = Some(why),
         },
-        Id::PulseEmberShuffle => app::update_config(|c| {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos())
-                .unwrap_or(17);
-            let mut next = ((nanos % 99) + 1) as f32;
-            if (next - c.pulse.look.ember_seed).abs() < 0.5 {
-                next = (next % 99.0) + 1.0;
-            }
-            c.pulse.look.ember_seed = next;
-        }),
         _ => {}
     }
 }

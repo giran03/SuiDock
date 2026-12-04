@@ -19,6 +19,11 @@ static MANAGER: OnceLock<Manager> = OnceLock::new();
 static SUBSCRIBED: Mutex<Option<(Session, [i64; 3])>> = Mutex::new(None);
 static LAST_ART_KEY: Mutex<u64> = Mutex::new(0);
 const ART_MAX_PX: u32 = 128;
+/// A player's word for a title or the like is cut here: it is laid out every frame.
+const TEXT_MAX: usize = 300;
+const GENRES_MAX: u32 = 8;
+/// No cover art needs more; the size is whatever the player says.
+const ART_MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// Timeline updates within this much of where playback should be are not worth a redraw.
 const POSITION_SLACK_MS: u64 = 1500;
 
@@ -250,6 +255,13 @@ fn filetime_now() -> i64 {
     ((ft.dwHighDateTime as i64) << 32) | ft.dwLowDateTime as i64
 }
 
+fn clip(mut text: String) -> String {
+    if let Some((end, _)) = text.char_indices().nth(TEXT_MAX) {
+        text.truncate(end);
+    }
+    text
+}
+
 fn track(session: &Session, reload: bool) -> Result<Track> {
     let mut cached = TRACK.lock().unwrap_or_else(|e| e.into_inner());
     if let (false, Some(t)) = (reload, cached.as_ref()) {
@@ -257,14 +269,14 @@ fn track(session: &Session, reload: bool) -> Result<Track> {
     }
     let props = session.TryGetMediaPropertiesAsync()?.get()?;
     let t = Track {
-        title: props.Title()?.to_string(),
-        artist: props.Artist()?.to_string(),
-        album: props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default(),
-        album_artist: props.AlbumArtist().map(|s| s.to_string()).unwrap_or_default(),
+        title: clip(props.Title()?.to_string()),
+        artist: clip(props.Artist()?.to_string()),
+        album: props.AlbumTitle().map(|s| clip(s.to_string())).unwrap_or_default(),
+        album_artist: props.AlbumArtist().map(|s| clip(s.to_string())).unwrap_or_default(),
         track_number: props.TrackNumber().unwrap_or(0).max(0) as u32,
         track_count: props.AlbumTrackCount().unwrap_or(0).max(0) as u32,
-        genres: props.Genres().map(|g| (0..g.Size().unwrap_or(0)).filter_map(|i| g.GetAt(i).ok()).map(|s| s.to_string()).collect()).unwrap_or_default(),
-        subtitle: props.Subtitle().map(|s| s.to_string()).unwrap_or_default(),
+        genres: props.Genres().map(|g| (0..g.Size().unwrap_or(0).min(GENRES_MAX)).filter_map(|i| g.GetAt(i).ok()).map(|s| clip(s.to_string())).collect()).unwrap_or_default(),
+        subtitle: props.Subtitle().map(|s| clip(s.to_string())).unwrap_or_default(),
         app_id: session.SourceAppUserModelId().map(|s| s.to_string()).unwrap_or_default(),
     };
     *cached = Some(t.clone());
@@ -282,7 +294,7 @@ fn snapshot(session: &Session, reload: bool) -> Result<MediaInfo> {
         // Position is reported as of LastUpdatedTime; move it forward to now.
         let updated = timeline.LastUpdatedTime()?.UniversalTime;
         if updated > 0 {
-            position += (filetime_now() - updated).max(0);
+            position = position.saturating_add((filetime_now().saturating_sub(updated)).max(0));
         }
     }
     let position_ms = ((position / 10_000).max(0) as u64).min(duration_ms.max(1));
@@ -311,7 +323,11 @@ fn snapshot(session: &Session, reload: bool) -> Result<MediaInfo> {
 fn read_thumbnail(session: &Session) -> Result<Vec<u8>> {
     let props = session.TryGetMediaPropertiesAsync()?.get()?;
     let stream = props.Thumbnail()?.OpenReadAsync()?.get()?;
-    let size = stream.Size()? as u32;
+    let size = stream.Size()?;
+    if size > ART_MAX_BYTES {
+        return Ok(Vec::new());
+    }
+    let size = size as u32;
     let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
     reader.LoadAsync(size)?.get()?;
     let mut bytes = vec![0u8; size as usize];
@@ -420,7 +436,13 @@ pub fn source_name(app_id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{next_source, source_name, SourceKey};
+    use super::{clip, next_source, source_name, SourceKey, TEXT_MAX};
+
+    #[test]
+    fn long_words_from_a_player_are_cut_between_characters() {
+        assert_eq!(clip("短".repeat(TEXT_MAX + 5)).chars().count(), TEXT_MAX);
+        assert_eq!(clip("Song".into()), "Song");
+    }
 
     fn key(id: &str, n: usize) -> SourceKey {
         (id.to_string(), n)

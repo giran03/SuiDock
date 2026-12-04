@@ -11,7 +11,7 @@ use super::color::{deep, pale};
 use super::level::Frame;
 use super::outline::{length, outline, slice, Outline};
 use crate::config::{Edge, Shape};
-use crate::pulse_config::{BarAnchor, BarStyle, Blend, Direction, EmberShape, EmberSpread, LineColor, PulseLook, PulseStyle};
+use crate::pulse_config::{BarAnchor, BarStyle, Blend, Direction, EmberMotion, EmberShape, EmberSpread, LineColor, PulseLook, PulseStyle};
 use crate::render::canvas::Ink;
 use crate::render::{Canvas, Pt, Rect};
 use crate::sensors::spectrum::BANDS;
@@ -294,7 +294,13 @@ fn ink(cv: &Canvas, from: Pt, to: Pt, [a, b]: [C; 2]) -> Ink {
 /// Lights the capsule at `at` as `frame` says, in `look`. `dim` scales the whole light.
 pub fn draw(cv: &Canvas, at: &Where, look: &PulseLook, frame: &Frame, dim: f32) {
     let (line, radius) = glass_outline(at);
-    let colors = palette(look, frame.colors, frame.line.is_some());
+    let mut colors = palette(look, frame.colors, frame.line.is_some());
+    let flash = (frame.flash * look.beat_flash).clamp(0.0, 1.0);
+    if flash > 0.0 {
+        let hot = |c: C| pale(c, flash * 0.8);
+        colors.rim = colors.rim.map(hot);
+        colors.line = colors.line.map(hot);
+    }
     // Narrow looks stay inside by their geometry, and are spared the layer.
     let clipped = needs_clip(look, radius) && cv.clip_path(&line.whole(0.0));
     let dim = dim.clamp(0.0, 1.0);
@@ -303,7 +309,7 @@ pub fn draw(cv: &Canvas, at: &Where, look: &PulseLook, frame: &Frame, dim: f32) 
         Some(bands) => bands.into_iter().fold(0.0, f32::max),
         None => frame.arms[0].max(frame.arms[1]).max(frame.line.unwrap_or(0.0)),
     };
-    let glow = strongest * look.intensity * dim;
+    let glow = strongest * look.intensity * dim * (1.0 + 0.25 * flash);
     // Over the whole capsule, shaded from the screen side so that both halves match.
     let upright = |ends: [C; 2]| ink(cv, Pt { x: line.centre, y: line.near_y }, Pt { x: line.centre, y: line.far_y }, ends);
     if look.wash > 0.0 {
@@ -335,7 +341,7 @@ pub fn draw(cv: &Canvas, at: &Where, look: &PulseLook, frame: &Frame, dim: f32) 
                 let side = Side { cv, line: &line, right: i == 1, inks, colors, dim };
                 match look.style {
                     PulseStyle::Shockwave => side.shockwave(look, frame.arms[i], frame.line),
-                    PulseStyle::Ember => side.ember(look, frame.arms[i], frame.line),
+                    PulseStyle::Ember => side.ember(look, frame.arms[i], frame.line, frame.clock),
                     PulseStyle::Split => side.underglow(look, frame.arms[i], None, &upright(colors.wash)),
                     _ => match frame.bands {
                         Some(bands) => side.spectrum(look, &bands),
@@ -545,7 +551,7 @@ impl Side<'_, '_> {
     }
 
     /// Twinkling embers/stars along the rim or scattered across the capsule interior.
-    fn ember(&self, look: &PulseLook, arm: f32, line: Option<f32>) {
+    fn ember(&self, look: &PulseLook, arm: f32, line: Option<f32>, clock: f32) {
         let s = arm.max(line.unwrap_or(0.0)).clamp(0.0, 1.0);
         if s <= 0.0 {
             return;
@@ -562,16 +568,27 @@ impl Side<'_, '_> {
         let span_y = (max_y - min_y).max(2.0);
         let width_scale = (half_w / 120.0).clamp(0.35, 4.5);
         let count = ((7.0 * width_scale * look.ember_density).round() as usize).clamp(2, 64);
-        let seed = (look.ember_seed.round() as u32).wrapping_mul(0x45d9_f3b);
-        let hash = |idx: usize, salt: u32| -> f32 {
-            let mut x = (idx as u32).wrapping_mul(0x9e37_79b9) ^ salt.wrapping_mul(0x85eb_ca6b) ^ seed;
+        let t = clock * look.ember_speed;
+        // Seconds-ish per life: a rising spark is short, a drifting light long.
+        let rate = match look.ember_motion {
+            EmberMotion::Rise => 0.35,
+            EmberMotion::Drift => 0.12,
+            EmberMotion::Twinkle => 0.16,
+        };
+        // `cycle` is which life an ember is on; each life starts somewhere new, so the
+        // pattern slowly changes over the whole area instead of using a fixed layout.
+        let hash = |idx: usize, salt: u32, cycle: u32| -> f32 {
+            let mut x = (idx as u32).wrapping_mul(0x9e37_79b9) ^ salt.wrapping_mul(0x85eb_ca6b) ^ 0x045d_9f3b ^ cycle.wrapping_mul(0x27d4_eb2f);
             x ^= x >> 16;
             x = x.wrapping_mul(0xc2b2_ae35);
             x ^= x >> 15;
             (x & 0xffff) as f32 / 65535.0
         };
         for k in 0..count {
-            let frac = k as f32 / (count - 1).max(1) as f32;
+            let raw = t * rate + hash(k, 0x3c6e_f372, 0);
+            let (cycle, life) = (raw.floor() as u32, raw.fract());
+            // The golden ratio keeps the embers evenly spread along the rim as lives turn over.
+            let frac = (k as f32 / count as f32 + cycle as f32 * 0.618_034 + hash(k, 0x1b87_3593, cycle) * 0.5 / count as f32).fract();
             let use_scatter = match look.ember_spread {
                 EmberSpread::Rim => false,
                 EmberSpread::Scatter => true,
@@ -579,8 +596,8 @@ impl Side<'_, '_> {
             };
             let pt = if use_scatter {
                 let side_salt = if self.right { 0x517c_c1b7 } else { 0x27d4_eb2f };
-                let rx = hash(k, side_salt);
-                let ry = hash(k, side_salt ^ 0x1656_67b1);
+                let rx = hash(k, side_salt, cycle);
+                let ry = hash(k, side_salt ^ 0x1656_67b1, cycle);
                 let x = if self.right {
                     self.line.centre + rx * half_w
                 } else {
@@ -595,10 +612,33 @@ impl Side<'_, '_> {
                 }
                 p
             };
-            let phase = hash(k, 0x7f4a_7c15) * std::f32::consts::TAU;
-            let twinkle = (0.35 + 0.65 * ((phase + s * 6.0 * look.ember_speed).sin() * 0.5 + 0.5)) * s;
-            let r = ((1.1 + 1.5 * twinkle) * look.ember_size).clamp(0.6, 5.5);
-            let c = self.colors.line[0].lerp(self.colors.line[1], frac);
+            let phase = hash(k, 0x7f4a_7c15, 0) * std::f32::consts::TAU;
+            let mut pt = pt;
+            let mut c = self.colors.line[0].lerp(self.colors.line[1], frac);
+            let (twinkle, r) = match look.ember_motion {
+                EmberMotion::Twinkle => {
+                    let tw = (0.35 + 0.65 * ((phase + s * 6.0 * look.ember_speed).sin() * 0.5 + 0.5)) * s;
+                    // Quick fade in and out, so a star is steady for most of its life.
+                    let env = (life.min(1.0 - life) / 0.2).min(1.0);
+                    (tw * env, ((1.1 + 1.5 * tw) * look.ember_size).clamp(0.6, 5.5))
+                }
+                EmberMotion::Drift => {
+                    // A lazy wander round its spot, flickering on its own clock.
+                    pt.x += (t * 0.7 + phase).sin() * 3.5;
+                    pt.y += (t * 0.5 + phase * 1.7).cos() * 2.5;
+                    let tw = (0.4 + 0.6 * ((phase + t * 2.2).sin() * 0.5 + 0.5)) * s * (life * std::f32::consts::PI).sin();
+                    (tw, ((1.1 + 1.5 * tw) * look.ember_size).clamp(0.6, 5.5))
+                }
+                EmberMotion::Rise => {
+                    // Each life runs from 0 to 1: it lifts off, sways, cools towards the
+                    // second colour and shrinks away, then starts again somewhere else.
+                    pt.y -= life * (span_y * 0.7).max(6.0);
+                    pt.x += (life * std::f32::consts::TAU * 1.5 + phase).sin() * 2.5 * look.ember_size;
+                    c = c.lerp(self.colors.rim[1], life);
+                    let envelope = (life / 0.15).min(1.0) * (1.0 - life).powf(1.2);
+                    (envelope * s, ((1.0 + 1.8 * (1.0 - life)) * look.ember_size).clamp(0.6, 5.5))
+                }
+            };
             let alpha = (twinkle * look.intensity * self.dim).clamp(0.0, 1.0);
             if look.ember_starlight {
                 self.cv.fill_circle(pt.x, pt.y, r * 2.1, c.a(alpha * 0.22));

@@ -98,11 +98,13 @@ pub fn resize_room(docks: &[(Rect, usize)], env: &Env, width: f32, floating: boo
 
 /// Lays out the slots. `edit` leaves the dragged widget out and makes room where it would
 /// land; the room is dropped when the zone has no space for it, as the widget would be.
+#[cfg(test)]
 pub fn layout(zones: &mut [Vec<Slot>; 3], env: &Env, width: f32, capsules: bool, floating: bool, focusing: bool, edit: Option<dnd::Edit>) -> Laid {
     layout_with(zones, &mut [], env, width, capsules, floating, focusing, edit, LayoutOverride::default())
 }
 
 /// Variant of [`layout`] accepting inline custom docks and [`LayoutOverride`].
+#[allow(clippy::too_many_arguments)]
 pub fn layout_with(
     zones: &mut [Vec<Slot>; 3],
     inline: &mut [InlineDockIn<'_>],

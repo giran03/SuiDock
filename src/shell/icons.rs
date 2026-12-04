@@ -41,7 +41,7 @@ pub fn request(key: String, source: String, px: u32) {
     }
 }
 
-fn extract(source: &str, px: u32) -> Option<Pixels> {
+pub(crate) fn extract(source: &str, px: u32) -> Option<Pixels> {
     unsafe {
         let name = HSTRING::from(source);
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&name, None::<&IBindCtx>).ok()?;

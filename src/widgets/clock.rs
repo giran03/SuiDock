@@ -387,6 +387,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::field_reassign_with_default)]
     fn wide_clock_falls_back_on_small_bar_or_narrow_max() {
         let mut cfg = crate::config::Config::default();
         cfg.clock_style = ClockStyle::Wide;

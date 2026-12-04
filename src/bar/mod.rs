@@ -6,12 +6,15 @@
 //!
 //! Keys: ↑↓ PgUp PgDn select, Enter runs, Ctrl+K lists more actions, Ctrl+P pins to the
 //! home page, Ctrl+D shows details, Tab completes, Backspace on empty text leaves a scope
-//! or page, Esc clears, goes back, then closes (or always closes, per settings).
+//! or page, Esc clears, goes back, then closes (or always closes, per settings). On the
+//! home page Ctrl+1..9 run the first pins and Ctrl+↑↓ move a pin (see `pins_ui`).
 
 mod exec;
 mod import;
 mod item;
 pub mod opts;
+mod pinned;
+mod pins_ui;
 mod providers;
 mod query;
 mod rank;
@@ -35,6 +38,8 @@ use crate::widgets::{Btn, Env, Kind, Mods, Note};
 use crate::{app, theme};
 use item::{Action, Done, Icon, Item, More};
 use opts::Opts;
+use pinned::pinnable;
+use pins_ui::{PinDrag, Step};
 use providers::{At, Cx, Provider};
 use query::Query;
 
@@ -231,15 +236,13 @@ pub fn clear_armed() -> bool {
     CLEAR_ARMED.with(|c| c.get().is_some_and(|t| t.elapsed().as_secs() < 5))
 }
 
-/// Forgets history and launch counts; pins stay.
+/// Forgets history, recent items and launch counts; pins stay.
 fn clear_history() {
     SHARED.with(|s| {
         let mut s = s.borrow_mut();
         s.ensure();
         if let Some(st) = s.store.as_mut() {
-            st.usage.clear();
-            st.last.clear();
-            st.history.clear();
+            st.clear_history();
             store::save(st);
         }
     });
@@ -341,6 +344,8 @@ struct Frame {
 enum Entry {
     Act(More),
     Pin(bool),
+    Move(Step),
+    Forget,
     Details,
 }
 
@@ -377,6 +382,12 @@ struct Bar {
     confirm: Option<(String, String, Action)>,
     details: bool,
     last_click: Option<(String, Instant)>,
+    /// The pointer is on the hovered row's pin button.
+    hover_pin: bool,
+    /// A pinned row held with the mouse, to drag it to another place.
+    drag_pin: Option<PinDrag>,
+    /// Said in the footer until the selection or the text changes.
+    notice: Option<&'static str>,
     /// Showing one row from outside (a pinned item asking to confirm) until the user types.
     frozen: bool,
     gen: u64,
@@ -403,7 +414,7 @@ impl Bar {
             field.set(&SHARED.with(|s| s.borrow().last_text.clone()));
         }
         let details = opts.details;
-        let mut b = Bar { cfg, opts, field, selecting: None, field_clicks: Default::default(), scope: None, pages: Vec::new(), hits: Vec::new(), sel: 0, top: 0, hover: None, more: None, confirm: None, details, last_click: None, frozen: false, gen: 0 };
+        let mut b = Bar { cfg, opts, field, selecting: None, field_clicks: Default::default(), scope: None, pages: Vec::new(), hits: Vec::new(), sel: 0, top: 0, hover: None, more: None, confirm: None, details, last_click: None, hover_pin: false, drag_pin: None, notice: None, frozen: false, gen: 0 };
         b.gen = SHARED.with(|s| {
             let mut s = s.borrow_mut();
             s.next_gen += 1;
@@ -463,6 +474,8 @@ impl Bar {
         self.top = 0;
         self.confirm = None;
         self.more = None;
+        self.notice = None;
+        self.drag_pin = None;
         self.detect_alias();
         self.refresh();
     }
@@ -479,6 +492,7 @@ impl Bar {
     fn select(&mut self, i: usize) {
         self.sel = i.min(self.hits.len().saturating_sub(1));
         self.confirm = None;
+        self.notice = None;
         self.scroll_to_sel();
     }
 
@@ -513,6 +527,9 @@ impl Bar {
                 if let Some(st) = s.borrow_mut().store.as_mut() {
                     if hit.learn {
                         st.record_use(&hit.id, now());
+                        if pinnable(hit) {
+                            st.record_recent(store::Pin::of(hit));
+                        }
                     }
                     if hit.provider == "run" && matches!(a, Action::Run { .. }) {
                         st.record_command(&hit.title);
@@ -609,28 +626,10 @@ impl Bar {
         false
     }
 
-    fn toggle_pin(&mut self) -> Reply {
-        let Some(h) = self.hits.get(self.sel).cloned() else { return Reply::None };
-        if !pinnable(&h) {
-            return Reply::None;
-        }
-        SHARED.with(|s| {
-            if let Some(st) = s.borrow_mut().store.as_mut() {
-                st.toggle_pin(store::Pin { id: h.id.clone(), title: h.title.clone(), subtitle: h.subtitle.clone(), icon: h.icon.clone(), provider: h.provider.to_string(), action: h.action.clone() });
-                store::save(st);
-            }
-        });
-        self.refresh();
-        Reply::Redraw
-    }
-
     fn open_more(&mut self) -> Reply {
         let Some(h) = self.hits.get(self.sel) else { return Reply::None };
-        let pinned = SHARED.with(|s| s.borrow().store.as_ref().is_some_and(|st| st.is_pinned(&h.id)));
         let mut entries: Vec<Entry> = h.more.iter().cloned().map(Entry::Act).collect();
-        if pinnable(h) {
-            entries.push(Entry::Pin(pinned));
-        }
+        entries.extend(self.pin_entries(h));
         if !h.details.is_empty() {
             entries.push(Entry::Details);
         }
@@ -644,6 +643,8 @@ impl Bar {
         match m.entries.into_iter().nth(i) {
             Some(Entry::Act(more)) => self.launch_action(&h, more.action),
             Some(Entry::Pin(_)) => self.toggle_pin(),
+            Some(Entry::Move(step)) => self.move_selected(step),
+            Some(Entry::Forget) => self.forget_selected(),
             Some(Entry::Details) => {
                 self.details = !self.details;
                 Reply::Redraw
@@ -763,12 +764,20 @@ impl Bar {
         }
         let asking = self.confirm.as_ref().filter(|(id, _, _)| *id == h.id && i == self.sel);
         let (title, title_c, sub) = match asking {
-            Some((_, prompt, _)) => (prompt.as_str(), t.danger, "Enter to confirm · Esc to cancel"),
-            None => (h.title.as_str(), t.text, h.subtitle.as_str()),
+            Some((_, prompt, _)) => (prompt.as_str(), t.danger, "Enter to confirm · Esc to cancel".to_string()),
+            None => (h.title.as_str(), t.text, self.row_subtitle(i, h)),
         };
-        let dw = (cv.measure(sub, Font::Text, ui::SMALL, 400) + 8.0).min(rr.w * 0.45);
-        cv.text(title, Rect::new(rr.x + 42.0, rr.y, rr.w - 50.0 - dw, rr.h), ui::BODY, 500, title_c, Align::Leading);
-        cv.text(sub, Rect::new(rr.right() - dw - 6.0, rr.y, dw, rr.h), ui::SMALL, 400, t.text3, Align::Trailing);
+        // The pin button's column is kept on every row, so the categories line up.
+        let slot = pins_ui::SLOT;
+        let dw = (cv.measure(&sub, Font::Text, ui::SMALL, 400) + 8.0).min(rr.w * 0.45);
+        cv.text(title, Rect::new(rr.x + 42.0, rr.y, rr.w - 50.0 - dw - slot, rr.h), ui::BODY, 500, title_c, Align::Leading);
+        cv.text(&sub, Rect::new(rr.right() - dw - 6.0 - slot, rr.y, dw, rr.h), ui::SMALL, 400, t.text3, Align::Trailing);
+        if asking.is_none() && pinnable(h) {
+            self.draw_pin_slot(cv, rr, i, h, env);
+        }
+        if self.starts_section(i) {
+            cv.fill_rrect(Rect::new(rr.x + 8.0, rr.y, rr.w - 16.0, 1.0), 0.0, t.line);
+        }
     }
 
     fn draw_more(&self, cv: &mut Canvas, r: Rect, env: &Env) {
@@ -787,6 +796,8 @@ impl Bar {
                 Entry::Act(more) => (more.label.as_str(), more.keys.unwrap_or("")),
                 Entry::Pin(true) => ("Unpin from home", "Ctrl+P"),
                 Entry::Pin(false) => ("Pin to home", "Ctrl+P"),
+                Entry::Move(step) => (step.label(), step.keys()),
+                Entry::Forget => ("Remove from recent", "Ctrl+Delete"),
                 Entry::Details => (if self.details { "Hide details" } else { "Show details" }, "Ctrl+D"),
             };
             let kw = cv.measure(keys, Font::Text, ui::SMALL, 400) + 6.0;
@@ -813,11 +824,15 @@ impl Bar {
     }
 
     fn footer(&self) -> String {
+        if let Some(notice) = self.notice {
+            return notice.to_string();
+        }
         let mut parts = Vec::new();
         if let Some(h) = self.hits.get(self.sel) {
             let verb = if self.confirm.is_some() { "Confirm" } else { h.action.verb() };
             parts.push(format!("Enter {verb}"));
             parts.push("Ctrl+K More".to_string());
+            parts.extend(self.pin_hints(h));
         }
         let back = !self.pages.is_empty() || self.scope.is_some();
         parts.push(if back && self.opts.esc == opts::Esc::ClearThenBack { "Esc Back".into() } else { "Esc Close".into() });
@@ -837,15 +852,6 @@ impl Bar {
         self.select(i);
         self.launch(i)
     }
-}
-
-/// Clipboard text and completions are not stored as pins (pins are kept in a plain file).
-/// Windows and processes are short-lived (a pinned window handle or pid would later point
-/// at something else), and calculator results are one-offs.
-fn pinnable(h: &Item) -> bool {
-    !matches!(h.action, Action::Paste(_) | Action::SetQuery(_))
-        && !matches!(h.provider, "clipboard" | "switcher" | "calc")
-        && !h.id.starts_with("perf:proc:")
 }
 
 /// "Ctrl+Shift+E" style name of a key with modifiers, for `More::keys`.
@@ -904,9 +910,11 @@ impl Panel for Bar {
 
     fn press(&mut self, at: Pt, r: Rect, env: &Env) -> Reply {
         self.selecting = None;
+        self.drag_pin = None;
         if self.more.is_some() {
             return Reply::None;
         }
+        self.grab_pin(at, r);
         let (field, i) = self.field_at(r, at, env);
         if !field.contains(at) {
             return Reply::None;
@@ -923,6 +931,9 @@ impl Panel for Bar {
     }
 
     fn drag(&mut self, at: Pt, r: Rect, env: &Env) -> Reply {
+        if self.drag_pin.is_some() {
+            return self.drag_pinned(at, r);
+        }
         if self.selecting != Some(true) {
             return Reply::None;
         }
@@ -932,6 +943,7 @@ impl Panel for Bar {
 
     fn cancel(&mut self, _env: &Env) -> Reply {
         self.selecting = None;
+        self.drag_pin = None;
         Reply::None
     }
 
@@ -939,6 +951,10 @@ impl Panel for Bar {
         // The release that ends a selection is not also a click on whatever is under it.
         if self.selecting.take().is_some() && btn == Btn::Left {
             return Reply::None;
+        }
+        // Nor is the release that ends dragging a pin.
+        if self.drag_pin.take().is_some_and(|d| d.moved) && btn == Btn::Left {
+            return Reply::Redraw;
         }
         if self.more.is_some() {
             return match self.more_at(r, at) {
@@ -950,6 +966,10 @@ impl Panel for Bar {
             };
         }
         match (btn, self.row_at(r, at)) {
+            (Btn::Left, Some(i)) if self.on_pin_button(r, i, at) => {
+                self.select(i);
+                self.toggle_pin()
+            }
             (Btn::Left, Some(i)) => self.click_row(i),
             (Btn::Right, Some(i)) => {
                 self.select(i);
@@ -975,8 +995,10 @@ impl Panel for Bar {
             }
         }
         let h = at.and_then(|p| self.row_at(r, p));
-        let changed = h != self.hover;
+        let on_pin = h.zip(at).is_some_and(|(i, p)| self.on_pin_button(r, i, p));
+        let changed = h != self.hover || on_pin != self.hover_pin;
         self.hover = h;
+        self.hover_pin = on_pin;
         Reply::redraw(changed)
     }
 
@@ -1021,6 +1043,9 @@ impl Panel for Bar {
                 }
                 _ => Reply::Redraw,
             };
+        }
+        if let Some(reply) = self.pin_key(vk, mods) {
+            return reply;
         }
         let n = self.hits.len();
         let editing = vk == VK_DELETE && (self.field.selection().is_some() || self.field.caret < self.field.text.len());

@@ -112,6 +112,9 @@ pub trait Panel {
     fn ambient_only(&self) -> bool {
         false
     }
+    /// Told before each draw whether frames are being held back (a fullscreen app, a covered
+    /// window). A highlight that would glide to its new place must be drawn there at once.
+    fn hold_motion(&mut self, _held: bool) {}
     /// Advance per-frame animations (called at ~60 fps while `animating()`). Return true to redraw.
     fn step(&mut self, _env: &Env) -> bool {
         false
@@ -130,10 +133,6 @@ pub trait Panel {
     /// True for chrome that follows the theme setting (Light/Dark/System and the dock
     /// style) instead of the wallpaper behind the dock: the menu and the customize window.
     fn own_theme(&self) -> bool {
-        false
-    }
-    /// True when the popover should render with the dock's liquid glass shader and backdrop refraction.
-    fn glass(&self) -> bool {
         false
     }
     /// True when this panel wants a solid surface even when `panel_glass` is enabled.
@@ -357,8 +356,19 @@ fn fit_size(size: (f32, f32), min: (f32, f32), room: (i32, i32), scale: f32) -> 
     (fit(size.0, min.0, room.0), fit(size.1, min.1, room.1))
 }
 
+/// Glass for a popup: the dock's, with the popups' own frost, then the panel's overrides.
+fn popup_glass(cfg: &Config, dark: bool, accent: theme::C, own: Option<&crate::config::GlassOverrides>) -> theme::Glass {
+    let mut g = theme::resolve_glass(cfg.style, dark, Some(accent), &cfg.glass);
+    g.frost = cfg.panel_frost;
+    match own {
+        Some(ov) => theme::apply_glass_overrides(g, ov, Some(accent)),
+        None => g,
+    }
+}
+
 /// Turns `g` into an opaque card of `base` colour with its tint colours washed over it,
 /// light enough that text stays readable.
+#[allow(clippy::redundant_closure_call)] // `mix` also maps the optional tints.
 fn wash_over(g: &mut theme::Glass, base: theme::C) {
     let strength = (g.tint.a * 1.2).clamp(0.14, 0.42);
     let mix = |c: theme::C| {
@@ -456,8 +466,10 @@ impl Host {
 
     /// Tokens for the open panel: the dock's, or the theme setting's for own-theme chrome.
     fn tokens(&self, base: &Env) -> theme::Tokens {
+        // On glass, what shows through decides the text colour, even for own-theme chrome.
+        let glass = !self.standalone && base.cfg.panel_glass && base.cfg.style == Style::LiquidGlass;
         match &self.cur {
-            Some(c) if c.p.own_theme() => {
+            Some(c) if c.p.own_theme() && !glass => {
                 let cfg = base.cfg;
                 let accent = match cfg.accent.as_str() {
                     "" => None,
@@ -466,7 +478,7 @@ impl Host {
                 };
                 theme::resolve(cfg.style, cfg.theme, crate::sys::system_dark(), accent, None)
             }
-            Some(c) if c.p.glass() && self.live.is_none() && self.backdrop_lum.is_some() => {
+            Some(_) if glass && self.live.is_none() && self.backdrop_lum.is_some() => {
                 let cfg = base.cfg;
                 let accent = match cfg.accent.as_str() {
                     "" => None,
@@ -533,7 +545,8 @@ impl Host {
         let live_on = cfg.effective_live_mode() != crate::config::LiveMode::Off;
         let want = !self.standalone
             && cfg.panel_glass
-            && self.cur.as_ref().is_some_and(|c| c.p.glass())
+            && cfg.panel_live
+            && self.cur.is_some()
             && !gpu.warp
             && live_on
             && !super::pulse::away::hidden((monitor.left, monitor.top))
@@ -915,7 +928,7 @@ impl Host {
             }
             self.placing = false;
         }
-        if !self.standalone && cur.p.glass() {
+        if !self.standalone && base.cfg.panel_glass {
             self.live_monitor = m;
             let cap = Self::capture_rect(rect);
             let key = format!("panel:{},{},{},{}", cap.left, cap.top, cap.right, cap.bottom);
@@ -949,6 +962,10 @@ impl Host {
                 self.poll_live(gpu, on_battery);
             }
         }
+        let held = self.should_pause_anim();
+        if let Some(cur) = self.cur.as_mut() {
+            cur.p.hold_motion(held);
+        }
         let tk = self.tokens(base);
         let env = self.env(*base, &tk);
         let (Some(cur), Some(sf)) = (self.cur.as_ref(), self.surface.as_mut()) else { return };
@@ -956,11 +973,8 @@ impl Host {
         let t = &tk;
         let radius = cur.p.corner_radius(&env);
         let cfg = base.cfg;
-        let mut g = theme::resolve_glass(cfg.style, t.dark, Some(t.accent), &cfg.glass);
-        if let Some(ov) = cur.p.glass_override(&env) {
-            g = theme::apply_glass_overrides(g, &ov, Some(t.accent));
-        }
-        let glassy = !self.standalone && cfg.panel_glass && cur.p.glass() && !cur.p.force_solid(&env);
+        let mut g = popup_glass(cfg, t.dark, t.accent, cur.p.glass_override(&env).as_ref());
+        let glassy = !self.standalone && cfg.panel_glass && !cur.p.force_solid(&env);
         let now = Instant::now();
         let song = cfg.glass.gradient_from_music.then(|| song_tint::playing_colors(now)).flatten();
         let surface = song_tint::Surface { dark: t.dark, own_opacity: cfg.glass.tint_opacity.is_some() };
@@ -1555,6 +1569,18 @@ mod tests {
         let (first, second) = (g.tint, g.tint2.expect("second stop kept"));
         assert!(first.r > 0.0 && first.r < 0.5 && first.a == 1.0);
         assert!(second.b > 0.0 && second.b < 0.5 && second.r == 0.0);
+    }
+
+    #[test]
+    fn popups_take_their_own_frost_unless_the_panel_overrides_it() {
+        let mut cfg = Config::default();
+        cfg.glass.frost = Some(0.4);
+        let accent = theme::C::rgb(0x000000);
+        assert_eq!(popup_glass(&cfg, true, accent, None).frost, 2.0);
+        cfg.panel_frost = 3.5;
+        assert_eq!(popup_glass(&cfg, true, accent, None).frost, 3.5);
+        let own = crate::config::GlassOverrides { frost: Some(1.0), ..Default::default() };
+        assert_eq!(popup_glass(&cfg, true, accent, Some(&own)).frost, 1.0);
     }
 
     #[test]

@@ -168,7 +168,7 @@ impl Default for Effects {
 
 /// Optional per-parameter overrides on top of the active `Style` preset.
 /// `None` inherits from the style so switching styles keeps uncustomized optics intact.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GlassOverrides {
     pub frost: Option<f32>,
@@ -204,6 +204,37 @@ pub struct GlassOverrides {
     pub reflection: Option<f32>,
     pub grain: Option<f32>,
     pub hover_lift: Option<f32>,
+}
+
+impl Default for GlassOverrides {
+    fn default() -> Self {
+        GlassOverrides {
+            frost: Default::default(),
+            ior: Default::default(),
+            dispersion: Default::default(),
+            thickness: Default::default(),
+            bezel: Default::default(),
+            rim: Default::default(),
+            saturation: Default::default(),
+            tint_opacity: Default::default(),
+            tint_color: Default::default(),
+            tint_color2: Default::default(),
+            tint_color3: Default::default(),
+            tint_color4: Default::default(),
+            tint_gradient_angle: Default::default(),
+            gradient_animated: Default::default(),
+            gradient_from_music: true,
+            gradient_speed: Default::default(),
+            gradient_scale_x: Default::default(),
+            gradient_scale_y: Default::default(),
+            shadow: Default::default(),
+            smooth_k: Default::default(),
+            capsules: Default::default(),
+            reflection: Default::default(),
+            grain: Default::default(),
+            hover_lift: Default::default(),
+        }
+    }
 }
 
 /// Mouse wheel precedence when hovering a scrollable separate capsule.
@@ -653,6 +684,8 @@ pub struct Config {
     pub guard: bool,
     /// Auto-update mode: 0 off, 1 notify, 2 automatic.
     pub update_mode: usize,
+    /// The newest version the update widget was placed for, so each version places it once.
+    pub update_announced: String,
     /// Move the Windows Start menu to the dock's Start button when it opens.
     pub start_at_dock: bool,
     pub clock_seconds: bool,
@@ -682,6 +715,10 @@ pub struct Config {
     pub live_fps: u32,
     /// Apply glass shader to popover panels (false = solid surface).
     pub panel_glass: bool,
+    /// Live desktop capture behind popover panels (also needs `live_mode` on and the GPU renderer).
+    pub panel_live: bool,
+    /// Blur / frost of popover panels, independent of the dock's own glass frost.
+    pub panel_frost: f32,
     /// Override adaptive text contrast over glass on the dock itself.
     pub adaptive_contrast: AdaptiveContrast,
     /// Custom dock text color ("", "accent", or "#rrggbb").
@@ -726,6 +763,9 @@ pub struct Config {
     pub custom_docks: Vec<CustomDockCfg>,
 }
 
+/// Default blur / frost of popover panels and menus.
+pub const PANEL_FROST: f32 = 2.0;
+
 impl Default for Config {
     fn default() -> Self {
         let ids = |v: &[Kind]| v.iter().map(|k| k.id().to_string()).collect();
@@ -759,6 +799,7 @@ impl Default for Config {
             pulse_presets: Vec::new(),
             guard: true,
             update_mode: crate::update::MODE_NOTIFY,
+            update_announced: String::new(),
             start_at_dock: true,
             clock_seconds: false,
             clock_24h: true,
@@ -776,6 +817,8 @@ impl Default for Config {
             live_mode: Some(LiveMode::Always),
             live_fps: 60,
             panel_glass: true,
+            panel_live: true,
+            panel_frost: PANEL_FROST,
             adaptive_contrast: AdaptiveContrast::Auto,
             dock_text_color: String::new(),
             text_shadow: TextShadowCfg::default(),
@@ -1111,12 +1154,54 @@ impl Config {
             }
         };
         clamp_glass(&mut self.glass);
+        self.panel_frost = if self.panel_frost.is_finite() { self.panel_frost.clamp(0.0, 5.0) } else { PANEL_FROST };
         if let Some(ref mut cg) = self.custom_glass {
             clamp_glass(cg);
         }
         self.pins.retain(|p| !p.path.is_empty() || !p.aumid.is_empty());
         self.widgets.retain(|k, _| Kind::from_id(k).is_some());
         self.version = VERSION;
+        self
+    }
+}
+
+impl Config {
+    /// The version the update widget announces, if it is newer than this one.
+    pub fn waiting_update(&self) -> Option<&str> {
+        Some(self.update_announced.as_str()).filter(|v| crate::update::is_newer(v, env!("CARGO_PKG_VERSION")))
+    }
+
+    /// Puts the update widget first on the right when `version` is announced for the first
+    /// time; a widget already placed anywhere stays where it is. False for a version
+    /// announced before, so a widget the user removed stays removed.
+    pub fn place_update_widget(&mut self, version: &str) -> bool {
+        if version.is_empty() || self.update_announced == version {
+            return false;
+        }
+        self.update_announced = version.to_string();
+        let id = Kind::Update.id();
+        let docks = self.custom_docks.iter().map(|d| &d.widgets);
+        if ![&self.left, &self.center, &self.right].into_iter().chain(docks).any(|z| z.iter().any(|w| w == id)) {
+            self.right.insert(0, id.to_string());
+        }
+        true
+    }
+
+    /// Takes the update widget off every dock and forgets the announced version.
+    pub fn remove_update_widget(&mut self) {
+        let id = Kind::Update.id();
+        let docks = self.custom_docks.iter_mut().map(|d| &mut d.widgets);
+        for zone in [&mut self.left, &mut self.center, &mut self.right].into_iter().chain(docks) {
+            zone.retain(|w| w != id);
+        }
+        self.update_announced.clear();
+    }
+
+    /// Once the announced version is installed, its widget has nothing left to say.
+    fn retire_update_widget(mut self) -> Config {
+        if !self.update_announced.is_empty() && self.waiting_update().is_none() {
+            self.remove_update_widget();
+        }
         self
     }
 }
@@ -1133,7 +1218,7 @@ pub fn load() -> Config {
         save(&cfg);
         return cfg;
     }
-    load_json::<Config>("config.json").sanitized()
+    load_json::<Config>("config.json").sanitized().retire_update_widget()
 }
 
 pub fn save(cfg: &Config) {
@@ -1240,6 +1325,39 @@ mod tests {
     }
 
     #[test]
+    fn each_new_version_places_the_update_widget_once() {
+        let id = Kind::Update.id().to_string();
+        let mut c = Config::default();
+        assert!(c.place_update_widget("99.0.0"));
+        assert_eq!(c.right.first(), Some(&id));
+        assert_eq!(c.waiting_update(), Some("99.0.0"));
+        // Removed by the user: the same version does not bring it back.
+        c.right.retain(|w| *w != id);
+        assert!(!c.place_update_widget("99.0.0") && !c.right.contains(&id));
+        // The next version does, and never twice.
+        assert!(c.place_update_widget("99.1.0"));
+        c.right.retain(|w| *w != id);
+        c.left.push(id.clone());
+        assert!(c.place_update_widget("99.2.0") && !c.right.contains(&id));
+        assert_eq!(c.sanitized().left.iter().filter(|w| **w == id).count(), 1);
+    }
+
+    #[test]
+    fn the_update_widget_goes_once_its_version_is_installed() {
+        let id = Kind::Update.id().to_string();
+        let mut c = Config::default();
+        c.place_update_widget("99.0.0");
+        let c = c.retire_update_widget();
+        assert!(c.right.contains(&id), "still waiting");
+        let installed = Config { update_announced: env!("CARGO_PKG_VERSION").into(), ..c }.retire_update_widget();
+        assert!(!installed.right.contains(&id) && installed.update_announced.is_empty());
+        // One the user added without any announcement is theirs.
+        let mut own = Config::default();
+        own.right.push(id.clone());
+        assert!(own.retire_update_widget().right.contains(&id));
+    }
+
+    #[test]
     fn partial_json_gets_defaults() {
         let c: Config = serde_json::from_str(r#"{"edge":"top"}"#).unwrap();
         let c = c.sanitized();
@@ -1309,6 +1427,17 @@ mod tests {
     }
 
     #[test]
+    fn panel_glass_settings_default_and_clamp() {
+        let old = serde_json::from_str::<Config>(r#"{"panel_glass":true}"#).unwrap().sanitized();
+        assert!(old.panel_live);
+        assert_eq!(old.panel_frost, 2.0);
+        let wild = Config { panel_frost: 99.0, ..Config::default() }.sanitized();
+        assert_eq!(wild.panel_frost, 5.0);
+        let nan = Config { panel_frost: f32::NAN, ..Config::default() }.sanitized();
+        assert_eq!(nan.panel_frost, PANEL_FROST);
+    }
+
+    #[test]
     fn glass_overrides_sanitized_and_live_mode_compat() {
         let legacy = serde_json::from_str::<Config>(r#"{"live_glass":true}"#).unwrap().sanitized();
         assert_eq!(legacy.effective_live_mode(), LiveMode::Always);
@@ -1355,6 +1484,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::field_reassign_with_default)]
     fn custom_dock_cfg_sanitizes_and_round_trips() {
         let mut c = Config::default();
         c.bar_width = Some(50.0);
@@ -1432,6 +1562,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::field_reassign_with_default)]
     fn monitor_resizes_apply_only_when_sync_off() {
         let mut c = Config::default();
         c.capsules.min_left_width = Some(120.0);

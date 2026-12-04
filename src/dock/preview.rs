@@ -87,11 +87,13 @@ impl Dock {
         let look = cfg.look_ref(k);
         let slot_tokens = widget_look::effective_tokens(&t, look);
         let slot_env = Env { t: &slot_tokens, icon: widget_look::effective_icon(env.icon, look), ..env };
-        let width = slot.w.width(&slot_env, area.w);
+        let sample = slot.w.preview_sample(&slot_env);
+        let w = sample.as_deref().unwrap_or(slot.w.as_ref());
+        let width = w.width(&slot_env, area.w);
         if width <= 0.0 {
             return Shown::Nothing;
         }
-        draw_on_bar(cv, slot.w.as_ref(), width, area, &env);
+        draw_on_bar(cv, w, width, area, &env);
         Shown::Drawn
     }
 }

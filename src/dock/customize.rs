@@ -67,6 +67,8 @@ mod pulse_page;
 mod groups;
 #[path = "widget_settings.rs"]
 mod widget_settings;
+#[path = "media_settings.rs"]
+mod media_settings;
 use widget_settings::{apply_widget_seg, apply_widget_toggle, Preset};
 use groups::{action, chip, Chip};
 
@@ -312,6 +314,7 @@ fn open_with(tab: Tab, modal: Option<Kind>) {
         hover: None,
         scroll: ui::Scroll::default(),
         segs: RefCell::default(),
+        motion_held: false,
         sliders: RefCell::default(),
         seg_frame: None,
         styles_visible: std::cell::Cell::new(false),
@@ -490,8 +493,9 @@ enum Id {
     PulseBarAnchor,
     PulseEmberShape,
     PulseEmberSpread,
+    PulseEmberMotion,
+    PulseSongColors,
     PulseEmberStarlight,
-    PulseEmberShuffle,
     PulseDirection,
     PulseStereo,
     PulseSmooth,
@@ -540,6 +544,8 @@ enum Id {
     LiveMode,
     LiveFps,
     PanelGlass,
+    PanelLive,
+    PanelFrost,
     /// The dock's text color: Auto, Light, Dark or Accent.
     DockTextMode,
     DockTextSwatch,
@@ -777,7 +783,7 @@ fn range(id: Id) -> Option<Range> {
         Id::HoverJellyAmp => pct(0.05, 0.45, 0.01),
         Id::HoverTiltDeg => r(2.0, 28.0, 1.0, 0),
         Id::HoverResponse => r(0.06, 0.30, 0.01, 2),
-        Id::GlassFrost => r(0.0, 5.0, 0.1, 1),
+        Id::GlassFrost | Id::PanelFrost => r(0.0, 5.0, 0.1, 1),
         Id::GlassIor => r(1.0, 2.0, 0.01, 2),
         Id::GlassDispersion => r(0.0, 0.06, 0.002, 3),
         Id::GlassThickness => r(4.0, 40.0, 1.0, 0),
@@ -848,6 +854,7 @@ fn set_slider(id: Id, v: f32) {
         Id::PomodoroLong => app::update_config(move |c| c.pomodoro.long_break_min = v.round() as u32),
         Id::PomodoroRounds => app::update_config(move |c| c.pomodoro.rounds_before_long = v.round() as u32),
         Id::TimerMinutes => app::update_config(move |c| c.timer_minutes = v.round() as u32),
+        Id::PanelFrost => app::update_config(move |c| c.panel_frost = v),
         Id::MediaMaxWidth => app::update_config(move |c| {
             let mut o = c.opt::<crate::widgets::media::Opts>(Kind::NowPlaying.id());
             o.max_width = v;
@@ -1323,6 +1330,8 @@ pub fn widget_icon(k: Kind) -> &'static str {
         Kind::Recent => "history",
         Kind::Stack => "folder",
         Kind::RecycleBin => "delete",
+        Kind::Update => "download",
+        Kind::AiLimits => "speed",
     }
 }
 
@@ -1372,6 +1381,8 @@ pub fn widget_desc(k: Kind) -> &'static str {
         Kind::Recent => "Recently opened documents",
         Kind::Stack => "Grid popover for any folder",
         Kind::RecycleBin => "Deleted files & quick empty",
+        Kind::Update => "Appears when a new version is out",
+        Kind::AiLimits => "Usage limits of your AI subscriptions",
     }
 }
 
@@ -1465,6 +1476,8 @@ pub struct Customize {
     scroll: ui::Scroll,
     /// Sliding highlights of the segmented controls (filled while drawing).
     segs: RefCell<Vec<(SegKey, ui::SegAnim)>>,
+    /// Frames are held back, so highlights and sliders go straight to where they belong.
+    motion_held: bool,
     /// Animated state of the sliders (filled while drawing).
     sliders: RefCell<Vec<(Id, ui::SliderAnim)>>,
     /// Time of the last animation frame while a highlight is moving.
@@ -1746,6 +1759,7 @@ fn reset_slider_config(
             }
         }
         Id::GlassLightAngle => c.light_angle = -35.0,
+        Id::PanelFrost => c.panel_frost = crate::config::PANEL_FROST,
         Id::PomodoroFocus => c.pomodoro.focus_min = crate::config::Pomodoro::default().focus_min,
         Id::PomodoroShort => c.pomodoro.short_break_min = crate::config::Pomodoro::default().short_break_min,
         Id::PomodoroLong => c.pomodoro.long_break_min = crate::config::Pomodoro::default().long_break_min,
@@ -2039,6 +2053,7 @@ pub(crate) fn widget_has_options(k: Kind) -> bool {
             | Kind::VirtualDesktops
             | Kind::ShowDesktop
             | Kind::Start
+            | Kind::AiLimits
     )
 }
 
@@ -2435,7 +2450,7 @@ impl Customize {
         open
     }
 
-    fn build_tab(&self, tab: Tab, mut b: &mut Builder, _r: Rect, env: &Env) {
+    fn build_tab(&self, tab: Tab, b: &mut Builder, _r: Rect, env: &Env) {
         let cfg = env.cfg;
         // Rows under a switch that is off are left out, except from a search.
         let searching = self.searching();
@@ -2619,7 +2634,7 @@ impl Customize {
                 }
                 b.end();
             }
-            Tab::Pulse => pulse_page::rows(&mut b, &self.pulse, self.color_picker, self.picker_hsv, env, |b| {
+            Tab::Pulse => pulse_page::rows(b, &self.pulse, self.color_picker, self.picker_hsv, env, |b| {
                 let choices = output_choices(&self.outputs, &cfg.pulse_output);
                 let value = choices.iter().find(|c| c.on).map(|c| c.label.clone()).unwrap_or_default();
                 let missing = !cfg.pulse_output.is_empty() && !self.outputs.iter().any(|d| d.id == cfg.pulse_output);
@@ -2656,7 +2671,19 @@ impl Customize {
                         glass_reason.or_else(|| (live_mode == LiveMode::Off).then_some("Turn on Live capture first")),
                     );
                 }
-                b.row_disabled(ROW_H, "Glass on panels", Some("Apply glass refraction to popover panels"), Ctl::Toggle(cfg.panel_glass), Some(Id::PanelGlass), glass_reason);
+                b.row_disabled(ROW_H, "Glass on panels", Some("Glass for popup panels and right-click menus"), Ctl::Toggle(cfg.panel_glass), Some(Id::PanelGlass), glass_reason);
+                if cfg.panel_glass || searching {
+                    let panel_reason = glass_reason.or_else(|| (!cfg.panel_glass).then_some("Turn on Glass on panels first"));
+                    b.row_disabled(
+                        ROW_H,
+                        "Live glass on panels",
+                        Some("Panels and menus show what moves behind them"),
+                        Ctl::Toggle(cfg.panel_live && live_mode != LiveMode::Off),
+                        Some(Id::PanelLive),
+                        panel_reason.or_else(|| (live_mode == LiveMode::Off).then_some("Turn on Live capture first")),
+                    );
+                    b.row_disabled(ROW_H, "Panel blur / frost", Some("How blurred what is behind panels and menus looks"), Ctl::Slider { value: frac(Id::PanelFrost, cfg.panel_frost), readout: format!("{:.1}", cfg.panel_frost) }, Some(Id::PanelFrost), panel_reason);
+                }
                 if (cfg.renderer == Renderer::Cpu) != crate::render::running_on_cpu() {
                     b.row(ROW_H, "Restart to apply", Some("Live glass requires the GPU renderer"), Ctl::Button { label: "Restart", icon: "restart_alt", danger: false }, Some(Id::Restart));
                 }
@@ -2699,6 +2726,7 @@ impl Customize {
                     b.row_disabled(ROW_H, "Animation speed", None, Ctl::Slider { value: frac(Id::GlassGradSpeed, grad_speed), readout: format!("{:.1}x", grad_speed) }, Some(Id::GlassGradSpeed), anim_reason);
                 }
 
+                #[allow(clippy::type_complexity)]
                 let stops: [(&str, &str, Option<&str>, Id, Id, ColorTarget, &str); 4] = [
                     ("Primary tint", "Auto", cfg.glass.tint_color.as_deref(), Id::GlassTintColor, Id::GlassTintSwatch, ColorTarget::GlassTint, "Primary tint color"),
                     ("Gradient color 2", "Off", cfg.glass.tint_color2.as_deref(), Id::GlassTintColor2, Id::GlassTint2Swatch, ColorTarget::GlassTint2, "Gradient color 2 swatch"),
@@ -4143,6 +4171,7 @@ impl Customize {
                     }
                 }
                 Id::PanelGlass => c.panel_glass = !c.panel_glass,
+                Id::PanelLive => c.panel_live = !c.panel_live,
                 Id::Clock24 => c.clock_24h = !c.clock_24h,
                 Id::ClockSeconds => c.clock_seconds = !c.clock_seconds,
                 Id::FocusMode => c.focus_mode = !c.focus_mode,
@@ -4379,6 +4408,7 @@ impl Customize {
                 self.update_notified_ver = None;
                 self.update_status = crate::update::Status::Idle;
                 app::with(|a| a.update = crate::update::Status::Idle);
+                app::update_config(|c| c.remove_update_widget());
                 return Reply::Redraw;
             }
             Hit::Button(Id::DevResyncWindows) => {
@@ -4514,6 +4544,11 @@ impl Customize {
         cv.text("Changes apply instantly", Rect::new(foot.x + 22.0, foot.y, foot.w - 22.0, foot.h), ui::SMALL, 500, t.text3, Align::Leading);
     }
 
+    /// Whether a changed control may take frames to reach its new place.
+    fn glides(&self) -> bool {
+        !self.motion_held && crate::sys::animations_enabled()
+    }
+
     /// The highlight to draw now for a control that comes to rest at `to`.
     fn seg_pill(&self, key: SegKey, to: Option<ui::SegPill>) -> Option<ui::SegPill> {
         let mut segs = self.segs.borrow_mut();
@@ -4528,7 +4563,7 @@ impl Customize {
             segs.push((key, ui::SegAnim::new(to)));
             return Some(to);
         };
-        segs[i].1.aim(to, crate::sys::animations_enabled());
+        segs[i].1.aim(to, self.glides());
         Some(segs[i].1.pill())
     }
 
@@ -4538,7 +4573,7 @@ impl Customize {
             return ui::SliderState::at(value);
         };
         let mut sliders = self.sliders.borrow_mut();
-        let animated = crate::sys::animations_enabled();
+        let animated = self.glides();
         if let Some((_, anim)) = sliders.iter_mut().find(|(k, _)| *k == id) {
             anim.aim(value, hovered, active, animated);
             anim.state()
@@ -5493,6 +5528,16 @@ fn sample_dev_release() -> crate::update::Release {
     }
 }
 
+/// Ms until a widget popup's moving preview shows its next frame.
+fn preview_frame_ms(k: Kind, cfg: &Config) -> Option<u32> {
+    match k {
+        Kind::Start => crate::widgets::start_icon::next_frame_ms(&cfg.opt(Kind::Start.id())),
+        Kind::AiLimits => crate::widgets::limits::next_frame_ms(cfg),
+        Kind::NowPlaying => crate::widgets::media::preview_frame_ms(cfg),
+        _ => None,
+    }
+}
+
 fn widget_preview_ticks(k: Kind) -> bool {
     matches!(
         k,
@@ -5779,7 +5824,7 @@ impl Panel for Customize {
                 self.slider_clicks.reset();
             }
             let reply = self.apply_slider(id, at, r, env);
-            if reply == Reply::None && self.slider_drag_raw.is_some_and(|(_, raw)| raw < 0.0 || raw > 1.0) {
+            if reply == Reply::None && self.slider_drag_raw.is_some_and(|(_, raw)| !(0.0..=1.0).contains(&raw)) {
                 return Reply::Redraw;
             }
             return reply;
@@ -5898,6 +5943,10 @@ impl Panel for Customize {
             self.outline_pick = None;
         }
         Reply::redraw(moved)
+    }
+
+    fn hold_motion(&mut self, held: bool) {
+        self.motion_held = held;
     }
 
     fn step(&mut self, env: &Env) -> bool {
@@ -6071,10 +6120,8 @@ impl Panel for Customize {
         }
         // The preview follows readings that change by themselves.
         if let Some(k) = self.modal {
-            if k == Kind::Start {
-                if let Some(ms) = crate::widgets::start_icon::next_frame_ms(&env.cfg.opt(Kind::Start.id())) {
-                    return Some(ms);
-                }
+            if let Some(ms) = preview_frame_ms(k, env.cfg) {
+                return Some(ms);
             }
             if widget_preview_ticks(k) {
                 return Some(1000);
@@ -6139,9 +6186,7 @@ impl Panel for Customize {
             },
             _ => false,
         };
-        let preview = self.modal.is_some_and(|k| {
-            widget_preview_ticks(k) || (k == Kind::Start && crate::widgets::start_icon::next_frame_ms(&env.cfg.opt(Kind::Start.id())).is_some())
-        }) && matches!(n, Note::Tick);
+        let preview = self.modal.is_some_and(|k| widget_preview_ticks(k) || preview_frame_ms(k, env.cfg).is_some()) && matches!(n, Note::Tick);
         Reply::redraw(beat || disarmed || preview || moved || listed || matches!(n, Note::Setting | Note::Display))
     }
 }
@@ -6156,6 +6201,7 @@ mod tests {
             hover: None,
             scroll: ui::Scroll::default(),
             segs: RefCell::default(),
+            motion_held: false,
             sliders: RefCell::default(),
             seg_frame: None,
             styles_visible: std::cell::Cell::new(false),
@@ -6313,6 +6359,17 @@ mod tests {
         assert!(taskbar_mismatch(Some(Edge::Bottom), Edge::Top).is_some_and(|n| n.contains("to the top")));
         assert_eq!(taskbar_mismatch(Some(Edge::Bottom), Edge::Bottom), None);
         assert_eq!(taskbar_mismatch(None, Edge::Bottom), None);
+    }
+
+    #[test]
+    fn a_highlight_does_not_stick_while_frames_are_held_back() {
+        let mut c = test_customize();
+        let pill = |i: usize| ui::SegPill { pos: i as f32, fill: theme::C::rgb(0), ink: theme::C::rgb(0xffffff) };
+        let key = SegKey::Zone(Kind::Clock);
+        c.seg_pill(key, Some(pill(2)));
+        c.hold_motion(true);
+        assert_eq!(c.seg_pill(key, Some(pill(1))).map(|p| p.pos), Some(1.0));
+        assert!(!c.animating());
     }
 
     #[test]
@@ -7096,6 +7153,9 @@ mod tests {
 
         c.timer_minutes = 45;
         reset_slider_config(&mut c, Id::TimerMinutes, None, None, None);
+        c.panel_frost = 4.0;
+        reset_slider_config(&mut c, Id::PanelFrost, None, None, None);
+        assert_eq!(c.panel_frost, crate::config::PANEL_FROST);
         assert_eq!(c.timer_minutes, Config::default().timer_minutes);
 
         let mut m = crate::widgets::media::Opts { max_width: 300.0, ..Default::default() };
@@ -7194,6 +7254,33 @@ mod tests {
         assert!(popup_ids(&c, &cfg, Kind::Ram).contains(&Id::WidgetOptSeg(Kind::Ram, 1)));
         let stack = popup_ids(&c, &cfg, Kind::Stack);
         assert!(!stack.iter().any(|id| matches!(id, Id::WidgetMenu(..))), "{stack:?}");
+    }
+
+    #[test]
+    fn ai_limits_settings_offer_its_looks_and_reset_keeps_the_accounts() {
+        use crate::limits::Opts;
+        use crate::widgets::limits_styles::Style;
+        let k = Kind::AiLimits;
+        assert!(widget_has_options(k));
+        let c = test_customize();
+        let mut cfg = Config::default();
+        let ids = popup_ids(&c, &cfg, k);
+        for id in [Id::WidgetOptSeg(k, 0), Id::WidgetOptSeg(k, 1), Id::WidgetOptToggle(k, 0), Id::WidgetOptToggle(k, 1)] {
+            assert!(ids.contains(&id), "{id:?} {ids:?}");
+        }
+        apply_widget_seg(&mut cfg, k, 1, 1);
+        assert!(Opts::of(&cfg).upright());
+        assert_eq!(Opts::of(&cfg).pools, crate::limits::Pools::Gemini);
+        assert!(ids.contains(&Id::WidgetOptSeg(k, 2)), "{ids:?}");
+        apply_widget_seg(&mut cfg, k, 2, 2);
+        assert_eq!(Opts::of(&cfg).pools, crate::limits::Pools::Both);
+        apply_widget_seg(&mut cfg, k, 0, 4);
+        assert_eq!(Opts::of(&cfg).style, Style::ALL[4]);
+        // The round styles have no direction.
+        assert!(!popup_ids(&c, &cfg, k).contains(&Id::WidgetOptSeg(k, 1)));
+        cfg.set_opt(k.id(), &Opts { codex: true, letters: true, ..Opts::of(&cfg) });
+        widget_settings::reset_widget(&mut cfg, k);
+        assert_eq!(Opts::of(&cfg), Opts { codex: true, ..Opts::default() });
     }
 
     #[test]

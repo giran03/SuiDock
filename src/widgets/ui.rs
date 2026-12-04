@@ -174,7 +174,7 @@ impl ConfirmDialog {
 
 impl crate::dock::panel::Panel for ConfirmDialog {
     fn size(&self, env: &Env) -> (f32, f32) {
-        let lines = ((env.measure(&self.message, Font::Text, SMALL + 0.5, 400) / 270.0).ceil() as f32).clamp(1.0, 4.0);
+        let lines = (env.measure(&self.message, Font::Text, SMALL + 0.5, 400) / 270.0).ceil().clamp(1.0, 4.0);
         (360.0, 114.0 + lines * 18.0)
     }
 
@@ -350,7 +350,7 @@ impl SliderAnim {
     pub fn aim(&mut self, raw_value: f32, hovered: bool, active: bool, animated: bool) {
         let clamped = raw_value.clamp(0.0, 1.0);
         let target = if active { rubber_band(raw_value) } else { clamped };
-        let out_of_bounds = active && (raw_value < 0.0 || raw_value > 1.0);
+        let out_of_bounds = active && (!(0.0..=1.0).contains(&raw_value));
         let h = if hovered || active { 1.0 } else { 0.0 };
         let a = if active && animated { 1.0 } else { 0.0 };
         if !animated {

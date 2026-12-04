@@ -114,13 +114,14 @@ fn is_shell_class(class: &str) -> bool {
 /// helper window "visible".
 const TINY: (i32, i32) = (64, 40);
 
-/// True when the user cannot see the window although it counts as visible: minimized, fully
-/// transparent or tiny.
+/// True when the user cannot see the window although it counts as visible: fully
+/// transparent or tiny. A minimized window is not one of these: it is still on the taskbar
+/// and one click restores it (and Windows reports it as a tiny window far off screen).
 pub fn out_of_sight(hwnd: isize) -> bool {
     let w = h(hwnd);
     unsafe {
         if IsIconic(w).as_bool() {
-            return true;
+            return false;
         }
         if GetWindowLongPtrW(w, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0 {
             let (mut alpha, mut flags) = (255u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
@@ -272,6 +273,17 @@ fn is_tracked(id: isize) -> bool {
     STATE.with(|s| s.try_borrow().map(|s| s.wins.iter().any(|w| w.hwnd == id)).unwrap_or(false))
 }
 
+/// Whether a tracked window of `facts` is only cloaked by the minimize/restore animation,
+/// and so keeps its button: it is the cloak alone that makes it ineligible.
+fn keeps_button_while_cloaked(f: &Facts, minimized: bool) -> bool {
+    minimized && f.cloaked && is_eligible(&Facts { cloaked: false, ..*f })
+}
+
+/// The tracked window was last seen minimizing or minimized (its restore is not over yet).
+pub fn is_minimized(id: isize) -> bool {
+    STATE.with(|s| s.try_borrow().map(|s| s.wins.iter().any(|w| w.hwnd == id && w.minimized)).unwrap_or(false))
+}
+
 /// Re-evaluates one window. Returns true when the tracked list changed.
 fn refresh(hwnd: HWND) -> bool {
     let id = hwnd.0 as isize;
@@ -283,7 +295,12 @@ fn refresh(hwnd: HWND) -> bool {
             return false;
         }
     }
-    if !is_eligible(&facts(hwnd)) {
+    let f = facts(hwnd);
+    if !is_eligible(&f) {
+        // Minimizing and restoring cloak a window for a moment; the button stays meanwhile.
+        if tracked && keeps_button_while_cloaked(&f, is_minimized(id)) {
+            return false;
+        }
         return remove(id);
     }
     let title = title_of(hwnd);
@@ -391,7 +408,7 @@ fn on_win_event(event: u32, hwnd: HWND, id_object: i32, id_child: i32) {
             EV_MINIMIZE_START | EV_MINIMIZE_END => {
                 let id = hwnd.0 as isize;
                 let min = event == EV_MINIMIZE_START;
-                STATE.with(|s| {
+                let marked = STATE.with(|s| {
                     let Ok(mut s) = s.try_borrow_mut() else { return false };
                     if let Some(w) = s.wins.iter_mut().find(|w| w.hwnd == id) {
                         w.minimized = min;
@@ -399,7 +416,9 @@ fn on_win_event(event: u32, hwnd: HWND, id_object: i32, id_child: i32) {
                     } else {
                         false
                     }
-                })
+                });
+                // Once restored, a window that is still not eligible leaves for good.
+                marked | (!min && refresh(hwnd))
             }
             EV_MOVESIZE_END => is_tracked(hwnd.0 as isize),
             EV_LOCATIONCHANGE => moved_to_another_monitor(hwnd.0 as isize) | front_reshaped(hwnd),
@@ -548,6 +567,15 @@ mod tests {
         assert!(!is_eligible(&Facts { has_owner: true, ..ok() }));
         assert!(!is_eligible(&Facts { ex_style: WS_EX_NOACTIVATE.0, ..ok() }));
         assert!(!is_eligible(&Facts { deleted: true, ..ok() }));
+    }
+
+    #[test]
+    fn a_minimizing_window_keeps_its_button_while_cloaked() {
+        let cloaked = Facts { cloaked: true, ..ok() };
+        assert!(keeps_button_while_cloaked(&cloaked, true));
+        assert!(!keeps_button_while_cloaked(&cloaked, false));
+        // Cloaked and also not an app window: it goes.
+        assert!(!keeps_button_while_cloaked(&Facts { has_title: false, ..cloaked }, true));
     }
 
     #[test]

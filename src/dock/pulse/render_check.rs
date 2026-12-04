@@ -135,7 +135,7 @@ fn looks() -> Vec<(String, PulseLook)> {
 
 fn frames(strength: f32) -> [(&'static str, Frame); 3] {
     let colors = [C::rgb(0x1a6ad3), C::rgb(0xd946ef)];
-    let plain = Frame { arms: [strength; 2], line: None, bands: None, colors };
+    let plain = Frame { arms: [strength; 2], line: None, bands: None, colors, clock: 0.0, flash: 0.0 };
     let split = Frame { arms: [strength, strength * 0.4], line: Some(1.0 - strength * 0.5), ..plain };
     let spectrum = Frame { bands: Some(std::array::from_fn(|i| if i % 2 == 0 { strength } else { strength * 0.35 })), ..plain };
     [("plain", plain), ("split", split), ("spectrum", spectrum)]

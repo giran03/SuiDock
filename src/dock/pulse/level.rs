@@ -5,7 +5,7 @@
 use std::time::Instant;
 
 use super::color::Fade;
-use crate::pulse_config::{ColorSource, PulseLook, Reaction};
+use crate::pulse_config::{ColorSource, PulseLook, PulseStyle, Reaction};
 use crate::sensors::spectrum::{Levels, BANDS};
 use crate::theme::C;
 
@@ -17,6 +17,8 @@ const FLOOR: f32 = 0.004;
 const MIN_CEILING: f32 = 0.05;
 /// The same for one frequency band, which carries less than the whole.
 const MIN_BAND_CEILING: f32 = 0.015;
+/// How much the light must jump in one frame to count as a strong beat.
+const BEAT_RISE: f32 = 0.35;
 
 /// What was just heard. All amplitudes are 0..1.
 #[derive(Clone, Copy, Default)]
@@ -37,6 +39,10 @@ pub struct Frame {
     /// A strength for each stretch of the outline, low sounds nearest the screen edge.
     pub bands: Option<[f32; BANDS]>,
     pub colors: [C; 2],
+    /// Seconds of sound, only for Ember, whose particles keep moving; else 0 so nothing redraws.
+    pub clock: f32,
+    /// A white-hot flash on a strong beat, 0..1 in steps; always 0 while `beat_flash` is off.
+    pub flash: f32,
 }
 
 impl Frame {
@@ -94,6 +100,8 @@ pub struct Pulse {
     frame: Frame,
     /// Seconds of sound so far, which the drifting colour turns by.
     played: f32,
+    /// The beat flash before it is stepped.
+    flash: f32,
 }
 
 impl Pulse {
@@ -133,13 +141,27 @@ impl Pulse {
                 _ => {}
             }
         }
+        // A strong beat is a sudden jump of the light; the flash then dies away in ~150 ms.
+        if look.beat_flash > 0.0 {
+            let strength = |f: &Frame| f.arms[0].max(f.arms[1]).max(f.line.unwrap_or(0.0));
+            self.flash *= (-ticks * 0.033 / 0.05).exp();
+            if strength(&next) - strength(&self.frame) > BEAT_RISE {
+                self.flash = 1.0;
+            }
+            next.flash = (self.flash * 8.0).floor() / 8.0;
+        } else {
+            self.flash = 0.0;
+        }
         if !next.dark() {
             self.played += ticks * 0.033;
         }
         // While dark there is nothing to fade, and no frames to fade over.
-        // A drift's steps are too small to need a fade, and come too often for one to end.
-        let instant = self.frame.dark() || look.color == ColorSource::Drift;
+        // A drift's or cycle's steps are too small to need a fade, and come too often for one to end.
+        let instant = self.frame.dark() || matches!(look.color, ColorSource::Drift | ColorSource::Cycle);
         next.colors = self.colors.toward(colors, instant, now);
+        if look.style == PulseStyle::Ember && !next.dark() {
+            next.clock = self.played;
+        }
         let changed = if next.dark() { !self.frame.dark() } else { next != self.frame };
         self.frame = next;
         changed
@@ -229,7 +251,7 @@ mod tests {
         let look = PulseLook { color: ColorSource::Drift, ..Default::default() };
         let t0 = Instant::now();
         let mut p = Pulse::default();
-        let sources = super::super::color::Sources { accent: C::rgb(0x1a6ad3), system: None, app: None };
+        let sources = super::super::color::Sources { accent: C::rgb(0x1a6ad3), system: None, app: None, song: false };
         let mut changes = 0;
         // Three seconds of steady sound.
         for i in 0..90u64 {
@@ -238,6 +260,29 @@ mod tests {
             changes += u32::from(p.feed(loud(0.5), Reaction::Loudness, &look, colors, 1.0, now));
         }
         assert!((5..=14).contains(&changes), "{changes}");
+    }
+
+    #[test]
+    fn a_cycling_colour_redraws_only_when_it_steps() {
+        use crate::events::{Event, MediaInfo};
+        use crate::render::palette::CoverColors;
+        let look = PulseLook { color: ColorSource::Cycle, ..Default::default() };
+        let t0 = Instant::now();
+        let mut n = super::super::color::NowPlaying::default();
+        n.note(&Event::Media(Some(MediaInfo { title: "a".into(), playing: true, ..Default::default() })), t0);
+        let key = MediaInfo { title: "a".into(), ..Default::default() }.track_key();
+        let cover = Some([C::rgb(0xff0000), C::rgb(0x0000ff)]);
+        n.note(&Event::Artwork { key, art: None, colors: CoverColors { vivid: cover, soft: None } }, t0);
+        let mut p = Pulse::default();
+        let sources = super::super::color::Sources { accent: C::rgb(0x1a6ad3), system: None, app: None, song: false };
+        let mut changes = 0;
+        // One full sway of steady sound.
+        for i in 0..430u64 {
+            let now = t0 + Duration::from_millis(i * 33);
+            let colors = super::super::color::resolve(&look, sources, &n, p.played(), now);
+            changes += u32::from(p.feed(loud(0.5), Reaction::Loudness, &look, colors, 1.0, now));
+        }
+        assert!((30..=50).contains(&changes), "{changes}");
     }
 
     #[test]
@@ -271,6 +316,33 @@ mod tests {
         }
         b.feed(loud(0.0), Reaction::Loudness, &look, WHITE, 4.0, Instant::now());
         assert!((strength(&a) - strength(&b)).abs() < 0.05);
+    }
+
+    #[test]
+    fn a_sudden_peak_flashes_and_the_flash_dies_away() {
+        let look = PulseLook { beat_flash: 0.5, ..Default::default() };
+        let mut p = Pulse::default();
+        for _ in 0..5 {
+            feed(&mut p, loud(0.01), &look);
+        }
+        assert!(p.frame().is_none_or(|f| f.flash == 0.0));
+        feed(&mut p, loud(0.5), &look);
+        assert_eq!(p.frame().unwrap().flash, 1.0);
+        for _ in 0..20 {
+            feed(&mut p, loud(0.5), &look);
+        }
+        assert_eq!(p.frame().unwrap().flash, 0.0);
+    }
+
+    #[test]
+    fn without_beat_flash_nothing_flashes() {
+        let look = PulseLook::default();
+        let mut p = Pulse::default();
+        for _ in 0..5 {
+            feed(&mut p, loud(0.01), &look);
+        }
+        feed(&mut p, loud(0.5), &look);
+        assert_eq!(p.frame().unwrap().flash, 0.0);
     }
 
     #[test]

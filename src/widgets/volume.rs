@@ -12,7 +12,6 @@ const BAR_W: f32 = 26.0;
 const BAR_V_W: f32 = 4.0;
 const SIDE_PAD: f32 = 10.0;
 const ICON_BAR_GAP: f32 = 7.0;
-const NOTCH: f32 = 0.02;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -69,12 +68,8 @@ pub fn icon_for(level: f32, muted: bool) -> &'static str {
     }
 }
 
-/// Level after `delta` wheel notches, clamped to 0..1 and snapped to whole percent.
-pub fn step(level: f32, delta: f32) -> f32 {
-    (((level + delta * NOTCH).clamp(0.0, 1.0)) * 100.0).round() / 100.0
-}
-
-/// Level after `delta` wheel notches with a custom percentage step (1..=20).
+/// Level after `delta` wheel notches of `pct_step` percent (1..=20), clamped to 0..1 and
+/// snapped to whole percent.
 pub fn step_by(level: f32, delta: f32, pct_step: u32) -> f32 {
     let notch = (pct_step.clamp(1, 20) as f32) / 100.0;
     (((level + delta * notch).clamp(0.0, 1.0)) * 100.0).round() / 100.0
@@ -268,10 +263,10 @@ mod tests {
 
     #[test]
     fn wheel_step() {
-        assert_eq!(step(0.5, 1.0), 0.52);
-        assert_eq!(step(0.5, -2.0), 0.46);
-        assert_eq!(step(0.99, 1.0), 1.0);
-        assert_eq!(step(0.01, -1.0), 0.0);
+        assert_eq!(step_by(0.5, 1.0, 2), 0.52);
+        assert_eq!(step_by(0.5, -2.0, 2), 0.46);
+        assert_eq!(step_by(0.99, 1.0, 2), 1.0);
+        assert_eq!(step_by(0.01, -1.0, 2), 0.0);
         assert_eq!(step_by(0.5, 1.0, 4), 0.54);
         assert_eq!(step_by(0.5, -1.0, 10), 0.4);
     }

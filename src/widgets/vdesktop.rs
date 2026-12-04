@@ -67,7 +67,7 @@ impl Widget for VirtualDesktops {
         let o: Opts = env.cfg.opt(Kind::VirtualDesktops.id());
         match o.style {
             VDesktopStyle::Dots => {
-                let n = self.info.count.max(1).min(12);
+                let n = self.info.count.clamp(1, 12);
                 16.0 + n as f32 * 12.0 + if o.active_capsule { 8.0 } else { 0.0 }
             }
             VDesktopStyle::Numbers => 10.0 + env.icon + 5.0 + env.measure(&self.label(), Font::Text, 12.5, 600) + 10.0,
@@ -82,7 +82,7 @@ impl Widget for VirtualDesktops {
         let o: Opts = env.cfg.opt(Kind::VirtualDesktops.id());
         match o.style {
             VDesktopStyle::Dots => {
-                let n = self.info.count.max(1).min(12);
+                let n = self.info.count.clamp(1, 12);
                 if o.active_capsule {
                     let gap = 6.0;
                     let total_w = (n.saturating_sub(1) as f32) * 6.0 + 14.0 + (n.saturating_sub(1) as f32) * gap;

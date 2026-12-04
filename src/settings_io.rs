@@ -54,12 +54,30 @@ pub fn parse(bytes: &[u8]) -> Result<Config, String> {
     serde_json::from_slice::<Config>(bytes).map(Config::sanitized).map_err(|e| e.to_string())
 }
 
-/// Takes on imported settings. Whether played audio is captured stays as the user chose
-/// it here: that consent does not travel in a file.
+/// Takes on imported settings. Whether played audio is captured, and which AI accounts are
+/// connected, stay as the user chose them here: that consent does not travel in a file.
 fn replace(current: &mut Config, new: Config) {
     let reaction = current.pulse.reaction;
+    let mine = crate::limits::Opts::of(current);
+    let media = crate::widgets::Kind::NowPlaying.id();
+    let was = current.opt::<crate::widgets::media::Opts>(media);
+    // A consent left behind a visualizer that is off must not come back with a file.
+    let listens = was.viz_real && was.visualizer != crate::widgets::media::opts::Visualizer::Off;
     *current = new;
     current.pulse.reaction = reaction;
+    // The widget's look does travel.
+    let theirs = crate::limits::Opts::of(current);
+    let kept = crate::limits::Opts { style: theirs.style, still: theirs.still, vertical: theirs.vertical, letters: theirs.letters, pools: theirs.pools, hidden: theirs.hidden, ..mine };
+    let theirs = current.opt::<crate::widgets::media::Opts>(media);
+    if theirs.viz_real != listens {
+        current.set_opt(media, &crate::widgets::media::Opts { viz_real: listens, ..theirs });
+    }
+    let id = crate::widgets::Kind::AiLimits.id();
+    if kept == crate::limits::Opts::default() {
+        current.widgets.remove(id);
+    } else {
+        current.set_opt(id, &kept);
+    }
 }
 
 pub fn import() {
@@ -86,6 +104,38 @@ mod tests {
         current.pulse.reaction = Reaction::Bass;
         replace(&mut current, file);
         assert_eq!(current.pulse.reaction, Reaction::Bass);
+    }
+
+    #[test]
+    fn an_imported_file_cannot_connect_or_disconnect_ai_accounts() {
+        use crate::limits::Opts;
+        let file = parse(br#"{"widgets":{"limits":{"claude":true,"codex":true}}}"#).unwrap();
+        let mut current = Config::default();
+        replace(&mut current, file);
+        assert_eq!(Opts::of(&current), Opts::default());
+        current.set_opt("limits", &Opts { codex: true, ..Default::default() });
+        replace(&mut current, Config::default());
+        assert_eq!(Opts::of(&current), Opts { codex: true, ..Default::default() });
+        replace(&mut current, parse(br#"{"widgets":{"limits":{"claude":true,"style":"Orbit"}}}"#).unwrap());
+        let style = crate::widgets::limits_styles::Style::Orbit;
+        assert_eq!(Opts::of(&current), Opts { codex: true, style, ..Default::default() });
+    }
+
+    #[test]
+    fn an_imported_file_cannot_make_the_visualizer_listen() {
+        use crate::widgets::media::Opts;
+        let id = crate::widgets::Kind::NowPlaying.id();
+        let file = parse(format!(r#"{{"widgets":{{"{id}":{{"viz_real":true,"visualizer":"bars"}}}}}}"#).as_bytes()).unwrap();
+        let mut current = Config::default();
+        replace(&mut current, file);
+        let o: Opts = current.opt(id);
+        assert!(!o.viz_real && o.visualizer == crate::widgets::media::opts::Visualizer::Bars);
+        current.set_opt(id, &Opts { viz_real: true, ..o });
+        replace(&mut current, Config::default());
+        assert!(current.opt::<Opts>(id).viz_real);
+        current.set_opt(id, &Opts { viz_real: true, ..Default::default() });
+        replace(&mut current, parse(format!(r#"{{"widgets":{{"{id}":{{"visualizer":"bars"}}}}}}"#).as_bytes()).unwrap());
+        assert!(!current.opt::<Opts>(id).viz_real);
     }
 
     #[test]

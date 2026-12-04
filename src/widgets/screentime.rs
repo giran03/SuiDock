@@ -7,6 +7,8 @@
 //! legend, and per-app category (click an app to cycle it). The exe -> category map is
 //! user-editable in `cfg.opt("timeline")` and has sensible defaults.
 //!
+//! Both panels browse back through the saved month (arrows or Left / Right).
+//!
 //! Completed Pomodoro focus sessions are read from `focus::today_sessions` and drawn
 //! as accent bands along the top of the timeline strip.
 
@@ -14,6 +16,7 @@ use std::collections::BTreeMap;
 
 use chrono::{Datelike, Duration, NaiveDate, Timelike};
 use serde::{Deserialize, Serialize};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
 
 use super::clock::ms_to_boundary;
 use super::focus::{self, Session};
@@ -143,6 +146,85 @@ fn pull_day(env: &Env) -> DayData {
     activity::day(env.now.date_naive())
 }
 
+// ---------------------------------------------------------------- day browsing
+
+const NAV_BTN: f32 = 24.0;
+const NAV_LABEL: f32 = 82.0;
+
+/// The day a panel shows: the picked one while it is still saved, else today.
+#[derive(Clone, Copy, Default)]
+struct DayNav {
+    picked: Option<NaiveDate>,
+    /// Arrow under the pointer: false = back, true = forward.
+    hover: Option<bool>,
+}
+
+impl DayNav {
+    fn shown(&self, today: NaiveDate) -> NaiveDate {
+        let first = activity::first_kept(today);
+        self.picked.map_or(today, |d| d.clamp(first, today))
+    }
+
+    /// Moves one day, stopping at the oldest saved day and at today. True when it moved.
+    fn step(&mut self, forward: bool, today: NaiveDate) -> bool {
+        let from = self.shown(today);
+        let to = (from + Duration::days(if forward { 1 } else { -1 })).clamp(activity::first_kept(today), today);
+        self.picked = (to != today).then_some(to);
+        to != from
+    }
+
+    fn rects(r: Rect) -> (Rect, Rect) {
+        let next = Rect::new(r.right() - ui::PAD - NAV_BTN + 4.0, r.y + 12.0, NAV_BTN, NAV_BTN);
+        (Rect::new(next.x - NAV_LABEL - NAV_BTN, next.y, NAV_BTN, NAV_BTN), next)
+    }
+
+    fn hit(at: Pt, r: Rect) -> Option<bool> {
+        let (prev, next) = Self::rects(r);
+        if prev.contains(at) {
+            Some(false)
+        } else {
+            next.contains(at).then_some(true)
+        }
+    }
+
+    fn set_hover(&mut self, at: Option<Pt>, r: Rect) -> bool {
+        let h = at.and_then(|p| Self::hit(p, r));
+        std::mem::replace(&mut self.hover, h) != h
+    }
+
+    fn draw(&self, cv: &Canvas, r: Rect, env: &Env) {
+        let t = env.t;
+        let today = env.now.date_naive();
+        let shown = self.shown(today);
+        let (prev, next) = Self::rects(r);
+        for (rect, icon, forward, enabled) in [
+            (prev, "chevron_left", false, shown > activity::first_kept(today)),
+            (next, "chevron_right", true, shown < today),
+        ] {
+            ui::hover_fill(cv, rect, enabled && self.hover == Some(forward), env);
+            cv.icon(icon, rect.cx(), rect.cy(), 16.0, if enabled { t.text2 } else { t.text3.a(0.35) }, false);
+        }
+        cv.text(&day_label(shown, today), Rect::new(prev.right(), prev.y, NAV_LABEL, prev.h), ui::SMALL, 500, t.text2, Align::Center);
+    }
+}
+
+/// "Today", "Yesterday", "Tue 24 Nov".
+fn day_label(day: NaiveDate, today: NaiveDate) -> String {
+    match (today - day).num_days() {
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        _ => day.format("%a %-d %b").to_string(),
+    }
+}
+
+fn arrow_key(vk: u16) -> Option<bool> {
+    match vk {
+        v if v == VK_LEFT.0 => Some(false),
+        v if v == VK_RIGHT.0 => Some(true),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------- ScreenTime
 
 pub struct ScreenTime {
@@ -198,15 +280,29 @@ impl Widget for ScreenTime {
 struct ScreenPanel {
     day: DayData,
     week: [u32; 7],
-    today: NaiveDate,
+    /// The day on show; the week strip ends on it.
+    shown: NaiveDate,
+    nav: DayNav,
 }
 
 const W: f32 = 320.0;
 
 impl ScreenPanel {
     fn new(env: &Env) -> Self {
-        let today = env.now.date_naive();
-        ScreenPanel { day: activity::day(today), week: activity::week(today), today }
+        Self::showing(DayNav::default(), env)
+    }
+
+    fn showing(nav: DayNav, env: &Env) -> Self {
+        let shown = nav.shown(env.now.date_naive());
+        ScreenPanel { day: activity::day(shown), week: activity::week(shown), shown, nav }
+    }
+
+    fn go(&mut self, forward: bool, env: &Env) -> Reply {
+        let moved = self.nav.step(forward, env.now.date_naive());
+        if moved {
+            *self = Self::showing(self.nav, env);
+        }
+        Reply::redraw(moved)
     }
 
     fn rows(&self) -> usize {
@@ -224,13 +320,17 @@ impl Panel for ScreenPanel {
         let x = r.x + ui::PAD;
         let w = r.w - 2.0 * ui::PAD;
         ui::title(cv, Rect::new(x, r.y + 12.0, w, 22.0), "Screen time", env);
+        self.nav.draw(cv, r, env);
         cv.text(&fmt_duration(self.day.total()), Rect::new(x, r.y + 36.0, w, 34.0), 26.0, 600, t.text, Align::Leading);
-        ui::caption(cv, Rect::new(x, r.y + 70.0, w, 18.0), "today, idle time excluded", env);
+        let today = env.now.date_naive();
+        let when = if self.shown == today { "today".to_string() } else { day_label(self.shown, today) };
+        ui::caption(cv, Rect::new(x, r.y + 70.0, w, 18.0), &format!("{when}, idle time excluded"), env);
         let top = self.day.top(6);
         let max = top.first().map(|a| a.1).unwrap_or(1).max(1) as f32;
         let mut y = r.y + 96.0;
         if top.is_empty() {
-            ui::caption(cv, Rect::new(x, y, w, 30.0), "Nothing recorded yet. Counts update every minute.", env);
+            let empty = if self.shown == today { "Nothing recorded yet. Counts update every minute." } else { "Nothing recorded that day." };
+            ui::caption(cv, Rect::new(x, y, w, 30.0), empty, env);
             y += 38.0;
         }
         for (app, mins) in &top {
@@ -244,11 +344,26 @@ impl Panel for ScreenPanel {
         self.draw_week(cv, Rect::new(x, y + 8.0, w, 76.0), env);
     }
 
+    fn click(&mut self, at: Pt, r: Rect, btn: Btn, _mods: Mods, env: &Env) -> Reply {
+        match DayNav::hit(at, r) {
+            Some(forward) if btn == Btn::Left => self.go(forward, env),
+            _ => Reply::None,
+        }
+    }
+
+    fn hover(&mut self, at: Option<Pt>, r: Rect, _env: &Env) -> Reply {
+        Reply::redraw(self.nav.set_hover(at, r))
+    }
+
+    fn key(&mut self, vk: u16, _mods: Mods, env: &Env) -> Reply {
+        arrow_key(vk).map_or(Reply::None, |forward| self.go(forward, env))
+    }
+
     fn notify(&mut self, n: &Note, env: &Env) -> Reply {
         if !matches!(n, Note::Tick) {
             return Reply::None;
         }
-        *self = ScreenPanel::new(env);
+        *self = Self::showing(self.nav, env);
         Reply::Redraw
     }
 
@@ -264,7 +379,7 @@ impl ScreenPanel {
         let colw = r.w / 7.0;
         let bar_h = r.h - 18.0;
         for (i, mins) in self.week.iter().enumerate() {
-            let date = self.today - Duration::days(6 - i as i64);
+            let date = self.shown - Duration::days(6 - i as i64);
             let h = (*mins as f32 / max * bar_h).max(2.0);
             let bar = Rect::new(r.x + i as f32 * colw + colw / 2.0 - 7.0, r.y + bar_h - h, 14.0, h);
             cv.fill_rrect(bar, 4.0, if i == 6 { t.accent } else { t.surface3 });
@@ -294,7 +409,7 @@ pub fn pomo_minutes(sessions: &[Session]) -> u32 {
     sessions.iter().map(|s| s.end.saturating_sub(s.start) as u32).sum()
 }
 
-fn draw_strip(cv: &Canvas, r: Rect, day: &DayData, pomo: &[Session], map: &BTreeMap<String, String>, now_min: u32, env: &Env) {
+fn draw_strip(cv: &Canvas, r: Rect, day: &DayData, pomo: &[Session], map: &BTreeMap<String, String>, now_min: Option<u32>, env: &Env) {
     let t = env.t;
     cv.fill_rrect(r, r.h / 2.0, t.surface3);
     cv.clip(r);
@@ -313,8 +428,10 @@ fn draw_strip(cv: &Canvas, r: Rect, day: &DayData, pomo: &[Session], map: &BTree
         cv.fill_rect(Rect::new(x, r.y, w, ph), t.accent_strong);
     }
     cv.unclip();
-    let nx = r.x + r.w * now_min as f32 / 1440.0;
-    cv.fill_rect(Rect::new(nx - 0.5, r.y - 2.0, 1.5, r.h + 4.0), t.text);
+    if let Some(now_min) = now_min {
+        let nx = r.x + r.w * now_min as f32 / 1440.0;
+        cv.fill_rect(Rect::new(nx - 0.5, r.y - 2.0, 1.5, r.h + 4.0), t.text);
+    }
 }
 
 fn now_minute(env: &Env) -> u32 {
@@ -339,7 +456,7 @@ impl Widget for Timeline {
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
         let map = env.cfg.opt::<TimelineCfg>(Kind::Timeline.id()).categories;
         let strip = Rect::new(r.x + 10.0, r.cy() - 4.0, STRIP_W, 8.0);
-        draw_strip(cv, strip, &self.day, &self.pomo, &map, now_minute(env), env);
+        draw_strip(cv, strip, &self.day, &self.pomo, &map, Some(now_minute(env)), env);
     }
 
     fn click(&mut self, _at: Pt, _r: Rect, btn: Btn, _mods: Mods, env: &Env) -> bool {
@@ -393,6 +510,7 @@ struct TimelinePanel {
     pomo: Vec<Session>,
     map: BTreeMap<String, String>,
     hover: Option<usize>,
+    nav: DayNav,
 }
 
 const APP_ROW: f32 = 30.0;
@@ -400,12 +518,31 @@ const TL_TOP: f32 = 46.0;
 
 impl TimelinePanel {
     fn new(env: &Env) -> Self {
-        TimelinePanel {
-            day: pull_day(env),
-            pomo: focus::today_sessions(env.now.date_naive()),
+        let mut p = TimelinePanel {
+            day: DayData::default(),
+            pomo: Vec::new(),
             map: env.cfg.opt::<TimelineCfg>(Kind::Timeline.id()).categories,
             hover: None,
+            nav: DayNav::default(),
+        };
+        p.load(env);
+        p
+    }
+
+    /// Reads the day on show. Focus sessions are only stored for today.
+    fn load(&mut self, env: &Env) {
+        let shown = self.nav.shown(env.now.date_naive());
+        self.day = activity::day(shown);
+        self.pomo = focus::today_sessions(shown);
+    }
+
+    fn go(&mut self, forward: bool, env: &Env) -> Reply {
+        let moved = self.nav.step(forward, env.now.date_naive());
+        if moved {
+            self.hover = None;
+            self.load(env);
         }
+        Reply::redraw(moved)
     }
 
     fn apps(&self) -> Vec<(String, u32)> {
@@ -435,8 +572,10 @@ impl Panel for TimelinePanel {
         let x = r.x + ui::PAD;
         let w = r.w - 2.0 * ui::PAD;
         ui::title(cv, Rect::new(x, r.y + 12.0, w, 24.0), "Day timeline", env);
+        self.nav.draw(cv, r, env);
+        let is_today = self.nav.shown(env.now.date_naive()) == env.now.date_naive();
         let strip = Rect::new(x, r.y + TL_TOP, w, 22.0);
-        draw_strip(cv, strip, &self.day, &self.pomo, &self.map, now_minute(env), env);
+        draw_strip(cv, strip, &self.day, &self.pomo, &self.map, is_today.then(|| now_minute(env)), env);
         for h in [0u32, 6, 12, 18, 24] {
             let lx = x + w * h as f32 / 24.0;
             let (rect, align) = match h {
@@ -464,10 +603,12 @@ impl Panel for TimelinePanel {
         }
         let ay = self.apps_y(r);
         ui::divider(cv, x, ay - 22.0 - 2.0, w, env);
-        ui::caption(cv, Rect::new(x, ay - 22.0, w, 20.0), "Apps today (click to change category)", env);
+        let heading = if is_today { "Apps today (click to change category)" } else { "Apps that day (click to change category)" };
+        ui::caption(cv, Rect::new(x, ay - 22.0, w, 20.0), heading, env);
         let apps = self.apps();
         if apps.is_empty() {
-            ui::caption(cv, Rect::new(x, ay, w, APP_ROW), "Nothing recorded yet.", env);
+            let empty = if is_today { "Nothing recorded yet." } else { "Nothing recorded that day." };
+            ui::caption(cv, Rect::new(x, ay, w, APP_ROW), empty, env);
         }
         for (i, (app, m)) in apps.iter().enumerate() {
             let row = self.row_rect(r, i);
@@ -480,9 +621,12 @@ impl Panel for TimelinePanel {
         }
     }
 
-    fn click(&mut self, at: Pt, r: Rect, btn: Btn, _mods: Mods, _env: &Env) -> Reply {
+    fn click(&mut self, at: Pt, r: Rect, btn: Btn, _mods: Mods, env: &Env) -> Reply {
         if btn != Btn::Left {
             return Reply::None;
+        }
+        if let Some(forward) = DayNav::hit(at, r) {
+            return self.go(forward, env);
         }
         let Some(i) = self.hit(at, r) else { return Reply::None };
         let Some((app, _)) = self.apps().into_iter().nth(i) else { return Reply::None };
@@ -497,15 +641,19 @@ impl Panel for TimelinePanel {
         let h = at.and_then(|p| self.hit(p, r));
         let changed = h != self.hover;
         self.hover = h;
-        Reply::redraw(changed)
+        let arrow = self.nav.set_hover(at, r);
+        Reply::redraw(changed || arrow)
+    }
+
+    fn key(&mut self, vk: u16, _mods: Mods, env: &Env) -> Reply {
+        arrow_key(vk).map_or(Reply::None, |forward| self.go(forward, env))
     }
 
     fn notify(&mut self, n: &Note, env: &Env) -> Reply {
         if !matches!(n, Note::Tick | Note::Event(Event::Data { kind: Kind::Timeline, .. })) {
             return Reply::None;
         }
-        self.day = pull_day(env);
-        self.pomo = focus::today_sessions(env.now.date_naive());
+        self.load(env);
         Reply::Redraw
     }
 
@@ -553,6 +701,23 @@ mod tests {
         d.credit(3, "chrome");
         let m = cat_minutes(&d, &BTreeMap::new());
         assert_eq!((m[Cat::Work as usize], m[Cat::Web as usize]), (2, 1));
+    }
+
+    #[test]
+    fn day_browsing_stays_inside_the_saved_month() {
+        let today: NaiveDate = "2026-12-03".parse().unwrap();
+        let mut nav = DayNav::default();
+        assert!(!nav.step(true, today), "nothing after today");
+        assert!(nav.step(false, today));
+        assert_eq!(day_label(nav.shown(today), today), "Yesterday");
+        assert_eq!((0..60).filter(|_| nav.step(false, today)).count(), 28);
+        assert_eq!(nav.shown(today), activity::first_kept(today));
+        assert_eq!(day_label(nav.shown(today), today), "Wed 4 Nov");
+        // A day later the picked day has expired, so the oldest saved one shows instead.
+        let tomorrow = today + Duration::days(1);
+        assert_eq!(nav.shown(tomorrow), activity::first_kept(tomorrow));
+        while nav.step(true, today) {}
+        assert!(nav.picked.is_none(), "back at today it follows the date again");
     }
 
     #[test]

@@ -64,7 +64,7 @@ fn default_popup_icon_size() -> f32 {
     18.0
 }
 fn default_popup_frost() -> f32 {
-    3.5
+    crate::config::PANEL_FROST
 }
 fn default_popup_tint_opacity() -> f32 {
     0.25
@@ -323,7 +323,7 @@ fn draw_row(cv: &mut Canvas, icons: &[TrayIcon], r: Rect, drag: Option<&IconDrag
     let cell = bar_cell_size(env);
     let size = bar_icon_size(env);
     let center = |i: usize| r.x + cell * (i as f32 + 0.5);
-    let dragged = drag.filter(|d| d.active).and_then(|d| icons.iter().position(|ic| tray::pin_matches(&d.key, ic)).map(|i| (d, i)));
+    let dragged = drag.filter(|d| d.active).and_then(|d| Some(d).zip(icons.iter().position(|ic| tray::pin_matches(&d.key, ic))));
     let Some((d, from)) = dragged else {
         for (i, ic) in icons.iter().enumerate() {
             draw_icon(cv, ic, center(i), r.cy(), size, env);
@@ -957,10 +957,6 @@ impl TrayPanel {
 }
 
 impl Panel for TrayPanel {
-    fn glass(&self) -> bool {
-        true
-    }
-
     fn force_solid(&self, env: &Env) -> bool {
         let o = opts(env);
         o.custom_style && !o.popup_glass
@@ -1149,7 +1145,7 @@ impl Panel for TrayPanel {
         if crate::dock::customize::tray_modal_open() {
             return false;
         }
-        !self.suppress_deactivate_until.take().is_some_and(|t| std::time::Instant::now() < t)
+        self.suppress_deactivate_until.take().is_none_or(|t| std::time::Instant::now() >= t)
     }
 
     fn closed(&mut self, _env: &Env) {
@@ -1491,7 +1487,6 @@ mod tests {
         assert_eq!(TrayPanel::rows(8, 4), 2);
 
         let panel = TrayPanel { st: Default::default(), hover: None, hover_settings: false, enabled: true, suppress_deactivate_until: None, drag: None, suppress_click: false };
-        assert!(panel.glass());
         let med = panel.size(&env);
         env.icon = 16.0;
         let small = panel.size(&env);

@@ -4,13 +4,14 @@
 //! stems are stored, never window titles. Locked sessions are covered by the idle cutoff
 //! (widgets do not receive WM_WTSSESSION_CHANGE), and the lock screen's own processes are
 //! ignored. Data is flushed to `store/screentime/YYYY-MM.json` every 5 minutes and when the
-//! last user (ScreenTime / Timeline widget) lets go.
+//! last user (ScreenTime / Timeline widget) lets go. One calendar month is kept; older days
+//! are deleted on the first sample of each day.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Datelike, Local, NaiveDate};
+use chrono::{DateTime, Datelike, Local, Months, NaiveDate};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{CloseHandle, HWND};
 use windows::Win32::System::SystemInformation::GetTickCount;
@@ -110,6 +111,24 @@ fn month_name(ym: &str) -> String {
     format!("screentime/{ym}.json")
 }
 
+/// Oldest day still kept on `today`: one calendar month back, so 28 to 31 days with today.
+pub fn first_kept(today: NaiveDate) -> NaiveDate {
+    today.checked_sub_months(Months::new(1)).and_then(|d| d.succ_opt()).unwrap_or(today)
+}
+
+/// True for a month file name (`2026-10.json`) that holds only months before `first_month`.
+fn expired_month(file: &str, first_month: &str) -> bool {
+    let Some(month) = file.strip_suffix(".json") else { return false };
+    NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d").is_ok_and(|d| ym(d) == month) && month < first_month
+}
+
+/// Drops the days before `first`. Returns true when something was removed.
+fn drop_days_before(m: &mut MonthFile, first: NaiveDate) -> bool {
+    let (first, before) = (first.to_string(), m.days.len());
+    m.days.retain(|day, _| *day >= first);
+    m.days.len() != before
+}
+
 #[derive(Default)]
 struct Ledger {
     months: BTreeMap<String, MonthFile>,
@@ -136,6 +155,26 @@ impl Ledger {
         self.month(&ym(date)).days.get(&date.to_string()).cloned().unwrap_or_default()
     }
 
+    /// Deletes everything older than the month kept on `today`, in memory and on disk.
+    fn prune(&mut self, today: NaiveDate) {
+        let first = first_kept(today);
+        let first_month = ym(first);
+        self.months.retain(|m, _| *m >= first_month);
+        self.dirty.retain(|m| *m >= first_month);
+        let dir = crate::config::data_dir().join("store").join("screentime");
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.file_name().to_str().is_some_and(|n| expired_month(n, &first_month)) {
+                if let Err(e) = std::fs::remove_file(entry.path()) {
+                    crate::log(&format!("screen time: remove old month: {e}"));
+                }
+            }
+        }
+        if drop_days_before(self.month(&first_month), first) {
+            self.dirty.insert(first_month);
+            self.flush();
+        }
+    }
+
     fn flush(&mut self) {
         for key in std::mem::take(&mut self.dirty) {
             if let Some(m) = self.months.get(&key) {
@@ -152,6 +191,7 @@ struct State {
     current: String,
     ledger: Ledger,
     last_flush: Option<Instant>,
+    pruned: Option<NaiveDate>,
 }
 
 thread_local! {
@@ -256,6 +296,11 @@ pub fn sample(now: DateTime<Local>) {
         if s.refs == 0 {
             return;
         }
+        let today = now.date_naive();
+        if s.pruned != Some(today) {
+            s.ledger.prune(today);
+            s.pruned = Some(today);
+        }
         if counts_as_active(idle_ms()) && !s.current.is_empty() {
             let at = (now - chrono::Duration::seconds(30)).naive_local();
             let minute = (chrono::Timelike::num_seconds_from_midnight(&at.time()) / 60) as u16;
@@ -331,6 +376,34 @@ mod tests {
         assert_eq!(exe_stem("C:\\Program Files\\Code\\Code.exe"), "code");
         assert_eq!(exe_stem("notepad"), "notepad");
         assert!(ignored("lockapp") && !ignored("code"));
+    }
+
+    fn date(s: &str) -> NaiveDate {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn keeps_one_calendar_month() {
+        for (today, first, days) in [("2026-12-03", "2026-11-04", 30), ("2027-01-15", "2026-12-16", 31), ("2027-03-31", "2027-03-01", 31), ("2027-03-15", "2027-02-16", 28)] {
+            assert_eq!(first_kept(date(today)), date(first), "{today}");
+            assert_eq!((date(today) - date(first)).num_days() + 1, days, "{today}");
+        }
+    }
+
+    #[test]
+    fn only_older_month_files_and_days_expire() {
+        assert!(expired_month("2026-10.json", "2026-11"));
+        assert!(expired_month("2025-12.json", "2026-11"));
+        for keep in ["2026-11.json", "2026-12.json", "2026-10.json.tmp", "2026-10.bak", "notes.json", "2026-1.json"] {
+            assert!(!expired_month(keep, "2026-11"), "{keep}");
+        }
+        let mut m = MonthFile::default();
+        for d in ["2026-11-02", "2026-11-03", "2026-11-04", "2026-11-30"] {
+            m.days.entry(d.into()).or_default().credit(1, "a");
+        }
+        assert!(drop_days_before(&mut m, date("2026-11-04")));
+        assert_eq!(m.days.keys().collect::<Vec<_>>(), ["2026-11-04", "2026-11-30"]);
+        assert!(!drop_days_before(&mut m, date("2026-11-04")));
     }
 
     #[test]

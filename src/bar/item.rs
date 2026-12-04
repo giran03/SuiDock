@@ -80,6 +80,16 @@ pub struct More {
     pub action: Action,
 }
 
+/// Why a row stands out; set by `pinned`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mark {
+    #[default]
+    None,
+    Pinned,
+    /// Listed on the home page because it was opened lately.
+    Recent,
+}
+
 #[derive(Clone, Debug)]
 pub struct Item {
     /// Stable id; launch counts, pins and hotkeys are keyed by it.
@@ -97,6 +107,7 @@ pub struct Item {
     pub details: Vec<(String, String)>,
     /// Set by `providers::collect`: the provider that made the item.
     pub provider: &'static str,
+    pub mark: Mark,
 }
 
 impl Item {
@@ -112,6 +123,7 @@ impl Item {
             more: Vec::new(),
             details: Vec::new(),
             provider: "",
+            mark: Mark::None,
         }
     }
 

@@ -168,10 +168,6 @@ fn to_px(r: Rect, s: f32) -> RECT {
 }
 
 impl Panel for PreviewPanel {
-    fn glass(&self) -> bool {
-        true
-    }
-
     fn activates(&self) -> bool {
         false
     }
