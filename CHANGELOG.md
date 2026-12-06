@@ -1,5 +1,7 @@
 # Changelog
 
+## 0.1.5 (in development)
+
 ## 0.1.4 (2026-12-07)
 
 ### Added
