@@ -138,6 +138,21 @@ pub(super) fn apply_widget_seg(c: &mut Config, k: Kind, slot: u8, i: usize) {
             o.sort = [AppSort::Default, AppSort::Name, AppSort::Color, AppSort::RunningFirst, AppSort::Recent][i.min(4)];
             c.set_opt(k.id(), &o);
         }
+        (Kind::Apps, 5..=11) => {
+            use crate::widgets::apps::{CountCorner, CountShape, CountShow, CountSize, CountStyle, IndicatorColor, Opts};
+            let mut o: Opts = c.opt(k.id());
+            let n = &mut o.count;
+            match slot {
+                5 => n.show = [CountShow::Off, CountShow::Multiple, CountShow::Always][i.min(2)],
+                6 => n.style = [CountStyle::Solid, CountStyle::Soft, CountStyle::Outline][i.min(2)],
+                7 => n.shape = [CountShape::Pill, CountShape::Square][i.min(1)],
+                8 => n.corner = [CountCorner::TopRight, CountCorner::TopLeft, CountCorner::BottomRight, CountCorner::BottomLeft][i.min(3)],
+                9 => n.size = [CountSize::Small, CountSize::Medium, CountSize::Large][i.min(2)],
+                10 => n.color = [IndicatorColor::Accent, IndicatorColor::AppColor][i.min(1)],
+                _ => n.cap = [9, 99][i.min(1)],
+            }
+            c.set_opt(k.id(), &o);
+        }
         (Kind::Apps, 4) => {
             use crate::widgets::apps::{IndicatorColor, Opts};
             let mut o: Opts = c.opt(k.id());
@@ -159,6 +174,12 @@ pub(super) fn apply_widget_seg(c: &mut Config, k: Kind, slot: u8, i: usize) {
                     o.drive = letter.to_string();
                 }
             }
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::Wifi, 0) => {
+            use crate::widgets::controls::wifi::{WifiClick, WifiOpts};
+            let mut o: WifiOpts = c.opt(k.id());
+            o.click = WifiClick::ALL[i.min(WifiClick::ALL.len() - 1)];
             c.set_opt(k.id(), &o);
         }
         (Kind::Volume, 0) => {
@@ -293,7 +314,17 @@ pub(super) fn apply_widget_toggle(c: &mut Config, k: Kind, slot: u8) {
             o.show_percent = !o.show_percent;
             c.set_opt(k.id(), &o);
         }
-        (Kind::Wifi | Kind::AudioOutput, 0) => {
+        (Kind::Wifi, 0..=3) => {
+            let mut o: crate::widgets::controls::wifi::WifiOpts = c.opt(k.id());
+            match slot {
+                0 => o.show_label = !o.show_label,
+                1 => o.signal_icon = !o.signal_icon,
+                2 => o.middle_toggle = !o.middle_toggle,
+                _ => o.airplane_button = !o.airplane_button,
+            }
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::AudioOutput, 0) => {
             let mut o: crate::widgets::controls::ControlOpts = c.opt(k.id());
             o.show_label = !o.show_label;
             c.set_opt(k.id(), &o);
@@ -455,7 +486,8 @@ pub(super) fn reset_widget(c: &mut Config, k: Kind) {
         Kind::Cpu | Kind::Ram | Kind::Network | Kind::Storage | Kind::Temperature => put::<crate::widgets::monitors::Opts>(c, k.id(), |_, _| {}),
         Kind::Volume => put::<crate::widgets::volume::Opts>(c, k.id(), |_, _| {}),
         Kind::Brightness => put::<crate::widgets::controls::brightness::Opts>(c, k.id(), |_, _| {}),
-        Kind::Wifi | Kind::AudioOutput => put::<crate::widgets::controls::ControlOpts>(c, k.id(), |_, _| {}),
+        Kind::Wifi => put::<crate::widgets::controls::wifi::WifiOpts>(c, k.id(), |_, _| {}),
+        Kind::AudioOutput => put::<crate::widgets::controls::ControlOpts>(c, k.id(), |_, _| {}),
         Kind::Clock => {
             put::<crate::widgets::calendar::CalendarCfg>(c, k.id(), |_, _| {});
             (c.clock_style, c.clock_24h, c.clock_seconds) = (new.clock_style, new.clock_24h, new.clock_seconds);
@@ -533,7 +565,7 @@ impl Customize {
         let frac = |v: f32, min: f32, max: f32| ((v - min) / (max - min)).clamp(0.0, 1.0);
         match k {
             Kind::Apps => {
-                use crate::widgets::apps::{AppSort, IndicatorColor, IndicatorStyle, LabelMode, MiddleAction, Opts};
+                use crate::widgets::apps::{AppSort, CountShow, IndicatorColor, IndicatorStyle, LabelMode, MiddleAction, Opts};
                 let o: Opts = cfg.opt(k.id());
                 let ind = match o.indicator { IndicatorStyle::Dot => 0, IndicatorStyle::Pill => 1, IndicatorStyle::Glow => 2, IndicatorStyle::None => 3 };
                 let ind_c = match o.indicator_color { IndicatorColor::Accent => 0, IndicatorColor::AppColor => 1 };
@@ -558,6 +590,18 @@ impl Customize {
                     chips.push(chip("Pinned apps first", "Sort pinned and running apps separately", o.keep_pinned_first, Id::WidgetOptToggle(k, 3)).off_if(unsorted.then_some("Pick a sort order first")));
                 }
                 b.group(env, "Options", "How app icons and their windows behave", chips);
+                let n = o.count;
+                let pos = |v: usize| Some(v);
+                b.row(ROW_H, "Window count", Some("A number badge for how many windows an app has open"), Ctl::Seg(vec!["Off", "2 or more", "Always"], pos(n.show as usize)), Some(Id::WidgetOptSeg(k, 5)));
+                if n.show != CountShow::Off || searching {
+                    let off = (n.show == CountShow::Off).then_some("Turn on the window count first");
+                    b.row_disabled(ROW_H, "Count style", None, Ctl::Seg(vec!["Solid", "Soft", "Outline"], pos(n.style as usize)), Some(Id::WidgetOptSeg(k, 6)), off);
+                    b.row_disabled(ROW_H, "Count shape", None, Ctl::Seg(vec!["Pill", "Square"], pos(n.shape as usize)), Some(Id::WidgetOptSeg(k, 7)), off);
+                    b.row_disabled(ROW_H, "Count size", None, Ctl::Seg(vec!["Small", "Medium", "Large"], pos(n.size as usize)), Some(Id::WidgetOptSeg(k, 9)), off);
+                    b.row_disabled(ROW_H, "Count color", Some("The accent, or each app's own icon color"), Ctl::Seg(vec!["Accent", "App color"], pos(n.color as usize)), Some(Id::WidgetOptSeg(k, 10)), off);
+                    b.row_disabled(ROW_H, "Count limit", Some("Larger counts read 9+ or 99+"), Ctl::Seg(vec!["9+", "99+"], pos(usize::from(n.cap >= 99))), Some(Id::WidgetOptSeg(k, 11)), off);
+                    pulse_page::chips(b, env, "Count corner", None, ["Top right", "Top left", "Bottom right", "Bottom left"].into_iter().map(str::to_string).collect(), pos(n.corner as usize), Id::WidgetOptSeg(k, 8));
+                }
             }
             Kind::NowPlaying => self.append_media_settings(b, env),
             Kind::Cpu | Kind::Ram | Kind::Network | Kind::Storage | Kind::Temperature => {
@@ -618,7 +662,23 @@ impl Customize {
                 let step = WHEEL_STEPS.iter().position(|&x| x == o.wheel_step);
                 b.row(ROW_H, "Wheel step", None, Ctl::Seg(vec!["1%", "2%", "4%", "5%", "10%"], step), Some(Id::WidgetOptSeg(k, 0)));
             }
-            Kind::Wifi | Kind::AudioOutput => {
+            Kind::Wifi => {
+                use crate::widgets::controls::wifi::WifiOpts;
+                let o: WifiOpts = cfg.opt(k.id());
+                b.row(ROW_H, "Left click", Some("What a click on the icon does"), Ctl::Seg(vec!["Network list", "Switch on/off", "Settings"], Some(o.click.index())), Some(Id::WidgetOptSeg(k, 0)));
+                let chips = vec![
+                    chip("Name", "The network name on the dock", o.show_label, Id::WidgetOptToggle(k, 0)),
+                    chip("Signal strength", "The icon shows how strong the signal is", o.signal_icon, Id::WidgetOptToggle(k, 1)),
+                ];
+                b.group(env, "Show", "What the widget shows", chips);
+                let chips = vec![
+                    chip("Middle-click switches", "Middle-click the icon to turn Wi-Fi on or off", o.middle_toggle, Id::WidgetOptToggle(k, 2)),
+                    chip("Airplane button", "An airplane-mode switch in the network list", o.airplane_button, Id::WidgetOptToggle(k, 3)),
+                ];
+                b.group(env, "Behavior", "Shortcuts and extras", chips);
+                b.actions("Windows", None, vec![action("Windows settings", "open_in_new", Id::WindowsSettings(k))]);
+            }
+            Kind::AudioOutput => {
                 let o: crate::widgets::controls::ControlOpts = cfg.opt(k.id());
                 b.group(env, "Show", "What the widget shows beside its icon", vec![chip("Name", "The network or device name on the dock", o.show_label, Id::WidgetOptToggle(k, 0))]);
                 b.actions("Windows", None, vec![action("Windows settings", "open_in_new", Id::WindowsSettings(k))]);

@@ -258,8 +258,13 @@ fn mark_icon(opts: Opts, p: Provider) -> Option<icons::Icon> {
     }
 }
 
+/// The provider app icon: sized from the bar, then by the widget's own icon scale
+/// (`env.icon` against the dock's base icon size) from *Customize → Style*.
 fn icon_size(env: &Env) -> f32 {
-    (env.bar * 0.46).clamp(14.0, 24.0).round()
+    let base = (env.bar * 0.46).clamp(14.0, 24.0);
+    let dock = env.cfg.icon_size();
+    let scale = if dock > 0.0 { (env.icon / dock).clamp(0.6, 1.6) } else { 1.0 };
+    (base * scale).round()
 }
 
 fn want_icons(opts: Opts, of: impl Iterator<Item = Provider>) {

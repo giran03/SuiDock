@@ -9,4 +9,5 @@ pub mod input;
 pub mod perf;
 pub mod power;
 pub mod radios;
+pub mod wlan;
 pub mod wmi;

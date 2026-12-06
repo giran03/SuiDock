@@ -88,9 +88,10 @@ const fn effect(section: &'static str, name: &'static str, about: &'static str, 
 const MUSIC: &str = "Music pulse";
 
 /// In the order shown; rows of one section are next to each other.
-const EFFECT_ROWS: [EffectRow; 14] = [
+const EFFECT_ROWS: [EffectRow; 15] = [
     effect(MUSIC, "Music pulse", "The dock glows with the sound. Checks the level while on", |e| &mut e.music_pulse),
-    effect("Under the pointer", "Sliding pill", "One highlight glides between icons", |e| &mut e.sliding_pill),
+    effect("Under the pointer", "Highlight pill", "A highlight behind the icon under the pointer", |e| &mut e.hover_pill),
+    effect("Under the pointer", "Sliding pill", "The highlight glides between icons instead of jumping", |e| &mut e.sliding_pill),
     effect("Under the pointer", "Spotlight", "A soft accent light follows the pointer", |e| &mut e.spotlight),
     effect("When things happen", "Press squish", "Icons give way while the button is held", |e| &mut e.press_squish),
     effect("When things happen", "Launch hop", "An app jumps as it starts", |e| &mut e.launch_hop),
@@ -1136,6 +1137,21 @@ fn row_ids(it: &Item) -> Vec<Id> {
     }
 }
 
+/// Whether `hay` has every word of `query` (lower case), ignoring punctuation and spaces, so
+/// "wifi" finds "Wi-Fi" and "dark mode" finds "Dark-mode".
+fn text_matches(hay: &str, query: &str) -> bool {
+    let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let low = hay.to_lowercase();
+    let squashed = plain(&low);
+    query.split_whitespace().all(|w| {
+        let w = w.to_lowercase();
+        low.contains(&w) || {
+            let p = plain(&w);
+            !p.is_empty() && squashed.contains(&p)
+        }
+    })
+}
+
 /// A search result: a row's label, hint, control, id, whether it is disabled, and height.
 type Found = (String, Option<Cow<'static, str>>, Ctl, Option<Id>, bool, f32);
 
@@ -1148,8 +1164,8 @@ fn matching(ctl: Ctl, said: bool, query: &str) -> Option<Ctl> {
             let found: Vec<Chip> = chips.into_iter().filter(|c| c.matches(query)).collect();
             (!found.is_empty()).then_some(Ctl::Multi(found))
         }
-        Ctl::Buttons(actions) => actions.iter().any(|a| a.label.to_lowercase().contains(query)).then_some(Ctl::Buttons(actions)),
-        Ctl::Seg(labels, sel) => labels.iter().any(|l| l.to_lowercase().contains(query)).then_some(Ctl::Seg(labels, sel)),
+        Ctl::Buttons(actions) => actions.iter().any(|a| text_matches(&a.label, query)).then_some(Ctl::Buttons(actions)),
+        Ctl::Seg(labels, sel) => labels.iter().any(|l| text_matches(l, query)).then_some(Ctl::Seg(labels, sel)),
         _ => None,
     }
 }
@@ -2288,9 +2304,9 @@ impl Customize {
             })
             .filter(|&k| {
                 q.is_empty()
-                    || k.name().to_lowercase().contains(&q)
-                    || k.group().to_lowercase().contains(&q)
-                    || widget_desc(k).to_lowercase().contains(&q)
+                    || text_matches(&k.name(), &q)
+                    || text_matches(&k.group(), &q)
+                    || text_matches(&widget_desc(k), &q)
             })
             .collect()
     }
@@ -2322,13 +2338,13 @@ impl Customize {
                 let (_, title, icon, _) = TABS.iter().find(|x| x.0 == tab).copied().unwrap_or(TABS[0]);
                 let mut tb = Builder::new(v.x, v.y, v.w);
                 self.build_tab(tab, &mut tb, r, env);
-                let tab_matches = title.to_lowercase().contains(&gq);
+                let tab_matches = text_matches(&title, &gq);
                 let mut rows: Vec<Found> = Vec::new();
                 for it in tb.items {
                     if let Item::Row { r: row, label, hint, ctl, id, disabled } = it {
                         let said = tab_matches
-                            || label.to_lowercase().contains(&gq)
-                            || hint.as_deref().unwrap_or("").to_lowercase().contains(&gq);
+                            || text_matches(&label, &gq)
+                            || text_matches(&hint.as_deref().unwrap_or(""), &gq);
                         if let Some(ctl) = matching(ctl, said, &gq) {
                             rows.push((label, hint, ctl, id, disabled, row.h));
                         }
@@ -2358,7 +2374,7 @@ impl Customize {
                 .filter_map(|it| {
                     let fresh = !row_ids(&it).iter().any(|id| listed.contains(id));
                     let Item::Row { r: row, label, hint, ctl, id, disabled } = it else { return None };
-                    let said = label.to_lowercase().contains(&gq) || hint.as_deref().unwrap_or("").to_lowercase().contains(&gq);
+                    let said = text_matches(&label, &gq) || text_matches(&hint.as_deref().unwrap_or(""), &gq);
                     (fresh && said).then_some((label, hint, ctl, id, disabled, row.h))
                 })
                 .collect();
@@ -2373,10 +2389,10 @@ impl Customize {
             let widgets: Vec<Kind> = Kind::ALL
                 .into_iter()
                 .filter(|&k| {
-                    k.name().to_lowercase().contains(&gq)
-                        || widget_desc(k).to_lowercase().contains(&gq)
-                        || k.group().to_lowercase().contains(&gq)
-                        || k.id().to_lowercase().contains(&gq)
+                    text_matches(&k.name(), &gq)
+                        || text_matches(&widget_desc(k), &gq)
+                        || text_matches(&k.group(), &gq)
+                        || text_matches(&k.id(), &gq)
                 })
                 .collect();
             if !widgets.is_empty() {
@@ -3366,6 +3382,8 @@ impl Customize {
             }
             ModalTab::Style => self.append_widget_style(&mut b, k, env),
         }
+        // Room under the last row so its buttons do not sit on the card's edge.
+        b.y += 12.0;
         b.end();
         // Everything but the settings themselves: title, preview, switcher and footer.
         let chrome = MODAL_HEAD + stage_height(env) + MODAL_SWITCH_H + MODAL_GAP + MODAL_FOOT;
@@ -5583,7 +5601,20 @@ impl Panel for Customize {
         if self.output_list(r, env).is_some_and(|(_, list, _)| list.contains(at)) {
             return false;
         }
-        at.x >= r.x && at.x <= r.right() && at.y >= r.y && at.y < r.y + HEADER && !Self::close_rect(r).contains(at) && !Self::header_search_rect(r).contains(at)
+        if !(at.x >= r.x && at.x <= r.right() && at.y >= r.y && at.y < r.y + HEADER) {
+            return false;
+        }
+        // A modal card that reaches up into the header is clicked, not dragged by: its close
+        // button would otherwise start moving the window.
+        if self.update_modal.is_some() && Self::update_modal_rect(r).contains(at) {
+            return false;
+        }
+        if let Some(k) = self.modal {
+            if self.build_modal(k, r, env).0.contains(at) {
+                return false;
+            }
+        }
+        !Self::close_rect(r).contains(at) && !Self::header_search_rect(r).contains(at)
     }
 
     fn resized(&mut self, size: (f32, f32), env: &Env) {
@@ -7242,6 +7273,16 @@ mod tests {
         let t = theme::resolve(cfg.style, cfg.theme, true, None, None);
         let env = test_env(&t, cfg);
         acting_ids(&c.build_modal(k, Rect::new(0.0, 0.0, W, H), &env).1)
+    }
+
+    #[test]
+    fn a_search_ignores_punctuation_and_spaces() {
+        assert!(text_matches("Wi-Fi", "wifi"));
+        assert!(text_matches("Wireless connection toggle", "wireless toggle"));
+        assert!(text_matches("Dark mode", "darkmode"));
+        assert!(text_matches("Wi-Fi", "wi-fi"));
+        assert!(!text_matches("Bluetooth", "wifi"));
+        assert!(text_matches("anything", ""));
     }
 
     #[test]

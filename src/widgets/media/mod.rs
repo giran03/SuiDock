@@ -29,6 +29,17 @@ use opts::{ArtStyle, Background, ButtonStyle, Paint, Progress, Transition, Visua
 
 const PAD: f32 = 6.0;
 const BTN: f32 = 26.0;
+
+/// The widget's icon scale (*Customize → Style*): its icon size against the dock's base.
+fn scale(env: &Env) -> f32 {
+    let dock = env.cfg.icon_size();
+    if dock > 0.0 { (env.icon / dock).clamp(0.6, 1.6) } else { 1.0 }
+}
+
+/// Transport button cell, kept inside the bar.
+fn btn(env: &Env) -> f32 {
+    (BTN * scale(env)).round().min((env.bar - 4.0).max(BTN * 0.6))
+}
 const ART_GAP: f32 = 8.0;
 const TEXT_GAP: f32 = 6.0;
 const MAX_TEXT: f32 = 220.0;
@@ -227,11 +238,11 @@ impl NowPlaying {
     }
 
     /// The widget's width without its text, and the pieces that make it up.
-    fn fixed(opts: &Opts, side: f32, buttons: usize) -> f32 {
+    fn fixed(opts: &Opts, side: f32, buttons: usize, btn: f32) -> f32 {
         let art = art::width(opts.art_shown(), side);
         let art = if art > 0.0 { art + ART_GAP } else { 0.0 };
         let viz = if Self::viz_beside(opts) { TEXT_GAP + viz::WIDTH } else { 0.0 };
-        let controls = if buttons > 0 { BTN * buttons as f32 + 4.0 } else { PAD };
+        let controls = if buttons > 0 { btn * buttons as f32 + 4.0 } else { PAD };
         PAD + art + TEXT_GAP + viz + controls
     }
 
@@ -246,14 +257,15 @@ impl NowPlaying {
         let art_w = art::width(opts.art_shown(), side);
         let art = Rect::new(r.x + PAD, r.cy() - side / 2.0, art_w, side);
         let x = if art_w > 0.0 { art.right() + ART_GAP } else { r.x + PAD };
-        let room = (r.w - Self::fixed(opts, side, ids.len())).max(0.0);
+        let room = (r.w - Self::fixed(opts, side, ids.len(), btn(env))).max(0.0);
         let text = Rect::new(x, r.y, room, r.h);
         let beside = Self::viz_beside(opts).then(|| {
             let h = side.min(22.0);
             Rect::new(text.right() + TEXT_GAP, r.cy() - h / 2.0, viz::WIDTH, h)
         });
-        let first = r.right() - 4.0 - BTN * ids.len() as f32;
-        let buttons = ids.into_iter().enumerate().map(|(i, id)| (id, Rect::new(first + BTN * i as f32, r.cy() - BTN / 2.0, BTN, BTN))).collect();
+        let b = btn(env);
+        let first = r.right() - 4.0 - b * ids.len() as f32;
+        let buttons = ids.into_iter().enumerate().map(|(i, id)| (id, Rect::new(first + b * i as f32, r.cy() - b / 2.0, b, b))).collect();
         Parts { wide, art, text, beside, buttons }
     }
 
@@ -319,7 +331,7 @@ impl NowPlaying {
         for &(id, b) in buttons {
             let hovered = self.hover == Some(id);
             if hovered {
-                cv.fill_circle(b.cx(), b.cy(), BTN / 2.0 - 1.0, t.surface3);
+                cv.fill_circle(b.cx(), b.cy(), b.w / 2.0 - 1.0, t.surface3);
             }
             let name = match id {
                 PREVIOUS => "skip_previous",
@@ -333,16 +345,16 @@ impl NowPlaying {
                 match opts.buttons {
                     ButtonStyle::Plain => {}
                     ButtonStyle::Filled => {
-                        cv.fill_circle(b.cx(), b.cy(), BTN / 2.0 - 2.0, t.accent);
+                        cv.fill_circle(b.cx(), b.cy(), b.w / 2.0 - 2.0, t.accent);
                         ink = t.on_accent;
                     }
                     ButtonStyle::Ring => {
-                        cv.stroke_circle(b.cx(), b.cy(), BTN / 2.0 - 2.0, t.surface3, 1.6);
-                        cv.arc(b.cx(), b.cy(), BTN / 2.0 - 2.0, 0.0, share, accent, 1.6);
+                        cv.stroke_circle(b.cx(), b.cy(), b.w / 2.0 - 2.0, t.surface3, 1.6);
+                        cv.arc(b.cx(), b.cy(), b.w / 2.0 - 2.0, 0.0, share, accent, 1.6);
                     }
                 }
             }
-            let size = if id == PLAY && opts.buttons != ButtonStyle::Plain { 17.0 } else { 20.0 };
+            let size = (if id == PLAY && opts.buttons != ButtonStyle::Plain { 17.0 } else { 20.0 }) * b.w / BTN;
             cv.icon(name, b.cx(), b.cy(), size, ink, true);
         }
     }
@@ -369,7 +381,7 @@ impl Widget for NowPlaying {
         let wider = (art::width(opts.art_shown(), side) - side).max(0.0);
         let beside = if Self::viz_beside(&opts) { TEXT_GAP + viz::WIDTH } else { 0.0 };
         let cap = max.min(chosen + wider + beside);
-        let fixed = Self::fixed(&opts, side, Self::button_ids(&opts, info.sources).len());
+        let fixed = Self::fixed(&opts, side, Self::button_ids(&opts, info.sources).len(), btn(env));
         let compact = opts.layout == MediaLayout::Compact;
         let (first, second) = text::lines(&opts, info, self.position(info, Instant::now()));
         let widest = [first, second.filter(|_| !compact)]

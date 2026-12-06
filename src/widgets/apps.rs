@@ -84,6 +84,101 @@ pub enum AppSort {
     Recent,
 }
 
+/// When an app's cell shows how many windows it has open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CountShow {
+    Off,
+    /// Two or more windows.
+    #[default]
+    Multiple,
+    /// Every running app, one window included.
+    Always,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CountStyle {
+    /// Filled with the color, number in the contrasting ink.
+    #[default]
+    Solid,
+    /// A light wash of the color, number in the color.
+    Soft,
+    /// A ring of the color on a dark base.
+    Outline,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CountShape {
+    #[default]
+    Pill,
+    Square,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CountCorner {
+    TopRight,
+    TopLeft,
+    #[default]
+    BottomRight,
+    BottomLeft,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CountSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl CountSize {
+    fn scale(self) -> f32 {
+        match self {
+            CountSize::Small => 0.85,
+            CountSize::Medium => 1.0,
+            CountSize::Large => 1.2,
+        }
+    }
+}
+
+/// The window count's look: set in the Apps settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CountOpts {
+    pub show: CountShow,
+    pub style: CountStyle,
+    pub shape: CountShape,
+    pub corner: CountCorner,
+    pub size: CountSize,
+    /// The accent, or each app's own icon color.
+    pub color: IndicatorColor,
+    /// Counts above this read "N+" (9 or 99).
+    pub cap: u8,
+}
+
+impl Default for CountOpts {
+    fn default() -> Self {
+        CountOpts { show: CountShow::Multiple, style: CountStyle::Solid, shape: CountShape::Pill, corner: CountCorner::BottomRight, size: CountSize::Medium, color: IndicatorColor::Accent, cap: 9 }
+    }
+}
+
+impl CountOpts {
+    /// The text to show for `n` open windows, if any.
+    fn label(&self, n: usize) -> Option<String> {
+        let min = match self.show {
+            CountShow::Off => return None,
+            CountShow::Multiple => 2,
+            CountShow::Always => 1,
+        };
+        let cap = usize::from(self.cap.clamp(9, 99));
+        (n >= min).then(|| if n > cap { format!("{cap}+") } else { n.to_string() })
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -102,6 +197,8 @@ pub struct Opts {
     pub sort: AppSort,
     #[serde(default = "default_true")]
     pub keep_pinned_first: bool,
+    /// How many windows each app has open.
+    pub count: CountOpts,
 }
 
 impl Default for Opts {
@@ -116,6 +213,7 @@ impl Default for Opts {
             hover_preview: true,
             sort: AppSort::Default,
             keep_pinned_first: true,
+            count: CountOpts::default(),
         }
     }
 }
@@ -591,6 +689,52 @@ fn primary_action(c: &Cell, fg: isize) {
 }
 
 /// The running indicator `style` shows for `c`; None for a cell that has none.
+/// Where a count badge of `w`×`h` sits for `corner`, kept inside the cell (`cr`, and `right_lim`
+/// when a label takes the right side). The top right belongs to unread counts when one shows.
+fn count_rect(corner: CountCorner, icon: Rect, cr: Rect, right_lim: f32, w: f32, h: f32, notified: bool) -> Rect {
+    let corner = if notified && corner == CountCorner::TopRight { CountCorner::BottomRight } else { corner };
+    let (x, y) = match corner {
+        CountCorner::TopRight => (icon.right() - w * 0.6, icon.y - 2.0),
+        CountCorner::TopLeft => (icon.x - w * 0.4, icon.y - 2.0),
+        CountCorner::BottomRight => (icon.right() - w * 0.6, icon.bottom() - h + 3.0),
+        CountCorner::BottomLeft => (icon.x - w * 0.4, icon.bottom() - h + 3.0),
+    };
+    let x = x.min(right_lim - w - 1.0).max(cr.x + 1.0);
+    let y = y.max(cr.y + 1.0).min(cr.bottom() - h - 1.0);
+    Rect::new(x, y, w, h)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_count(cv: &mut Canvas, label: &str, o: &CountOpts, icon: Rect, cr: Rect, right_lim: f32, color: theme::C, notified: bool, t: &theme::Tokens) {
+    let s = o.size.scale();
+    let h = (13.0 * s).round();
+    let w = (label.chars().count() as f32 * 5.8 * s + 6.0 * s).max(h).round();
+    let r = count_rect(o.corner, icon, cr, right_lim, w, h, notified);
+    let radius = if o.shape == CountShape::Pill { h / 2.0 } else { (h * 0.28).max(2.0) };
+    let size = 9.5 * s;
+    match o.style {
+        CountStyle::Solid => {
+            cv.fill_rrect(r, radius, color);
+            cv.text(label, r, size, 700, ink_on(color, t), Align::Center);
+        }
+        CountStyle::Soft => {
+            cv.fill_rrect(r, radius, t.surface_solid);
+            cv.fill_rrect(r, radius, color.a(0.28));
+            cv.text(label, r, size, 700, color, Align::Center);
+        }
+        CountStyle::Outline => {
+            cv.fill_rrect(r, radius, t.surface_solid);
+            cv.stroke_rrect(r.inset(0.6, 0.6), radius, color, 1.2);
+            cv.text(label, r, size, 700, color, Align::Center);
+        }
+    }
+}
+
+/// Black or white, whichever reads better on `bg`.
+fn ink_on(bg: theme::C, t: &theme::Tokens) -> theme::C {
+    if theme::contrast(t.on_accent, bg) >= theme::contrast(theme::C::rgb(0xffffff), bg) { t.on_accent } else { theme::C::rgb(0xffffff) }
+}
+
 /// Proportional highlight pill rect and corner radius for an app cell of any dock size.
 pub(crate) fn highlight_rect(cell_r: Rect) -> (Rect, f32) {
     let vx = (cell_r.w * 0.04).clamp(1.0, 3.0);
@@ -1126,6 +1270,21 @@ impl Widget for Apps {
         let _ = x_acc;
         let mut dragged_slot: Option<(Rect, &Cell, usize, f32)> = None;
 
+        /// The accent, or the app's own icon color when asked for and known.
+        fn app_color(mode: IndicatorColor, c: &Cell, icons: &HashMap<String, Option<Pixels>>, hues: &mut HashMap<String, Option<theme::C>>, fallback: theme::C) -> theme::C {
+            if mode != IndicatorColor::AppColor {
+                return fallback;
+            }
+            if let Some(hue) = hues.get(&c.key) {
+                return hue.unwrap_or(fallback);
+            }
+            let hue = icons.get(&c.key).and_then(|o| o.as_ref()).and_then(|px| px.accent());
+            if icons.get(&c.key).and_then(|o| o.as_ref()).is_some() {
+                hues.insert(c.key.clone(), hue);
+            }
+            hue.unwrap_or(fallback)
+        }
+
         #[allow(clippy::too_many_arguments)]
         fn render_cell(
             cv: &mut Canvas,
@@ -1153,20 +1312,7 @@ impl Widget for Apps {
         ) {
             let t = env.t;
             let on = env.cfg.effects;
-            let ind_accent = if opts.indicator_color == IndicatorColor::AppColor {
-                if let Some(hue) = hues.get(&c.key) {
-                    *hue
-                } else if let Some(px) = icons.get(&c.key).and_then(|o| o.as_ref()) {
-                    let hue = px.accent();
-                    hues.insert(c.key.clone(), hue);
-                    hue
-                } else {
-                    None
-                }
-                .unwrap_or(t.accent)
-            } else {
-                t.accent
-            };
+            let ind_accent = app_color(opts.indicator_color, c, icons, hues, t.accent);
             let (pill_r, pill_rad) = highlight_rect(cr);
             if opts.indicator == IndicatorStyle::Glow && c.running() {
                 if c.minimized && !c.flashing && !c.active {
@@ -1183,7 +1329,7 @@ impl Widget for Apps {
                     cv.fill_rrect(pill_r, pill_rad, gc);
                 }
             }
-            if !floating && ((hover == Some(i) && !on.sliding_pill) || hot == Some(i)) {
+            if !floating && ((hover == Some(i) && on.hover_pill && !on.sliding_pill) || hot == Some(i)) {
                 cv.fill_rrect(pill_r, pill_rad, t.surface3);
             }
             let has_label = show_label(c, opts.labels) && cr.w > base + 14.0;
@@ -1268,6 +1414,13 @@ impl Widget for Apps {
                         cv.pop_transform(old);
                     }
                 }
+            }
+            if let Some(lbl) = opts.count.label(c.wins.len()) {
+                let color = app_color(opts.count.color, c, icons, hues, t.accent);
+                let icon_box = Rect::new(cx - size / 2.0, cy - size / 2.0, size, size);
+                let right_lim = if has_label { cr.x + base } else { cr.right() };
+                let notified = env.cfg.app_badges && crate::shell::taskbar_list::badge_for(&c.wins, c.titles.first().map(String::as_str).unwrap_or("")).count.is_some();
+                draw_count(cv, &lbl, &opts.count, icon_box, cr, right_lim, color, notified, t);
             }
             if has_label {
                 let lbl = cell_label(c, fg);
@@ -1651,6 +1804,13 @@ const M_PIN: u32 = 3;
 const M_UNPIN: u32 = 4;
 const M_CLOSE: u32 = 5;
 const M_END_PROCESS: u32 = 6;
+const M_START: u32 = 7;
+const M_FOLDER: u32 = 8;
+const M_COPY_PATH: u32 = 9;
+const M_PROPERTIES: u32 = 14;
+const M_MINIMIZE: u32 = 15;
+const M_MAXIMIZE: u32 = 16;
+const M_RESTORE: u32 = 17;
 /// Recent items use ids from here up.
 const M_RECENT: u32 = 100;
 
@@ -1662,6 +1822,14 @@ struct MenuData {
     new_pin: Pin,
     wins: Vec<isize>,
     recent: Vec<jumplist::Item>,
+}
+
+impl MenuData {
+    /// The file a folder, path or properties entry is about, when there is a real one.
+    fn real_file(&self) -> Option<&str> {
+        let f = self.file.as_str();
+        (!f.is_empty() && !f.starts_with("shell:")).then_some(f)
+    }
 }
 
 /// Opens a recent item with the app: packaged apps through the item's default handler,
@@ -1692,6 +1860,21 @@ fn show_menu(m: MenuData, name: &str, screen: (i32, i32)) {
     } else {
         menu.item(M_PIN, "keep", "Pin to dock");
     }
+    menu.item(M_START, "push_pin", "Pin to Start");
+    if m.real_file().is_some() {
+        menu.sep();
+        menu.item(M_FOLDER, "folder_open", "Open file location");
+        menu.item(M_COPY_PATH, "content_copy", "Copy path");
+        menu.item(M_PROPERTIES, "info", "Properties");
+    }
+    if !m.wins.is_empty() {
+        menu.sep();
+        menu.item(M_MINIMIZE, "minimize", if m.wins.len() > 1 { "Minimize all" } else { "Minimize" });
+        menu.item(M_MAXIMIZE, "crop_square", if m.wins.len() > 1 { "Maximize all" } else { "Maximize" });
+        menu.item(M_RESTORE, "filter_none", if m.wins.len() > 1 { "Restore all" } else { "Restore" });
+        menu.sep();
+    }
+    menu.customize_widget(Kind::Apps);
     menu.customize_dock();
     if !m.wins.is_empty() {
         menu.danger(M_END_PROCESS, "power_settings_new", "End process");
@@ -1717,6 +1900,21 @@ fn run_menu(m: MenuData, cmd: u32) {
                 app::update_config(move |cfg| cfg.pins.retain(|x| *x != p));
             }
         }
+        M_START => launch::shell_verb(&m.file, "pintostartscreen"),
+        M_FOLDER => launch::show_in_folder(m.real_file().unwrap_or_default()),
+        M_COPY_PATH => {
+            if let Some(f) = m.real_file() {
+                super::ui::copy_text(f);
+            }
+        }
+        M_PROPERTIES => {
+            if let Some(f) = m.real_file() {
+                launch::shell_verb(f, "properties");
+            }
+        }
+        M_MINIMIZE => m.wins.into_iter().for_each(launch::minimize),
+        M_MAXIMIZE => m.wins.into_iter().for_each(launch::maximize),
+        M_RESTORE => m.wins.into_iter().for_each(launch::restore),
         M_CLOSE => m.wins.into_iter().for_each(launch::close),
         M_END_PROCESS => launch::end_process(&m.wins),
         c if c >= M_RECENT => {
@@ -2004,6 +2202,38 @@ mod tests {
         apply_sort(&mut cells, AppSort::Recent, false, &icons, &recent_map);
         // Beta is active (fg == 2), Alpha has seq 5, Zed has 0.
         assert_eq!(cells.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Beta", "Alpha", "Zed"]);
+    }
+
+    #[test]
+    fn the_window_count_follows_its_rules() {
+        let mut o = CountOpts::default();
+        assert_eq!(o.label(1), None);
+        assert_eq!(o.label(3).as_deref(), Some("3"));
+        assert_eq!(o.label(12).as_deref(), Some("9+"));
+        o.show = CountShow::Always;
+        assert_eq!(o.label(1).as_deref(), Some("1"));
+        o.cap = 99;
+        assert_eq!(o.label(100).as_deref(), Some("99+"));
+        assert_eq!(o.label(40).as_deref(), Some("40"));
+        o.show = CountShow::Off;
+        assert_eq!(o.label(5), None);
+        let old: Opts = serde_json::from_str(r#"{"indicator":"pill"}"#).unwrap();
+        assert_eq!(old.count, CountOpts::default());
+    }
+
+    #[test]
+    fn the_count_stays_in_its_cell_and_leaves_the_top_right_to_unread_badges() {
+        let cr = Rect::new(0.0, 0.0, 44.0, 48.0);
+        let icon = Rect::new(8.0, 8.0, 28.0, 28.0);
+        for corner in [CountCorner::TopRight, CountCorner::TopLeft, CountCorner::BottomRight, CountCorner::BottomLeft] {
+            let r = count_rect(corner, icon, cr, cr.right(), 20.0, 13.0, false);
+            assert!(r.x >= cr.x && r.right() <= cr.right() && r.y >= cr.y && r.bottom() <= cr.bottom(), "{corner:?} {r:?}");
+        }
+        let free = count_rect(CountCorner::TopRight, icon, cr, cr.right(), 14.0, 13.0, false);
+        let taken = count_rect(CountCorner::TopRight, icon, cr, cr.right(), 14.0, 13.0, true);
+        assert!(taken.y > free.y);
+        let tl = count_rect(CountCorner::TopLeft, icon, cr, cr.right(), 14.0, 13.0, true);
+        assert!(tl.y <= free.y);
     }
 
     #[test]

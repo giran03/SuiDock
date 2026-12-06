@@ -591,7 +591,7 @@ impl Tray {
     fn chevron(&self, env: &Env) -> &'static str {
         let up = env.edge == Edge::Bottom;
         let open = self.st.borrow().open || PANEL_OPEN.load(std::sync::atomic::Ordering::Relaxed);
-        if up != open { "expand_less" } else { "expand_more" }
+        if up == open { "expand_less" } else { "expand_more" }
     }
 }
 
@@ -888,6 +888,16 @@ struct TrayPanel {
     suppress_deactivate_until: Option<std::time::Instant>,
     drag: Option<TrayDrag>,
     suppress_click: bool,
+}
+
+/// The panel host drops a requested panel without calling `closed` when it never opens it (a
+/// click right after the panel deactivated, no anchor, window failure). Dropping also clears the
+/// open flag so the chevron cannot stay flipped with no panel on screen.
+impl Drop for TrayPanel {
+    fn drop(&mut self) {
+        PANEL_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.st.borrow_mut().open = false;
+    }
 }
 
 impl TrayPanel {

@@ -117,6 +117,12 @@ impl Context {
     pub fn customize_dock(&mut self) {
         self.entries.push(customize_entry());
     }
+    /// "<Widget> settings...", which opens that widget's settings window; the menu answers it itself.
+    pub fn customize_widget(&mut self, k: Kind) {
+        if customize::widget_has_settings(k) {
+            self.entries.push(Entry::Item { icon: "tune", label: format!("Customize {}...", k.name().to_lowercase()), act: Act::CustomizeWidget(k), danger: false });
+        }
+    }
     /// A destructive item, drawn in the danger colour.
     pub fn danger(&mut self, id: u32, icon: &'static str, label: impl Into<String>) {
         self.push(id, icon, label.into(), true);

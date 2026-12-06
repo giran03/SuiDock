@@ -11,7 +11,7 @@ use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, IsWindowEnabled, KEYEVENTF_KEYUP, VK_MENU};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{
-    IShellLinkW, ShellExecuteExW, ShellLink, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW,
+    IShellLinkW, ShellExecuteExW, ShellLink, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -59,6 +59,51 @@ pub fn launch(file: &str, args: &str, admin: bool) {
         };
         let _ = ShellExecuteExW(&mut info);
     });
+}
+
+/// Runs a shell verb on `file` ("pintostartscreen", "properties"). Verbs a given file does
+/// not have are ignored by the shell.
+pub fn shell_verb(file: &str, verb: &str) {
+    if file.is_empty() || verb.is_empty() {
+        return;
+    }
+    let (file, verb) = (file.to_string(), verb.to_string());
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let (file, verb) = (HSTRING::from(file), HSTRING::from(verb));
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            // The id-list mask is what makes verbs such as "properties" reach the item.
+            fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_INVOKEIDLIST,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(file.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        let _ = ShellExecuteExW(&mut info);
+    });
+}
+
+/// Opens the file's folder in Explorer with the file selected.
+pub fn show_in_folder(path: &str) {
+    if path.is_empty() || path.starts_with("shell:") {
+        return;
+    }
+    launch("explorer.exe", &format!("/select,\"{path}\""), false);
+}
+
+/// Maximizes a window.
+pub fn maximize(hwnd: isize) {
+    unsafe {
+        let _ = ShowWindowAsync(h(hwnd), SW_MAXIMIZE);
+    }
+}
+
+/// Restores a minimized or maximized window without taking the focus.
+pub fn restore(hwnd: isize) {
+    unsafe {
+        let _ = ShowWindowAsync(h(hwnd), SW_RESTORE);
+    }
 }
 
 /// True when the foreground window (or its owner) is `hwnd`.

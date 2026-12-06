@@ -5,6 +5,7 @@
 pub mod brightness;
 mod radio;
 pub mod sound;
+pub mod wifi;
 pub(crate) mod system;
 
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,8 @@ pub struct ControlOpts {
 
 pub fn create(kind: Kind) -> Box<dyn Widget> {
     match kind {
-        Kind::Wifi | Kind::Bluetooth | Kind::Airplane | Kind::Hotspot => Box::new(radio::RadioWidget::new(kind)),
+        Kind::Wifi => Box::new(wifi::WifiWidget::new()),
+        Kind::Bluetooth | Kind::Airplane | Kind::Hotspot => Box::new(radio::RadioWidget::new(kind)),
         Kind::Brightness => Box::new(brightness::Brightness::new()),
         Kind::ThemeToggle => Box::new(system::ThemeToggle::new()),
         Kind::Dnd => Box::new(system::Dnd::new()),

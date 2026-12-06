@@ -130,6 +130,8 @@ impl Default for HoverOpts {
 #[serde(default)]
 pub struct Effects {
     pub spotlight: bool,
+    /// The highlight behind the item under the pointer; off leaves it unmarked.
+    pub hover_pill: bool,
     pub sliding_pill: bool,
     pub press_squish: bool,
     pub launch_hop: bool,
@@ -149,6 +151,7 @@ impl Default for Effects {
     fn default() -> Self {
         Effects {
             spotlight: false,
+            hover_pill: true,
             sliding_pill: true,
             press_squish: true,
             launch_hop: true,

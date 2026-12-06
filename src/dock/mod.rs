@@ -1743,7 +1743,7 @@ impl Dock {
             multi: self.multi, dock: None,
         };
         // The sliding hover pill goes behind whatever is under the pointer.
-        let pill_target = match (effects.sliding_pill, self.hover, self.hover_pt) {
+        let pill_target = match (effects.sliding_pill && effects.hover_pill, self.hover, self.hover_pt) {
             (true, Some((z, i)), Some(pt)) if !self.dragging() => {
                 let gz = if z >= 100 { 1 } else { z };
                 self.screen_hover_rect(z, i, pt, &env).map(|r| (shape::group(&self.capsules, gz), r))
@@ -1909,7 +1909,7 @@ impl Dock {
                     let slot_tokens = widget_look::effective_tokens(&t, look);
                     let slot_env = Env { t: &slot_tokens, icon: widget_look::effective_icon(env.icon, look), ..env };
                     widget_look::draw_backdrop(&mut cv, r, look, &slot_tokens);
-                    if !effects.sliding_pill && self.hover == Some((zi, i)) && slot.w.hover_pill() {
+                    if effects.hover_pill && !effects.sliding_pill && self.hover == Some((zi, i)) && slot.w.hover_pill() {
                         cv.fill_rrect(r.inset(1.0, 4.0), theme::RADIUS_MD, t.surface3);
                     }
                     let taper = if scrolled && cfg.capsules.carousel_taper && r.w <= env.bar * 1.5 {
@@ -2025,7 +2025,7 @@ impl Dock {
                 let slot_tokens = widget_look::effective_tokens(&t, look);
                 let slot_env = Env { t: &slot_tokens, icon: widget_look::effective_icon(env.icon, look), ..env };
                 widget_look::draw_backdrop(&mut cv, slot.rect, look, &slot_tokens);
-                if !effects.sliding_pill && self.hover == Some((zi, i)) && slot.w.hover_pill() {
+                if effects.hover_pill && !effects.sliding_pill && self.hover == Some((zi, i)) && slot.w.hover_pill() {
                     cv.fill_rrect(slot.rect.inset(1.0, 4.0), theme::RADIUS_MD, t.surface3);
                 }
                 slot.w.draw(&mut cv, slot.content_rect(), &slot_env);
@@ -2584,7 +2584,7 @@ impl Dock {
             self.dirty_own();
         }
         if rh.is_some() {
-            if self.hover.take().is_some() {
+            if self.forget_hover(cfg) {
                 self.dirty_own();
             }
             return;
@@ -2594,7 +2594,7 @@ impl Dock {
             d.active |= started;
             let (active, kind) = (d.active, d.kind);
             if started {
-                self.hover = None;
+                self.forget_hover(cfg);
                 self.tooltip.hide();
                 self.release_press(cfg);
             }
@@ -2629,7 +2629,7 @@ impl Dock {
                     (false, false)
                 };
                 if dragging.0 {
-                    if self.hover.take().is_some() {
+                    if self.forget_hover(cfg) {
                         self.tooltip.hide();
                     }
                     if drags_items(kind) {
@@ -2672,7 +2672,7 @@ impl Dock {
         }
         // The spotlight follows the pointer; the pill moves when what is under it does.
         redraw |= cfg.effects.spotlight && self.hover_pt != Some(p);
-        if cfg.effects.sliding_pill && !redraw {
+        if cfg.effects.sliding_pill && cfg.effects.hover_pill && !redraw {
             let under = h.and_then(|(z, i)| self.screen_hover_rect(z, i, p, &self.env(&t, cfg)));
             redraw = under != self.fx.pill.target();
         }
@@ -2682,15 +2682,21 @@ impl Dock {
         }
     }
 
-    fn on_leave(&mut self, cfg: &Config) {
+    /// Drops the hovered widget and tells it, so its hover effects (wave, lift, tilt,
+    /// magnify) settle back instead of staying held. True when one was hovered.
+    fn forget_hover(&mut self, cfg: &Config) -> bool {
+        let Some((z, i)) = self.hover.take() else { return false };
         let t = self.tokens;
         let env = self.env(&t, cfg);
-        if let Some((z, i)) = self.hover.take() {
-            if let Some(s) = self.slot_at_mut(z, i) {
-                let cr = s.content_rect();
-                s.w.hover(None, cr, &env);
-            }
+        if let Some(s) = self.slot_at_mut(z, i) {
+            let cr = s.content_rect();
+            s.w.hover(None, cr, &env);
         }
+        true
+    }
+
+    fn on_leave(&mut self, cfg: &Config) {
+        self.forget_hover(cfg);
         if self.resize_hover.take().is_some() {
             self.dirty_own();
         }

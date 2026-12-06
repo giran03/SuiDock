@@ -87,6 +87,13 @@ const FRONT_TIMER_ID: usize = 2;
 const FRONT_MS: u32 = 500;
 const FRONT_FULLSCREEN_MS: u32 = 2000;
 const ANNOUNCE_TIMER_ID: usize = 3;
+const LATE_TIMER_ID: usize = 4;
+/// Apps that were busy or slow to start when first asked are asked again, but only the
+/// ones with no icon yet, so a registered app never removes and re-adds its icon again.
+const LATE_MS: u32 = 8000;
+const LATE_SWEEPS: u8 = 2;
+/// Most message-only windows looked at in one sweep.
+const MAX_MESSAGE_WINDOWS: usize = 512;
 /// Apps are asked for their icons once the dock's own start-up calls into Explorer, which
 /// need our window out of the way, are over.
 const ANNOUNCE_MS: u32 = 1500;
@@ -439,6 +446,7 @@ thread_local! {
     static PENDING: Cell<bool> = const { Cell::new(false) };
     /// How many `direct` calls are running.
     static DIRECT: Cell<u32> = const { Cell::new(0) };
+    static LATE_LEFT: Cell<u8> = const { Cell::new(0) };
     static REASKING: RefCell<Reasks> = RefCell::new(Reasks::default());
     static WRITER: RefCell<tray_saved::Writer> = RefCell::new(tray_saved::Writer::default());
 }
@@ -838,19 +846,49 @@ fn explorer_rect() -> RECT {
     rc
 }
 
-/// Asks running apps to re-add their icons (TaskbarCreated to every top-level window
-/// except ours, so the dock and this host don't react to their own broadcast).
-fn announce() {
-    unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> windows::core::BOOL {
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid != lp.0 as u32 {
-            let _ = PostMessageW(Some(hwnd), msg_taskbar_created(), WPARAM(0), LPARAM(0));
+/// Asks running apps to re-add their icons (TaskbarCreated to every top-level and
+/// message-only window except ours, so the dock and this host don't react to their own
+/// broadcast). With `unregistered_only`, windows of processes that already have an icon are
+/// left alone.
+fn announce(unregistered_only: bool) {
+    struct Ask {
+        me: u32,
+        skip: std::collections::HashSet<u32>,
+        msg: u32,
+    }
+    impl Ask {
+        fn post(&self, hwnd: HWND) {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            if pid != self.me && !self.skip.contains(&pid) {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), self.msg, WPARAM(0), LPARAM(0));
+                }
+            }
         }
+    }
+    unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> windows::core::BOOL {
+        (*(lp.0 as *const Ask)).post(hwnd);
         windows::core::BOOL(1)
     }
+    let skip = if unregistered_only {
+        TABLE.with(|t| t.try_borrow().map(|t| t.iter().map(|i| i.pid).filter(|&p| p != 0).collect()).unwrap_or_default())
+    } else {
+        Default::default()
+    };
+    let ask = Ask { me: unsafe { GetCurrentProcessId() }, skip, msg: msg_taskbar_created() };
     unsafe {
-        let _ = EnumWindows(Some(each), LPARAM(GetCurrentProcessId() as isize));
+        let _ = EnumWindows(Some(each), LPARAM(&ask as *const Ask as isize));
+        // Some apps listen on a message-only window, which a broadcast does not reach.
+        let mut after: Option<HWND> = None;
+        for _ in 0..MAX_MESSAGE_WINDOWS {
+            let Ok(w) = FindWindowExW(Some(HWND_MESSAGE), after, None, None) else { break };
+            if w.0.is_null() {
+                break;
+            }
+            ask.post(w);
+            after = Some(w);
+        }
     }
 }
 
@@ -868,6 +906,7 @@ fn recreate() {
 }
 
 fn announce_soon(h: HWND) {
+    LATE_LEFT.with(|l| l.set(LATE_SWEEPS));
     unsafe {
         SetTimer(Some(h), ANNOUNCE_TIMER_ID, ANNOUNCE_MS, None);
     }
@@ -888,8 +927,29 @@ fn reask(h: HWND) {
     }
 }
 
+/// Icons whose image could not be read when they arrived (the app may have been busy or
+/// swapped the handle) get another try; only those, once per timer tick.
+fn retry_images() {
+    let changed_any = TABLE.with(|t| {
+        let Ok(mut t) = t.try_borrow_mut() else { return false };
+        let mut any = false;
+        for ic in t.iter_mut().filter(|i| i.pixels.is_none() && i.hicon != 0) {
+            if let Some(px) = Live.pixels(ic.hicon) {
+                ic.pixels = Some(Rc::new(px));
+                ic.serial = Live.serial();
+                any = true;
+            }
+        }
+        any
+    });
+    if changed_any {
+        changed();
+    }
+}
+
 fn on_timer(h: HWND) {
     prune();
+    retry_images();
     // The dev watcher and a crash end the process without `stop`.
     remember(false);
     reask(h);
@@ -987,7 +1047,24 @@ unsafe fn tray_message(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let _ = KillTimer(Some(h), ANNOUNCE_TIMER_ID);
             if host() == Some(h) {
                 keep_front(h);
-                announce();
+                announce(false);
+                if LATE_LEFT.with(Cell::get) > 0 {
+                    SetTimer(Some(h), LATE_TIMER_ID, LATE_MS, None);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == LATE_TIMER_ID => {
+            if host() == Some(h) && DIRECT.with(Cell::get) == 0 {
+                keep_front(h);
+                announce(true);
+            }
+            if LATE_LEFT.with(|l| {
+                l.set(l.get().saturating_sub(1));
+                l.get()
+            }) == 0
+            {
+                let _ = KillTimer(Some(h), LATE_TIMER_ID);
             }
             LRESULT(0)
         }
