@@ -1,6 +1,26 @@
 # Changelog
 
-## 0.1.4 (in development)
+## 0.1.4 (2026-12-07)
+
+### Added
+
+- **Wi-Fi network list**: clicking the Wi-Fi widget now opens a list of nearby networks, like the Windows taskbar flyout. Connect to a saved or open network in one click, enter the password for a new one, and see signal strength and security for each. A wrong password leaves no half-saved network behind.
+- Wi-Fi widget settings: choose what a left click does (*Network list*, *Switch on/off* or *Settings*), show the network name, show signal strength in the icon, switch Wi-Fi with a middle-click, and add an airplane-mode button to the list.
+- **Window count badges**: a number on each app's icon shows how many windows it has open, in the accent color. In the Apps widget's settings, choose when it shows (*Off*, *2 or more*, *Always*), its style (*Solid*, *Soft*, *Outline*), shape, size, corner, color (accent or the app's own icon color) and limit (9+ or 99+).
+- **Highlight pill switch** (*Customize > Effects > Highlight pill*): turn the hover highlight behind an icon on or off.
+- Running apps' right-click menu: *Customize apps*, *Pin to Start*, *Open file location*, *Copy path*, *Properties*, and *Minimize*, *Maximize* and *Restore* for all of the app's windows.
+
+### Changed
+
+- Widget search ignores punctuation and spaces, so "wifi" finds "Wi-Fi".
+- AI limits app icons and the Now playing buttons follow the widget's icon size.
+- Widget settings have more room at the bottom.
+
+### Fixed
+
+- The system tray arrow no longer stays on the wrong icon after the tray popup closes without a click.
+- Hover effects (wave, lift, tilt, magnify) now settle back to normal when the pointer leaves the dock, including across the dock's edge or when a drag starts.
+- Apps with *minimize to tray* are found more reliably. SuiDock asks apps that were slow to start to show their tray icon again, reaches apps that listen on hidden windows, and retries an icon whose image could not be read.
 
 ## 0.1.3 (2026-12-04)
 
