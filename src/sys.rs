@@ -171,6 +171,7 @@ pub fn primary_monitor() -> RECT {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MonitorDesc {
     pub device: String,
+    pub friendly_name: Option<String>,
     pub rect: RECT,
     pub primary: bool,
 }
@@ -191,12 +192,74 @@ impl MonitorDesc {
         } else {
             short.to_string()
         };
+        let head = match self.friendly_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(friendly) => format!("{name} · {friendly}"),
+            None => name,
+        };
         if self.primary {
-            format!("{name} · {w}×{h} (Primary)")
+            format!("{head} · {w}×{h} (Primary)")
         } else {
-            format!("{name} · {w}×{h}")
+            format!("{head} · {w}×{h}")
         }
     }
+}
+
+fn wide_z(slice: &[u16]) -> String {
+    let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    String::from_utf16_lossy(&slice[..len]).trim().to_string()
+}
+
+fn monitor_friendly_names() -> std::collections::HashMap<String, String> {
+    use windows::Win32::Devices::Display::{
+        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+        DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+    };
+    let mut map = std::collections::HashMap::new();
+    let (mut path_count, mut mode_count) = (0u32, 0u32);
+    if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) }.is_err() || path_count == 0 {
+        return map;
+    }
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+    if unsafe { QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut path_count, paths.as_mut_ptr(), &mut mode_count, modes.as_mut_ptr(), None) }.is_err() {
+        return map;
+    }
+    for path in &paths[..path_count as usize] {
+        let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            },
+            ..Default::default()
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut src.header) } != 0 {
+            continue;
+        }
+        let gdi_name = wide_z(&src.viewGdiDeviceName);
+        if gdi_name.is_empty() {
+            continue;
+        }
+        let mut tgt = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: path.targetInfo.id,
+            },
+            ..Default::default()
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut tgt.header) } == 0 {
+            let friendly = wide_z(&tgt.monitorFriendlyDeviceName);
+            if !friendly.is_empty() {
+                map.entry(gdi_name).or_insert(friendly);
+            }
+        }
+    }
+    map
 }
 
 /// Every active monitor with its device name and bounds, primary first.
@@ -212,13 +275,17 @@ pub fn monitor_descs() -> Vec<MonitorDesc> {
             let len = mi.szDevice.iter().position(|&c| c == 0).unwrap_or(mi.szDevice.len());
             let device = String::from_utf16_lossy(&mi.szDevice[..len]);
             let primary = (mi.monitorInfo.dwFlags & 1) != 0;
-            v.push(MonitorDesc { device, rect: mi.monitorInfo.rcMonitor, primary });
+            v.push(MonitorDesc { device, friendly_name: None, rect: mi.monitorInfo.rcMonitor, primary });
         }
         BOOL(1)
     }
     let mut v: Vec<MonitorDesc> = Vec::new();
     unsafe {
         let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut v as *mut _ as isize));
+    }
+    let names = monitor_friendly_names();
+    for m in &mut v {
+        m.friendly_name = names.get(&m.device).cloned();
     }
     if let Some(i) = v.iter().position(|m| m.primary) {
         if i != 0 {
@@ -297,5 +364,25 @@ mod tests {
         refresh_cached_settings();
         assert_eq!(CACHED_DARK.load(Ordering::Relaxed), 0);
         assert_eq!(CACHED_ACCENT.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn monitor_label_includes_friendly_name_inline() {
+        let rect = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let with_name = MonitorDesc {
+            device: r"\\.\DISPLAY2".into(),
+            friendly_name: Some("DELL U2723QE".into()),
+            rect,
+            primary: false,
+        };
+        assert_eq!(with_name.label(), "Display 2 · DELL U2723QE · 1920×1080");
+
+        let primary_no_name = MonitorDesc {
+            device: r"\\.\DISPLAY1".into(),
+            friendly_name: None,
+            rect,
+            primary: true,
+        };
+        assert_eq!(primary_no_name.label(), "Display 1 · 1920×1080 (Primary)");
     }
 }

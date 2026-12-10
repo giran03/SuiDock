@@ -47,6 +47,13 @@ fn percent(w: &Window, now: i64) -> Option<u8> {
     (!w.expired(now) && w.used.is_finite()).then(|| w.used.clamp(0.0, 100.0).round() as u8)
 }
 
+/// Returns `(shown_pct, used_pct)` respecting `remaining`.
+fn percent_for(w: &Window, now: i64, remaining: bool) -> (Option<u8>, Option<u8>) {
+    let used = percent(w, now);
+    let shown = if remaining { used.map(|p| 100 - p) } else { used };
+    (shown, used)
+}
+
 fn percent_text(pct: Option<u8>) -> String {
     pct.map_or_else(|| UNKNOWN.to_string(), |p| format!("{p}%"))
 }
@@ -155,6 +162,7 @@ fn dock_windows<'a>(s: &'a Snapshot, group: &str) -> Vec<&'a Window> {
 struct Meter {
     label: String,
     pct: Option<u8>,
+    used: Option<u8>,
 }
 
 /// What the bar shows for one connected provider, or for one of its pools.
@@ -185,7 +193,7 @@ fn pool_tag(group: &str) -> &'static str {
 }
 
 /// A provider's cells: one, or one for each pool picked.
-fn cells_of(p: Provider, v: &View, pools: Pools, now: i64) -> Vec<Cell> {
+fn cells_of(p: Provider, v: &View, pools: Pools, remaining: bool, now: i64) -> Vec<Cell> {
     let chosen: Vec<Option<&'static str>> = match p {
         Provider::Antigravity => pools.groups().iter().map(|g| Some(*g)).collect(),
         _ => vec![None],
@@ -205,12 +213,13 @@ fn cells_of(p: Provider, v: &View, pools: Pools, now: i64) -> Vec<Cell> {
                         Some(g) => format!("{} {}", pool_tag(g), w.span_label()),
                         None => w.span_label(),
                     };
-                    Meter { label, pct: percent(w, now) }
+                    let (pct, used) = percent_for(w, now, remaining);
+                    Meter { label, pct, used }
                 })
                 .collect();
             if meters.is_empty() {
                 let label = pool.filter(|_| paired).map_or(UNKNOWN, pool_tag);
-                meters.push(Meter { label: label.into(), pct: None });
+                meters.push(Meter { label: label.into(), pct: None, used: None });
             }
             Cell { provider: p, pool, meters, dim: v.snapshot.is_none() || v.stale(now) }
         })
@@ -218,7 +227,7 @@ fn cells_of(p: Provider, v: &View, pools: Pools, now: i64) -> Vec<Cell> {
 }
 
 fn cells(opts: Opts, view: fn(Provider) -> View, now: i64) -> Vec<Cell> {
-    opts.on_dock().flat_map(|p| cells_of(p, &view(p), opts.pools, now)).collect()
+    opts.on_dock().flat_map(|p| cells_of(p, &view(p), opts.pools, opts.remaining, now)).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -390,15 +399,32 @@ fn number_color(pct: Option<u8>, t: &Tokens) -> crate::theme::C {
     pct.filter(|&p| limits::level(f32::from(p)) != Level::Ok).map_or(t.text, |p| styles::color(p, t))
 }
 
+/// Resolves effective tokens, replacing `accent` with the playing song's cover color when
+/// enabled, or the configured preset/custom color otherwise.
+fn effective_tokens(opts: Opts, base: &Tokens) -> Tokens {
+    let mut tok = *base;
+    if opts.sync_now_playing {
+        if let Some([a, _]) = crate::dock::song_tint::playing_colors(std::time::Instant::now()) {
+            tok.accent = a;
+            return tok;
+        }
+    }
+    if let Some(rgb) = opts.color {
+        tok.accent = crate::theme::C::rgb(rgb);
+    }
+    tok
+}
+
 fn draw_cells(cv: &mut Canvas, r: Rect, env: &Env, cells: &[Cell]) {
-    let t = env.t;
+    let opts = Opts::of(env.cfg);
+    let tok = effective_tokens(opts, env.t);
+    let t = &tok;
     let (detail, rects) = cell_rects(env, cells, r);
     if detail == Detail::Icon {
         let worst = cells.iter().filter(|c| !c.dim).flat_map(|c| &c.meters).filter_map(|m| m.pct).max();
         cv.icon("speed", r.cx(), r.cy(), env.icon, number_color(worst, t), false);
         return;
     }
-    let opts = Opts::of(env.cfg);
     let (style, time) = (opts.style, frame_time(opts));
     for (c, area) in cells.iter().zip(rects) {
         let cols = Columns::of(env, c, detail);
@@ -441,7 +467,7 @@ fn draw_cells(cv: &mut Canvas, r: Rect, env: &Env, cells: &[Cell]) {
                 x += cols.bar + GAP;
             }
             if cols.pct > 0.0 {
-                cv.text(&percent_text(m.pct), Rect::new(x, row.y, cols.pct + 1.0, row.h), METER_SIZE, 600, number_color(m.pct, t), Align::Trailing);
+                cv.text(&percent_text(m.pct), Rect::new(x, row.y, cols.pct + 1.0, row.h), METER_SIZE, 600, number_color(m.used, t), Align::Trailing);
             }
         }
         if c.dim {
@@ -465,7 +491,7 @@ fn short_state(v: &View) -> Option<String> {
 }
 
 /// One cell on one line: its windows with their countdowns.
-fn provider_tip(p: Provider, pool: Option<&str>, v: &View, now: i64) -> String {
+fn provider_tip(p: Provider, pool: Option<&str>, v: &View, remaining: bool, now: i64) -> String {
     let mut parts = Vec::new();
     let mut name = p.name().to_string();
     if let Some(s) = &v.snapshot {
@@ -473,10 +499,12 @@ fn provider_tip(p: Provider, pool: Option<&str>, v: &View, now: i64) -> String {
         if let Some(g) = group.filter(|g| !g.is_empty() && (pool.is_some() || groups(s).len() > 1)) {
             name = format!("{name} ({g})");
         }
+        let suffix = if remaining { " left" } else { "" };
         for w in group.map(|g| dock_windows(s, g)).unwrap_or_default() {
             let reset = reset_text(w, now);
             let reset = if reset.is_empty() { reset } else { format!(", {reset}") };
-            parts.push(format!("{} {}{reset}", w.span_label(), percent_text(percent(w, now))));
+            let (pct, _) = percent_for(w, now, remaining);
+            parts.push(format!("{} {}{suffix}{reset}", w.span_label(), percent_text(pct)));
         }
         if v.stale(now) {
             parts.push(format!("read {}", age(now - s.fetched_at)));
@@ -490,13 +518,15 @@ fn provider_tip(p: Provider, pool: Option<&str>, v: &View, now: i64) -> String {
 
 /// Every connected provider on one line, for when the pointer is on none in particular.
 fn summary_tip(opts: Opts, view: fn(Provider) -> View, now: i64) -> String {
+    let suffix = if opts.remaining { " left" } else { "" };
     let parts: Vec<String> = opts
         .on_dock()
         .map(|p| {
             let v = view(p);
             let number = |w: &Window| {
                 let left = w.resets_at.filter(|&t| t > now).map(|t| format!(" ({})", countdown(t - now))).unwrap_or_default();
-                format!("{} {}{left}", w.span_label(), percent_text(percent(w, now)))
+                let (pct, _) = percent_for(w, now, opts.remaining);
+                format!("{} {}{suffix}{left}", w.span_label(), percent_text(pct))
             };
             let pooled: Vec<String> = v
                 .snapshot
@@ -595,7 +625,7 @@ impl Widget for AiLimits {
         // Each provider's half of the gap between two belongs to it.
         let under = rects.iter().position(|c| at.x >= c.x - BETWEEN / 2.0 && at.x < c.right() + BETWEEN / 2.0);
         Some(match under {
-            Some(i) => provider_tip(cells[i].provider, cells[i].pool, &(self.view)(cells[i].provider), now),
+            Some(i) => provider_tip(cells[i].provider, cells[i].pool, &(self.view)(cells[i].provider), opts.remaining, now),
             None => summary_tip(opts, self.view, now),
         })
     }
@@ -609,16 +639,17 @@ impl Widget for AiLimits {
             want_icons(opts, opts.enabled());
         }
         let changed = data_changed(n);
+        let music_changed = matches!(n, Note::Event(Event::Media(_) | Event::Artwork { .. })) && Opts::of(env.cfg).sync_now_playing;
         if matches!(n, Note::Tick) {
             poll_scheduled(env);
         }
-        if !(changed || matches!(n, Note::Tick | Note::Setting)) {
+        if !(changed || music_changed || matches!(n, Note::Tick | Note::Setting)) {
             return false;
         }
         let cells = self.cells(env);
         let differs = cells != self.shown;
         self.shown = cells;
-        changed || differs
+        changed || music_changed || differs
     }
 
     fn tick_ms(&self, env: &Env) -> Option<u32> {
@@ -713,6 +744,8 @@ enum Action {
     Motion,
     /// App icons or letters.
     Icons,
+    /// Show remaining quota instead of used percentage.
+    Remaining,
     /// Connecting every installed tool by itself.
     Auto(bool),
     /// Leaves a connected provider off the dock (true) or puts it back.
@@ -736,7 +769,7 @@ enum El {
     /// One already wrapped line.
     Text(String, Tone),
     Group(String),
-    Window { label: String, pct: Option<u8>, reset: String, dim: bool },
+    Window { label: String, pct: Option<u8>, used: Option<u8>, reset: String, dim: bool },
     Tile { style: Style, selected: bool },
     /// The button that hides a provider from the dock.
     Eye { provider: Provider, hidden: bool },
@@ -808,6 +841,8 @@ struct Section {
     hidden: bool,
     /// The Antigravity pools picked for the dock.
     pools: Pools,
+    /// Show remaining quota instead of used percentage.
+    remaining: bool,
     view: View,
 }
 
@@ -882,7 +917,8 @@ fn section(l: &mut Layout, s: &Section, inner: f32, now: i64, measure: &dyn Fn(&
             l.push(0.0, inner, LINE + 2.0, El::Group(g.to_string()));
         }
         for w in snap.windows.iter().filter(|w| w.group == g) {
-            l.push(0.0, inner, METER_BLOCK, El::Window { label: w.span_label(), pct: percent(w, now), reset: reset_text(w, now), dim });
+            let (pct, used) = percent_for(w, now, s.remaining);
+            l.push(0.0, inner, METER_BLOCK, El::Window { label: w.span_label(), pct, used, reset: reset_text(w, now), dim });
         }
     }
     if snap.windows.is_empty() {
@@ -897,12 +933,16 @@ fn section(l: &mut Layout, s: &Section, inner: f32, now: i64, measure: &dyn Fn(&
     text(l, &updated, Tone::Faint);
 }
 
-/// Under the providers: the switch for connecting by itself, and how long a connection lasts.
-fn auto_switch(l: &mut Layout, on: bool, measure: &dyn Fn(&str, f32, u32) -> f32) {
+/// Under the providers: the switch for showing remaining quota, connecting by itself,
+/// and how long a connection lasts.
+fn auto_switch(l: &mut Layout, on: bool, remaining: bool, measure: &dyn Fn(&str, f32, u32) -> f32) {
     let inner = W - 2.0 * ui::PAD;
     l.height += 8.0;
     l.push(0.0, inner, 1.0, El::Divider);
     l.height += 8.0;
+    let rem_label = if remaining { "Show remaining: on" } else { "Show remaining: off" };
+    l.push(0.0, inner, BUTTON_H, El::Button { label: rem_label, action: Action::Remaining, primary: remaining });
+    l.height += 6.0;
     let label = if on { "Connect automatically: on" } else { "Connect automatically: off" };
     l.push(0.0, inner, BUTTON_H, El::Button { label, action: Action::Auto(!on), primary: on });
     l.height += 4.0;
@@ -1031,11 +1071,13 @@ fn draw_el(cv: &mut Canvas, r: Rect, el: &El, hovered: Option<Action>, env: &Env
             cv.text(line, r, ui::SMALL, 400, color, Align::Leading);
         }
         El::Group(name) => cv.text(name, r, ui::SMALL, 600, t.text2, Align::Leading),
-        El::Window { label, pct, reset, dim } => {
+        El::Window { label, pct, used, reset, dim } => {
             if *dim {
                 cv.push_opacity(0.5);
             }
             let opts = Opts::of(env.cfg);
+            let tok = effective_tokens(opts, env.t);
+            let t = &tok;
             let (style, time) = (opts.style, frame_time(opts));
             let indent = match () {
                 () if opts.upright() => style.column_width() + 11.0,
@@ -1047,7 +1089,7 @@ fn draw_el(cv: &mut Canvas, r: Rect, el: &El, hovered: Option<Action>, env: &Env
             let lw = cv.measure(label, Font::Text, ui::SMALL + 0.5, 600).ceil() + 2.0;
             cv.text(label, Rect { w: lw, ..row }, ui::SMALL + 0.5, 600, t.text, Align::Leading);
             cv.text(reset, Rect::new(row.x + lw + 8.0, row.y, (row.w - lw - 56.0).max(0.0), row.h), ui::SMALL, 400, t.text3, Align::Leading);
-            cv.text(&percent_text(*pct), Rect::new(row.right() - 44.0, row.y, 44.0, row.h), ui::BODY, 600, number_color(*pct, t), Align::Trailing);
+            cv.text(&percent_text(*pct), Rect::new(row.right() - 44.0, row.y, 44.0, row.h), ui::BODY, 600, number_color(*used, t), Align::Trailing);
             if opts.upright() {
                 styles::column(cv, Rect::new(r.x + 1.0, r.y + 3.0, style.column_width() + 1.0, PANEL_DIAL), style, *pct, time, t);
             } else if style.is_dial() {
@@ -1132,12 +1174,13 @@ impl LimitsPanel {
                 connected: opts.has(p),
                 hidden: opts.hides(p),
                 pools: opts.pools,
+                remaining: opts.remaining,
                 view: (self.view)(p),
             })
             .collect();
         let measure = |s: &str, size: f32, weight: u32| env.measure(s, Font::Text, size, weight);
         let mut l = layout(&sections, env.now.timestamp(), &measure);
-        auto_switch(&mut l, opts.auto, &measure);
+        auto_switch(&mut l, opts.auto, opts.remaining, &measure);
         l
     }
 
@@ -1181,6 +1224,12 @@ impl LimitsPanel {
             Action::Motion => {
                 return crate::app::defer(|| {
                     limits::toggle_motion();
+                    panel::refresh();
+                })
+            }
+            Action::Remaining => {
+                return crate::app::defer(|| {
+                    limits::toggle_remaining();
                     panel::refresh();
                 })
             }
@@ -1366,7 +1415,7 @@ mod tests {
 
     /// A provider's first cell with the default pools.
     fn cell(p: Provider, v: &View, now: i64) -> Cell {
-        cells_of(p, v, Pools::default(), now).remove(0)
+        cells_of(p, v, Pools::default(), false, now).remove(0)
     }
 
     fn config(claude: bool, codex: bool, antigravity: bool) -> Config {
@@ -1454,7 +1503,7 @@ mod tests {
     #[allow(clippy::type_complexity)]
     fn antigravity_shows_the_pools_picked_for_it() {
         let shown = |pools, v: &View| -> Vec<(Option<&str>, Vec<(String, Option<u8>)>)> {
-            cells_of(Provider::Antigravity, v, pools, NOW).into_iter().map(|c| (c.pool, c.meters.into_iter().map(|m| (m.label, m.pct)).collect())).collect()
+            cells_of(Provider::Antigravity, v, pools, false, NOW).into_iter().map(|c| (c.pool, c.meters.into_iter().map(|m| (m.label, m.pct)).collect())).collect()
         };
         let m = |label: &str, pct| (label.to_string(), pct);
         let v = sample(Provider::Antigravity);
@@ -1470,8 +1519,18 @@ mod tests {
         cfg.set_opt(Kind::AiLimits.id(), &Opts { pools: Pools::Both, ..Opts::of(&cfg) });
         let both = summary_tip(Opts::of(&cfg), sample, NOW);
         assert!(both.contains("Gemini 5h 12%") && both.contains("; Claude & GPT 5h"), "{both}");
-        let tip = provider_tip(Provider::Antigravity, Some("Claude & GPT"), &v, NOW);
+        let tip = provider_tip(Provider::Antigravity, Some("Claude & GPT"), &v, false, NOW);
         assert!(tip.starts_with("Antigravity (Claude & GPT): 5h"), "{tip}");
+    }
+
+    #[test]
+    fn remaining_mode_inverts_display_pct_and_keeps_used() {
+        let v = sample(Provider::Antigravity);
+        let rem = cells_of(Provider::Antigravity, &v, Pools::Gemini, true, NOW);
+        assert_eq!(rem[0].meters[0].pct, Some(88));
+        assert_eq!(rem[0].meters[0].used, Some(12));
+        let tip = provider_tip(Provider::Antigravity, Some("Gemini"), &v, true, NOW);
+        assert!(tip.contains("5h 88% left"), "{tip}");
     }
 
     #[test]
@@ -1550,6 +1609,7 @@ mod tests {
             if opts.antigravity {
                 wanted.extend(Pools::ALL.map(Action::Pools));
             }
+            wanted.push(Action::Remaining);
             wanted.push(Action::Auto(true));
             assert_eq!(actions, wanted);
             let refresh = refresh_rect(r);

@@ -29,11 +29,37 @@ const VALUE_W: f32 = 60.0;
 pub struct Opts {
     pub show_percent: bool,
     pub wheel_step: u32,
+    pub wheel_enabled: bool,
+    pub invert_wheel: bool,
+    /// Per-monitor scroll wheel targets keyed by `MonInfo::name` (absent = enabled).
+    pub wheel_monitors: std::collections::BTreeMap<String, bool>,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Self { show_percent: false, wheel_step: 4 }
+        Self {
+            show_percent: false,
+            wheel_step: 4,
+            wheel_enabled: true,
+            invert_wheel: false,
+            wheel_monitors: Default::default(),
+        }
+    }
+}
+
+impl Opts {
+    /// Whether scroll-wheel adjustments apply to `monitor_name`.
+    pub fn targets_monitor(&self, monitor_name: &str) -> bool {
+        self.wheel_monitors.get(monitor_name).copied().unwrap_or(true)
+    }
+
+    /// Enables or disables scroll-wheel adjustments for `monitor_name`.
+    pub fn set_target_monitor(&mut self, monitor_name: &str, on: bool) {
+        if on {
+            self.wheel_monitors.remove(monitor_name);
+        } else {
+            self.wheel_monitors.insert(monitor_name.to_string(), false);
+        }
     }
 }
 
@@ -85,7 +111,9 @@ impl Widget for Brightness {
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
         if self.opts.show_percent {
-            if let Some(first) = self.mons.borrow().first() {
+            let mons = self.mons.borrow();
+            let shown = mons.iter().find(|m| self.opts.targets_monitor(&m.name)).or_else(|| mons.first());
+            if let Some(first) = shown {
                 let cell = icon_cell(env);
                 cv.icon("brightness_6", r.x + cell / 2.0, r.cy(), env.icon, env.t.text, false);
                 let pct = format!("{}%", first.pct);
@@ -118,17 +146,31 @@ impl Widget for Brightness {
     }
 
     fn wheel(&mut self, delta: f32, _at: Pt, _r: Rect, _env: &Env) -> bool {
-        let mut mons = self.mons.borrow_mut();
-        for (i, m) in mons.iter_mut().enumerate() {
-            m.pct = stepped_by(m.pct, delta, self.opts.wheel_step);
-            display::set(i, m.pct);
+        if !self.opts.wheel_enabled {
+            return false;
         }
-        !mons.is_empty()
+        let eff_delta = if self.opts.invert_wheel { -delta } else { delta };
+        let mut mons = self.mons.borrow_mut();
+        let mut any = false;
+        for (i, m) in mons.iter_mut().enumerate() {
+            if !self.opts.targets_monitor(&m.name) {
+                continue;
+            }
+            m.pct = stepped_by(m.pct, eff_delta, self.opts.wheel_step);
+            display::set(i, m.pct);
+            any = true;
+        }
+        any
     }
 
     fn tooltip(&self, _at: Pt, _r: Rect, _env: &Env) -> Option<String> {
         let mons = self.mons.borrow();
-        let first = mons.first()?;
+        let targeted: Vec<&MonInfo> = mons.iter().filter(|m| self.opts.targets_monitor(&m.name)).collect();
+        if targeted.len() == 1 {
+            let m = targeted[0];
+            return Some(format!("Brightness ({}) · {}%", m.name, m.pct));
+        }
+        let first = targeted.first().copied().or_else(|| mons.first())?;
         Some(format!("Brightness · {}%", first.pct))
     }
 
@@ -154,14 +196,18 @@ impl Widget for Brightness {
     }
 
     fn menu(&self, _env: &Env) -> Vec<MenuItem> {
-        vec![MenuItem::new(0, "Show percentage", self.opts.show_percent)]
+        vec![
+            MenuItem::new(0, "Show percentage", self.opts.show_percent),
+            MenuItem::new(1, "Scroll wheel adjusts brightness", self.opts.wheel_enabled),
+        ]
     }
 
     fn menu_pick(&mut self, id: u32, _env: &Env) -> bool {
-        if id != 0 {
-            return false;
+        match id {
+            0 => self.opts.show_percent = !self.opts.show_percent,
+            1 => self.opts.wheel_enabled = !self.opts.wheel_enabled,
+            _ => return false,
         }
-        self.opts.show_percent = !self.opts.show_percent;
         self.save_opts();
         true
     }
@@ -491,8 +537,14 @@ mod tests {
         assert_eq!(o, Opts::default());
         assert!(!o.show_percent);
         assert_eq!(o.wheel_step, 4);
+        assert!(o.wheel_enabled);
+        assert!(!o.invert_wheel);
+        assert!(o.targets_monitor("DELL U2723QE"));
 
-        let custom = Opts { show_percent: true, wheel_step: 5 };
+        let mut custom = Opts { show_percent: true, wheel_step: 5, wheel_enabled: false, invert_wheel: true, ..Default::default() };
+        custom.set_target_monitor("DELL U2723QE", false);
+        assert!(!custom.targets_monitor("DELL U2723QE"));
+        assert!(custom.targets_monitor("Built-in display"));
         let json = serde_json::to_string(&custom).unwrap();
         let back: Opts = serde_json::from_str(&json).unwrap();
         assert_eq!(custom, back);

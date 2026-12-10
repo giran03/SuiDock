@@ -554,6 +554,39 @@ pub fn segmented(cv: &Canvas, r: Rect, labels: &[&str], pill: Option<SegPill>, h
     }
 }
 
+/// Segmented control with a leading icon and label in each segment.
+pub fn segmented_icons(cv: &Canvas, r: Rect, items: &[(&str, &str)], pill: Option<SegPill>, hovered: Option<usize>, env: &Env) {
+    let t = env.t;
+    let n = items.len().max(1) as f32;
+    cv.fill_rrect(r, theme::RADIUS_SM, t.surface2);
+    cv.stroke_rrect(r.inset(0.5, 0.5), theme::RADIUS_SM, t.line, 1.0);
+    let w = (r.w - 4.0) / n;
+    let seg = |pos: f32| Rect::new(r.x + 2.0 + pos * w, r.y + 2.0, w, r.h - 4.0);
+    let cover = |i: usize| pill.map_or(0.0, |p| (1.0 - (p.pos - i as f32).abs()).clamp(0.0, 1.0));
+    if let Some(i) = hovered.filter(|&i| i < items.len() && cover(i) < 1.0) {
+        cv.fill_rrect(seg(i as f32), theme::RADIUS_SM - 2.0, t.surface3);
+    }
+    if let Some(p) = pill {
+        cv.fill_rrect(seg(p.pos.clamp(0.0, n - 1.0)), theme::RADIUS_SM - 2.0, p.fill);
+    }
+    for (i, (icon, label)) in items.iter().enumerate() {
+        let c = cover(i);
+        let fg = pill.map_or(t.text2, |p| t.text2.lerp(p.ink, c));
+        let weight = if c > 0.5 { 600 } else { 500 };
+        let cell = seg(i as f32);
+        let lw = env.measure(label, Font::Text, SMALL + 0.5, weight);
+        let icon_w = 13.5;
+        let gap = 4.0;
+        let total = (icon_w + gap + lw).min((cell.w - 6.0).max(icon_w));
+        let start_x = cell.cx() - total * 0.5;
+        cv.icon(icon, start_x + icon_w * 0.5, cell.cy(), 13.5, fg, c > 0.5);
+        let text_w = (total - icon_w - gap).max(0.0);
+        if text_w > 4.0 {
+            cv.text(label, Rect::new(start_x + icon_w + gap, cell.y, text_w, cell.h), SMALL + 0.5, weight, fg, Align::Leading);
+        }
+    }
+}
+
 /// Which option of a `segmented` control in `r` with `n` options is under `p`.
 pub fn segmented_hit(r: Rect, n: usize, p: Pt) -> Option<usize> {
     if n == 0 || !r.contains(p) {
@@ -606,6 +639,7 @@ pub struct Scroll {
     drag: Option<ScrollDrag>,
     last_step: Option<std::time::Instant>,
     last_wheel: Option<std::time::Instant>,
+    last_wheel_dir: f32,
     wheel_boost: f32,
     suppress_click: bool,
     coasting: bool,
@@ -633,7 +667,8 @@ impl Scroll {
         self.wheel_as(delta, content_h, view_h, crate::sys::animations_enabled())
     }
 
-    fn wheel_as(&mut self, delta: f32, content_h: f32, view_h: f32, animated: bool) -> bool {
+    /// Applies a wheel delta with a custom base-speed multiplier and animation flag.
+    pub fn wheel_scaled(&mut self, delta: f32, content_h: f32, view_h: f32, speed: f32, animated: bool) -> bool {
         let max = (content_h - view_h).max(0.0);
         self.max_off = max;
         if max <= 0.0 || delta == 0.0 {
@@ -646,20 +681,21 @@ impl Scroll {
             return changed;
         }
         let now = std::time::Instant::now();
-        let same_dir = (self.target - self.offset) * (-delta) > 0.0;
-        if same_dir && self.last_wheel.is_some_and(|t| now.duration_since(t).as_millis() < 180) {
-            self.wheel_boost = (self.wheel_boost.max(1.0) + 0.25).min(2.2);
+        let same_dir = self.last_wheel_dir * delta > 0.0;
+        if same_dir && self.last_wheel.is_some_and(|t| now.duration_since(t).as_millis() < 220) {
+            self.wheel_boost = (self.wheel_boost.max(1.0) + 0.35).min(3.0);
         } else {
             self.wheel_boost = 1.0;
         }
         self.last_wheel = Some(now);
+        self.last_wheel_dir = delta.signum();
         let base = if !self.coasting && (self.target - self.offset).abs() > 0.5 {
             self.target
         } else {
             self.offset
         };
         self.coasting = false;
-        let next = (base - delta * ROW * 1.45 * self.wheel_boost).clamp(0.0, max);
+        let next = (base - delta * ROW * 1.45 * speed * self.wheel_boost).clamp(0.0, max);
         if !animated {
             let changed = (next - self.offset).abs() > 0.01;
             self.offset = next;
@@ -675,6 +711,10 @@ impl Scroll {
             self.last_step = Some(std::time::Instant::now());
         }
         changed
+    }
+
+    fn wheel_as(&mut self, delta: f32, content_h: f32, view_h: f32, animated: bool) -> bool {
+        self.wheel_scaled(delta, content_h, view_h, 1.0, animated)
     }
 
     /// Smoothly scrolls to `target` (clamped to valid range); returns true when changed.
@@ -878,7 +918,7 @@ impl Scroll {
             }
         } else if (self.target - self.offset).abs() > 0.2 || self.velocity.abs() > 2.0 {
             self.coasting = false;
-            const OMEGA: f32 = 10.5;
+            const OMEGA: f32 = 13.5;
             const STEP: f32 = 1.0 / 240.0;
             let mut left = dt;
             while left > 0.0 {
@@ -1725,6 +1765,17 @@ mod tests {
         }
         assert!(!s.animating_inner(true));
         assert!((s.offset - s.target).abs() < 0.01);
+    }
+
+    #[test]
+    fn scroll_wheel_scaled_ramps_and_snaps_when_unanimated() {
+        let mut s = Scroll::default();
+        assert!(s.wheel_scaled(-1.0, 1200.0, 200.0, 1.65, false));
+        let first = s.offset;
+        assert!((first - ROW * 1.45 * 1.65).abs() < 0.01);
+        assert!(!s.animating_inner(false));
+        assert!(s.wheel_scaled(-1.0, 1200.0, 200.0, 1.65, false));
+        assert!(s.offset - first > first);
     }
 
     #[test]

@@ -125,7 +125,7 @@ pub fn layout_with(
         rooms[e.gap.zone] = Some((at, e.gap.width));
     }
     let shaped = env.cfg.effective_shape();
-    let y = shape::content_y(shaped, env.edge);
+    let y = shape::content_y_for(env.cfg);
     // Space between the outermost capsules and the sides of the screen.
     let side = shape::side_margin(shaped);
     let h = env.bar;
@@ -241,10 +241,19 @@ pub fn layout_with(
         inline_widths[idx] = outer_w;
     }
     // What the docks on each side of the bar take, each with the gap beside it.
-    let beside = |side_of: crate::config::InlineSide| -> f32 {
-        inline.iter().zip(&inline_widths).filter(|(d, _)| d.placement == side_of).map(|(_, w)| w + gap_w).sum()
-    };
-    let (beside_left, beside_right) = if capsules { (0.0, 0.0) } else { (beside(crate::config::InlineSide::Left), beside(crate::config::InlineSide::Right)) };
+    let beside_l: f32 = inline
+        .iter()
+        .zip(&inline_widths)
+        .filter(|(d, _)| matches!(d.placement, crate::config::InlineSide::BesideLeft | crate::config::InlineSide::Left))
+        .map(|(_, w)| w + gap_w)
+        .sum();
+    let beside_r: f32 = inline
+        .iter()
+        .zip(&inline_widths)
+        .filter(|(d, _)| matches!(d.placement, crate::config::InlineSide::Right | crate::config::InlineSide::BesideRight))
+        .map(|(_, w)| w + gap_w)
+        .sum();
+    let (beside_left, beside_right) = if capsules { (0.0, 0.0) } else { (beside_l, beside_r) };
     let shared = beside_left + beside_right > 0.0;
     let mut content_widths = [0.0f32; 3];
     // Where a continuous bar lies when it is not floating: it spans the edge, less its
@@ -468,13 +477,30 @@ pub fn layout_with(
         let main_idx = out.iter().position(|c| c.1 == 1);
         let main_rect = main_idx.map(|i| out[i].0);
         let main_w = main_rect.map_or(0.0, |r| r.w);
-        let left_inline_w: f32 = inline.iter().enumerate().filter(|(_, d)| d.placement == crate::config::InlineSide::Left).map(|(i, _)| inline_widths[i] + gap_w).sum();
-        let right_inline_w: f32 = inline.iter().enumerate().filter(|(_, d)| d.placement == crate::config::InlineSide::Right).map(|(i, _)| inline_widths[i] + gap_w).sum();
-        let total_group_w = left_inline_w + main_w + right_inline_w;
-        let min_c = if let Some(lc) = out.iter().find(|c| c.1 == 0) { lc.0.right() + gap_w } else { gap_w };
-        let max_c = if let Some(rc) = out.iter().find(|c| c.1 == 2) { (rc.0.x - gap_w).max(min_c) } else { width - gap_w };
+        let sum_side = |side: crate::config::InlineSide| -> f32 {
+            inline.iter().enumerate().filter(|(_, d)| d.placement == side).map(|(i, _)| inline_widths[i] + gap_w).sum()
+        };
+        let beside_left_w = sum_side(crate::config::InlineSide::BesideLeft);
+        let left_inline_w = sum_side(crate::config::InlineSide::Left);
+        let right_inline_w = sum_side(crate::config::InlineSide::Right);
+        let beside_right_w = sum_side(crate::config::InlineSide::BesideRight);
         // Floating side capsules hug the centre group, so they move out to clear the inline docks.
         let hug = floating && capsules;
+        let total_group_w = if hug {
+            beside_left_w + left_inline_w + main_w + right_inline_w + beside_right_w
+        } else {
+            left_inline_w + main_w + right_inline_w
+        };
+        let min_c = if let Some(lc) = out.iter().find(|c| c.1 == 0) {
+            lc.0.right() + gap_w + beside_left_w
+        } else {
+            gap_w + beside_left_w
+        };
+        let max_c = if let Some(rc) = out.iter().find(|c| c.1 == 2) {
+            (rc.0.x - gap_w - beside_right_w).max(min_c)
+        } else {
+            (width - gap_w - beside_right_w).max(min_c)
+        };
         // Without a main centre capsule, the last inline dock's trailing gap is not part of the group.
         let extent = total_group_w - if main_idx.is_none() { gap_w } else { 0.0 };
         let mut gx = if !capsules && !floating {
@@ -527,6 +553,28 @@ pub fn layout_with(
             inline_out[idx] = InlineDockOut { rect: r, inner, content_w: icw };
         };
 
+        if hug {
+            for (idx, &pl) in placements.iter().enumerate() {
+                if pl == crate::config::InlineSide::BesideLeft {
+                    place_inline(idx, gx);
+                    gx += inline_widths[idx] + gap_w;
+                }
+            }
+        } else if beside_left_w > 0.0 {
+            let mut bx = if !capsules && !floating {
+                room.left
+            } else if let Some(lc) = out.iter().find(|c| c.1 == 0) {
+                lc.0.right() + gap_w
+            } else {
+                gap_w
+            };
+            for (idx, &pl) in placements.iter().enumerate() {
+                if pl == crate::config::InlineSide::BesideLeft {
+                    place_inline(idx, bx);
+                    bx += inline_widths[idx] + gap_w;
+                }
+            }
+        }
         for (idx, &pl) in placements.iter().enumerate() {
             if pl == crate::config::InlineSide::Left {
                 place_inline(idx, gx);
@@ -571,6 +619,29 @@ pub fn layout_with(
             if pl == crate::config::InlineSide::Right {
                 place_inline(idx, gx);
                 gx += inline_widths[idx] + gap_w;
+            }
+        }
+        if hug {
+            for (idx, &pl) in placements.iter().enumerate() {
+                if pl == crate::config::InlineSide::BesideRight {
+                    place_inline(idx, gx);
+                    gx += inline_widths[idx] + gap_w;
+                }
+            }
+        } else if beside_right_w > 0.0 {
+            let right_edge = if !capsules && !floating {
+                room.right
+            } else if let Some(rc) = out.iter().find(|c| c.1 == 2) {
+                rc.0.x - gap_w
+            } else {
+                width - gap_w
+            };
+            let mut bx = right_edge - (beside_right_w - gap_w);
+            for (idx, &pl) in placements.iter().enumerate() {
+                if pl == crate::config::InlineSide::BesideRight {
+                    place_inline(idx, bx);
+                    bx += inline_widths[idx] + gap_w;
+                }
             }
         }
         for o in &inline_out {

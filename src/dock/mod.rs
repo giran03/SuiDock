@@ -12,7 +12,7 @@ pub mod panel;
 mod popup;
 pub(crate) mod pulse;
 pub(crate) mod shape;
-mod song_tint;
+pub(crate) mod song_tint;
 mod uia;
 pub(crate) mod widget_look;
 
@@ -55,6 +55,18 @@ struct InlineDock {
     rect: Rect,
     inner: Rect,
     content_w: f32,
+    scroll: f32,
+    scroll_target: f32,
+}
+
+impl InlineDock {
+    fn overflow(&self) -> f32 {
+        if self.scroll_on_overflow {
+            (self.content_w - self.inner.w).max(0.0)
+        } else {
+            0.0
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +106,8 @@ const T_PULSE: usize = 8;
 const T_ACTIVITY: usize = 9;
 /// The next frame of an animated picture on a widget.
 const T_PICTURE: usize = 10;
+/// Delayed taskbar re-hide ticks after a display change, while Explorer rebuilds its bars.
+const T_TASKBAR_REASSERT: usize = 11;
 /// How often the music pulse reads the output level while nothing plays, and the soonest
 /// it does with the software renderer, which redraws less often. While something plays the
 /// look's smoothness sets the pace.
@@ -244,6 +258,8 @@ pub struct Dock {
     reveal_zone: Option<usize>,
     /// The Start window being kept at this dock's button, and the retries left.
     start_menu: Option<(isize, u32)>,
+    /// Remaining delayed taskbar re-hide ticks after a display change.
+    reassert_left: u8,
     /// Edge and monitor this dock is registered on as the shell's auto-hide bar.
     autohide: Option<(Edge, RECT)>,
     msg_taskbar_created: u32,
@@ -367,6 +383,8 @@ fn monitor_of(hwnd: Option<HWND>) -> RECT {
 
 impl Dock {
     pub fn create(gpu: &Gpu, cfg: &Config, monitor: RECT, primary: bool) -> Result<Dock> {
+        let monitor_device = crate::sys::monitor_device_at(monitor);
+        let cfg = &*cfg.for_monitor(&monitor_device);
         let class = w!("SuiDock.Dock");
         let t0 = Instant::now();
         let mark = |s: &str| {
@@ -474,6 +492,7 @@ impl Dock {
                 reveal: [Spring::new(0.0, 0.32, 1.0); 3],
                 reveal_zone: None,
                 start_menu: None,
+                reassert_left: 0,
                 msg_taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
                 msg_shellhook: RegisterWindowMessageW(w!("SHELLHOOK")),
                 motion: crate::sys::animations_enabled(),
@@ -686,6 +705,7 @@ impl Dock {
 
     fn build_widgets(&mut self, cfg: &Config) {
         // Keep existing widget instances (and their state) when only the order changed.
+        let old_inline: Vec<(String, f32, f32)> = self.inline_docks.iter().map(|d| (d.id.clone(), d.scroll, d.scroll_target)).collect();
         let mut old: Vec<Slot> = self
             .zones
             .iter_mut()
@@ -759,6 +779,7 @@ impl Dock {
                 };
                 slots.push(slot);
             }
+            let (scroll, scroll_target) = old_inline.iter().find(|(id, _, _)| id == &cd.id).map_or((0.0, 0.0), |(_, s, t)| (*s, *t));
             self.inline_docks.push(InlineDock {
                 id: cd.id.clone(),
                 placement: cd.placement,
@@ -771,6 +792,8 @@ impl Dock {
                 rect: Rect::default(),
                 inner: Rect::default(),
                 content_w: 0.0,
+                scroll,
+                scroll_target,
             });
         }
         let kinds: Vec<Kind> = self.zones.iter().flatten().chain(self.inline_docks.iter().flat_map(|d| d.slots.iter())).map(|s| s.w.kind()).collect();
@@ -803,6 +826,7 @@ impl Dock {
 
     pub fn reconfigure(&mut self, gpu: &Gpu, cfg: &Config) {
         self.monitor_device = crate::sys::monitor_device_at(self.monitor);
+        let cfg = &*cfg.for_monitor(&self.monitor_device);
         self.active_profile = self.effective_profile(cfg);
         let prev_widths: Vec<(Option<usize>, f32)> = [None, Some(0), Some(1), Some(2)]
             .into_iter()
@@ -895,6 +919,7 @@ impl Dock {
     }
 
     pub fn with_env<R>(&self, cfg: &Config, f: impl FnOnce(&Env) -> R) -> R {
+        let cfg = &*cfg.for_monitor(&self.monitor_device);
         let t = self.tokens;
         let mut env = self.env(&t, cfg);
         env.dock = Some(self);
@@ -967,13 +992,21 @@ impl Dock {
                 self.shown.snap(1.0);
             }
         }
+        let head = (shape::pop_headroom(cfg) * self.scale).round() as i32;
+        let surf_h = h + head;
+        if head > 0 {
+            match cfg.edge {
+                Edge::Bottom => rc.top -= head,
+                Edge::Top => rc.bottom += head,
+            }
+        }
         if self.primary {
             self.watch_work_area(WORK_AREA_SOON_MS);
         }
         self.window = rc;
         self.move_window(cfg);
         let w = (rc.right - rc.left).max(1) as u32;
-        if let Err(e) = self.surface.resize(gpu, w, h as u32, self.scale * 96.0) {
+        if let Err(e) = self.surface.resize(gpu, w, surf_h as u32, self.scale * 96.0) {
             crate::log(&format!("resize: {e}"));
             if crate::render::is_device_lost(&e) {
                 app::recover_gpu();
@@ -1002,13 +1035,22 @@ impl Dock {
             Some(spans) => gaps::set(self.hwnd, self.window, spans),
             None => gaps::remove(self.hwnd),
         }
+        let head = (shape::pop_headroom(cfg) * self.scale).round() as i32;
+        let (bar_top, bar_bottom) = if head > 0 && self.hover.is_none() {
+            match cfg.edge {
+                Edge::Bottom => (head.min(height), height),
+                Edge::Top => (0, (height - head).max(0)),
+            }
+        } else {
+            (0, height)
+        };
         let next = if cfg.minimal && !dragging {
             let out = self.reveal.map(|s| s.target > 0.0 || s.value > 0.001);
             let parts = shape::minimal_region(&self.capsules, out, width as f32 / self.scale, height as f32 / self.scale, cfg.edge, cfg.effective_shape());
             let px = |v: f32| (v * self.scale).round() as i32;
             Some(parts.iter().map(|r| [px(r.x), px(r.y), px(r.right()), px(r.bottom())]).collect())
         } else {
-            spans.map(|v| v.into_iter().map(|(a, b)| [a, 0, b, height]).collect())
+            spans.map(|v| v.into_iter().map(|(a, b)| [a, bar_top, b, bar_bottom]).collect())
         };
         if next == self.region {
             return;
@@ -1516,6 +1558,66 @@ impl Dock {
         self.resolve_tokens(cfg);
         let t = self.tokens;
         self.relayout(&t, cfg);
+        // Smooth horizontal scroll, edge auto-pan, and snap-to-slot for overflowing custom docks.
+        {
+            let mut panning = false;
+            let step = crate::widgets::icon_cell(&self.env(&t, cfg));
+            let hover_pt = self.hover_pt;
+            let edge_pan = cfg.capsules.custom_caps && cfg.capsules.scroll_edge_pan;
+            let snap = cfg.capsules.scroll_snap;
+            let motion = self.motion;
+            for idock in self.inline_docks.iter_mut() {
+                let overflow = idock.overflow();
+                if overflow <= 0.5 {
+                    idock.scroll = 0.0;
+                    idock.scroll_target = 0.0;
+                    continue;
+                }
+                let inner = idock.inner;
+                if edge_pan {
+                    if let Some(hp) = hover_pt {
+                        if inner.contains(hp) {
+                            let edge_w = 18.0_f32.min(inner.w * 0.15);
+                            if hp.x < inner.x + edge_w {
+                                let factor = ((inner.x + edge_w - hp.x) / edge_w).clamp(0.0, 1.0);
+                                idock.scroll_target -= 240.0 * factor * dt;
+                                panning = true;
+                            } else if hp.x > inner.right() - edge_w {
+                                let factor = ((hp.x - (inner.right() - edge_w)) / edge_w).clamp(0.0, 1.0);
+                                idock.scroll_target += 240.0 * factor * dt;
+                                panning = true;
+                            }
+                        }
+                    }
+                }
+                idock.scroll_target = idock.scroll_target.clamp(0.0, overflow);
+                let diff = idock.scroll_target - idock.scroll;
+                if motion && diff.abs() > 0.2 {
+                    let alpha = 1.0 - (-18.0 * dt).exp();
+                    idock.scroll += diff * alpha;
+                    moving = true;
+                } else {
+                    idock.scroll = idock.scroll_target;
+                    if snap && !panning {
+                        let mut snapped = (idock.scroll_target / step).round() * step;
+                        if (overflow - idock.scroll_target).abs() < (snapped - idock.scroll_target).abs() || idock.scroll_target >= overflow - 0.5 {
+                            snapped = overflow;
+                        }
+                        snapped = snapped.clamp(0.0, overflow);
+                        if (snapped - idock.scroll_target).abs() > 0.25 {
+                            idock.scroll_target = snapped;
+                            moving = true;
+                        } else {
+                            idock.scroll = snapped;
+                            idock.scroll_target = snapped;
+                        }
+                    }
+                }
+            }
+            if panning {
+                moving = true;
+            }
+        }
         // Smooth horizontal scroll, edge auto-pan, and snap-to-slot for overflowing separate capsules.
         if cfg.capsules.custom_caps && cfg.capsules.scroll_enabled {
             let mut panning = false;
@@ -1847,6 +1949,7 @@ impl Dock {
         } else {
             None
         };
+        let pop_head = shape::pop_headroom(cfg);
         let mut arrived = 0;
         for (zi, z) in self.zones.iter().enumerate() {
             // Widgets fade in over the last part of the way out, and cost nothing before it.
@@ -1873,7 +1976,13 @@ impl Dock {
 
             cv.push_opacity(fade);
             if scrolled {
-                cv.clip(inner);
+                let clip_r = if pop_head > 0.0 {
+                    let y = if cfg.edge == Edge::Bottom { inner.y - pop_head } else { inner.y };
+                    Rect::new(inner.x, y, inner.w, inner.h + pop_head)
+                } else {
+                    inner
+                };
+                cv.clip(clip_r);
             }
             for (i, slot) in z.iter().enumerate() {
                 if !slot.visible {
@@ -2013,22 +2122,40 @@ impl Dock {
         }
         for (idx, idock) in self.inline_docks.iter().enumerate() {
             let zi = 100 + idx;
-            let clipped = idock.scroll_on_overflow && idock.content_w > idock.inner.w + 0.5;
+            let overflow = idock.overflow();
+            let clipped = overflow > 0.5;
+            let scroll_off = if clipped { idock.scroll } else { 0.0 };
             if clipped {
-                cv.clip(idock.inner);
+                let clip_r = if pop_head > 0.0 {
+                    let y = if cfg.edge == Edge::Bottom { idock.inner.y - pop_head } else { idock.inner.y };
+                    Rect::new(idock.inner.x, y, idock.inner.w, idock.inner.h + pop_head)
+                } else {
+                    idock.inner
+                };
+                cv.clip(clip_r);
             }
             for (i, slot) in idock.slots.iter().enumerate() {
                 if !slot.visible {
                     continue;
                 }
+                let mut r = slot.rect;
+                r.x -= scroll_off;
+                if clipped && (r.right() < idock.inner.x || r.x > idock.inner.right()) {
+                    continue;
+                }
                 let look = cfg.look_ref(slot.w.kind());
                 let slot_tokens = widget_look::effective_tokens(&t, look);
                 let slot_env = Env { t: &slot_tokens, icon: widget_look::effective_icon(env.icon, look), ..env };
-                widget_look::draw_backdrop(&mut cv, slot.rect, look, &slot_tokens);
+                widget_look::draw_backdrop(&mut cv, r, look, &slot_tokens);
                 if effects.hover_pill && !effects.sliding_pill && self.hover == Some((zi, i)) && slot.w.hover_pill() {
-                    cv.fill_rrect(slot.rect.inset(1.0, 4.0), theme::RADIUS_MD, t.surface3);
+                    cv.fill_rrect(r.inset(1.0, 4.0), theme::RADIUS_MD, t.surface3);
                 }
-                slot.w.draw(&mut cv, slot.content_rect(), &slot_env);
+                let cr = slot.content_rect();
+                let inner_r = Rect::new(cr.x - scroll_off, r.y, cr.w, cr.h);
+                slot.w.draw(&mut cv, inner_r, &slot_env);
+                if self.focus == Some((zi, i)) {
+                    cv.stroke_rrect(r.inset(1.0, 3.0), theme::RADIUS_MD, t.accent, 2.0);
+                }
                 if slot.w.animating() {
                     moving = true;
                     anim_by.push(slot.w.kind().id());
@@ -2036,6 +2163,22 @@ impl Dock {
             }
             if clipped {
                 cv.unclip();
+                if cfg.capsules.scroll_edge_fade {
+                    if scroll_off > 1.0 {
+                        cv.icon("chevron_left", idock.inner.x - layout::SCROLL_ARROW_W / 2.0, idock.inner.cy(), 13.0, t.text, false);
+                    }
+                    if scroll_off < overflow - 1.0 {
+                        cv.icon("chevron_right", idock.inner.right() + layout::SCROLL_ARROW_W / 2.0, idock.inner.cy(), 13.0, t.text, false);
+                    }
+                }
+                if cfg.capsules.scroll_indicator && idock.content_w > 0.0 {
+                    let frac_w = (idock.inner.w / idock.content_w).clamp(0.12, 1.0);
+                    let thumb_w = (idock.inner.w * frac_w).max(16.0);
+                    let prog = (scroll_off / overflow).clamp(0.0, 1.0);
+                    let thumb_x = idock.inner.x + (idock.inner.w - thumb_w) * prog;
+                    let thumb_y = if cfg.edge == Edge::Top { idock.inner.y + 1.5 } else { idock.inner.bottom() - 3.5 };
+                    cv.fill_rrect(Rect::new(thumb_x, thumb_y, thumb_w, 2.0), 1.0, t.text3.a(0.55));
+                }
             }
         }
         let grip = self
@@ -2104,10 +2247,7 @@ impl Dock {
         if let Some(d) = self.resize_drag {
             let tip = format!("{} px", d.live_w.round() as i32);
             let anchor_x = self.window.left + (d.anchor_x * self.scale).round() as i32;
-            let edge_y = match cfg.edge {
-                Edge::Bottom => self.window.top,
-                Edge::Top => self.window.bottom,
-            };
+            let edge_y = self.env(&t, cfg).dock_edge_y();
             self.tooltip.show(gpu, &t, &tip, anchor_x, edge_y, cfg.edge, self.monitor, self.scale);
         }
         self.frame_ms = started.elapsed().as_secs_f32() * 1000.0;
@@ -2269,9 +2409,30 @@ impl Dock {
                 self.zone_scroll_target[zi] = self.zone_scroll_target[zi].clamp(0.0, overflow);
             }
         }
+        for idock in &mut self.inline_docks {
+            let overflow = idock.overflow();
+            if overflow <= 0.5 {
+                idock.scroll = 0.0;
+                idock.scroll_target = 0.0;
+            } else {
+                idock.scroll = idock.scroll.clamp(0.0, overflow);
+                idock.scroll_target = idock.scroll_target.clamp(0.0, overflow);
+            }
+        }
     }
 
     fn map_zone_pt(&self, zi: usize, p: Pt) -> Option<Pt> {
+        if zi >= 100 {
+            let idock = self.inline_docks.get(zi - 100)?;
+            let overflow = idock.overflow();
+            if overflow <= 0.5 {
+                return Some(p);
+            }
+            if !idock.inner.contains(p) {
+                return None;
+            }
+            return Some(Pt { x: p.x + idock.scroll, y: p.y });
+        }
         if zi >= 3 {
             return Some(p);
         }
@@ -2297,7 +2458,13 @@ impl Dock {
         let s = self.slot_at(z, i).filter(|s| s.visible)?;
         let mut r = s.w.hover_rect(vp, s.content_rect(), env)?;
         let overflow = self.zone_overflow(z);
-        if z < 3 && overflow > 0.5 && env.cfg.capsules.custom_caps && env.cfg.capsules.scroll_enabled {
+        if z >= 100 {
+            if let Some(idock) = self.inline_docks.get(z - 100) {
+                if idock.overflow() > 0.5 {
+                    r.x -= idock.scroll;
+                }
+            }
+        } else if z < 3 && overflow > 0.5 && env.cfg.capsules.custom_caps && env.cfg.capsules.scroll_enabled {
             let inner = self.inner_rects[z];
             if let Some(lw) = self.zone_loop_len(z) {
                 let off = self.zone_scroll[z].rem_euclid(lw);
@@ -2319,7 +2486,10 @@ impl Dock {
             if !idock.rect.contains(p) {
                 continue;
             }
-            if let Some((i, _)) = idock.slots.iter().enumerate().find(|(_, s)| s.visible && s.rect.contains(p)) {
+            let Some(vp) = self.map_zone_pt(100 + idx, p) else {
+                continue;
+            };
+            if let Some((i, _)) = idock.slots.iter().enumerate().find(|(_, s)| s.visible && s.rect.contains(vp)) {
                 return Some((100 + idx, i));
             }
         }
@@ -2785,11 +2955,7 @@ impl Dock {
         let Some(s) = self.slot_at(z, i) else { return };
         let Some(text) = s.w.tooltip(p, s.content_rect(), &env) else { return };
         let anchor = env.to_screen(Pt { x: p.x.clamp(s.rect.x, s.rect.right()), y: 0.0 });
-        let edge_y = match cfg.edge {
-            Edge::Bottom => self.window.top,
-            Edge::Top => self.window.bottom,
-        };
-        self.tooltip.show(gpu, &t, &text, anchor.0, edge_y, cfg.edge, self.monitor, self.scale);
+        self.tooltip.show(gpu, &t, &text, anchor.0, env.dock_edge_y(), cfg.edge, self.monitor, self.scale);
     }
 
     /// The widget under `p`, with the point in its layout and its rectangle.
@@ -2815,11 +2981,7 @@ impl Dock {
             self.tooltip.hide();
             return;
         };
-        let edge_y = match cfg.edge {
-            Edge::Bottom => self.window.top,
-            Edge::Top => self.window.bottom,
-        };
-        self.tooltip.show(gpu, &t, text, anchor, edge_y, cfg.edge, self.monitor, self.scale);
+        self.tooltip.show(gpu, &t, text, anchor, env.dock_edge_y(), cfg.edge, self.monitor, self.scale);
     }
 
     /// The widget holding a press, if it is dragging something of its own.
@@ -3049,10 +3211,16 @@ impl Dock {
         let t = self.tokens;
         let env = self.env(&t, cfg);
         let x = |dip: f32| env.to_screen(Pt { x: dip, y: 0.0 }).0;
+        let mut dock = self.window;
+        let head_px = (shape::pop_headroom(cfg) * self.scale).round() as i32;
+        match cfg.edge {
+            Edge::Bottom => dock.top += head_px,
+            Edge::Top => dock.bottom -= head_px,
+        }
         Some(startmenu::Origin {
             button: (x(slot.rect.x), x(slot.rect.right())),
             zone,
-            dock: self.window,
+            dock,
             monitor: self.monitor,
             edge: cfg.edge,
         })
@@ -3069,6 +3237,7 @@ impl Dock {
     }
 
     fn place_start_menu(&mut self, cfg: &Config) {
+        taskbar::hide_visible();
         let (Some((start, left)), Some(origin)) = (self.start_menu, self.start_origin(cfg)) else {
             self.stop_start_menu();
             return;
@@ -3150,9 +3319,22 @@ impl Dock {
         let env = self.env(&t, cfg);
         let shift = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32) } < 0;
         let scroll_first = horizontal || shift || cfg.capsules.wheel_priority == crate::config::WheelMode::ScrollFirst;
+        let hovered_inline = self.inline_docks.iter().position(|d| d.rect.contains(p));
         let hovered_zone = layout::zone_at(&self.capsules, p);
 
         let try_scroll = |dock: &mut Self| -> bool {
+            if let Some(idx) = hovered_inline {
+                let idock = &mut dock.inline_docks[idx];
+                let overflow = idock.overflow();
+                if overflow <= 0.5 {
+                    return false;
+                }
+                let step = crate::widgets::icon_cell(&env) * 2.0;
+                let dx = if horizontal { delta * step } else { -delta * step };
+                idock.scroll_target = (idock.scroll_target + dx).clamp(0.0, overflow);
+                dock.dirty();
+                return true;
+            }
             if !cfg.capsules.custom_caps || !cfg.capsules.scroll_enabled {
                 return false;
             }
@@ -3253,6 +3435,7 @@ impl Dock {
     /// Windows native taskbar behavior across exclusive D3D, borderless games, Alt+Tab,
     /// Start menu over fullscreen, and multi-monitor setups.
     fn sync_fullscreen(&mut self, gpu: &Gpu, cfg: &Config, abn_hint: Option<bool>) {
+        let cfg = &*cfg.for_monitor(&self.monitor_device);
         let fg = unsafe { GetForegroundWindow() };
         self.apply_fullscreen(gpu, cfg, abn_hint, fg);
         self.sync_behind(fg);
@@ -3302,6 +3485,7 @@ impl Dock {
     }
 
     fn handle(&mut self, gpu: &Gpu, cfg: &Config, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let cfg = &*cfg.for_monitor(&self.monitor_device);
         if msg == self.msg_taskbar_created && msg != 0 {
             taskbar::explorer_restarted();
             appbar::register(self.hwnd);
@@ -3415,6 +3599,18 @@ impl Dock {
                     }
                     T_WORK_AREA => self.check_work_area(cfg),
                     T_START_MENU => self.place_start_menu(cfg),
+                    T_TASKBAR_REASSERT => {
+                        if self.reassert_left <= 1 {
+                            self.reassert_left = 0;
+                            unsafe {
+                                let _ = KillTimer(Some(self.hwnd), T_TASKBAR_REASSERT);
+                            }
+                            taskbar::reassert();
+                        } else {
+                            self.reassert_left -= 1;
+                            taskbar::hide_visible();
+                        }
+                    }
                     T_ACTIVITY => {
                         if !self.session_locked {
                             crate::sensors::activity::sample(chrono::Local::now());
@@ -3539,6 +3735,15 @@ impl Dock {
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
                 crate::sys::refresh_cached_settings();
                 self.sync_fullscreen(gpu, cfg, None);
+                if msg == WM_DISPLAYCHANGE {
+                    taskbar::reassert();
+                    if self.primary {
+                        self.reassert_left = 6;
+                        unsafe {
+                            let _ = SetTimer(Some(self.hwnd), T_TASKBAR_REASSERT, 250, None);
+                        }
+                    }
+                }
                 if self.fullscreen {
                     self.pending_display_change = true;
                     return Some(LRESULT(0));
@@ -3613,6 +3818,7 @@ impl Dock {
 
     /// Events for docks other than the one that owns the event value.
     pub fn on_event_ref(&mut self, gpu: &Gpu, cfg: &Config, ev: &Event) {
+        let cfg = &*cfg.for_monitor(&self.monitor_device);
         match ev {
             Event::Wallpaper { monitor, pixels } => {
                 if *monitor == self.backdrop_key {
@@ -3632,6 +3838,7 @@ impl Dock {
     }
 
     pub fn on_event(&mut self, gpu: &Gpu, cfg: &Config, ev: Event) {
+        let cfg = &*cfg.for_monitor(&self.monitor_device);
         match ev {
             Event::Wallpaper { monitor, pixels } => {
                 if monitor == self.backdrop_key {
@@ -3750,11 +3957,45 @@ impl Dock {
         if !self.panel.needs_service() {
             return;
         }
+        let cfg = &*cfg.for_monitor(&self.monitor_device);
         let t = self.tokens;
         let env = self.env(&t, cfg);
-        let zones = &self.zones;
         let centre = env.anchor(Rect::new(0.0, 0.0, (self.window.right - self.window.left) as f32 / self.scale, 0.0));
-        let anchor = |k: Kind| zones.iter().flatten().find(|s| s.visible && s.w.kind() == k).map(|s| env.anchor(s.content_rect())).or(Some(centre));
+        let zone_scrolls: [f32; 3] = std::array::from_fn(|zi| {
+            let overflow = self.zone_overflow(zi);
+            let scrolled = cfg.capsules.custom_caps && cfg.capsules.scroll_enabled && overflow > 0.5;
+            if let Some(lw) = self.zone_loop_len(zi) {
+                self.zone_scroll[zi].rem_euclid(lw)
+            } else if scrolled {
+                self.zone_scroll[zi]
+            } else {
+                0.0
+            }
+        });
+        let zones = &self.zones;
+        let inline_docks = &self.inline_docks;
+        let anchor = |k: Kind| {
+            for (zi, z) in zones.iter().enumerate() {
+                for s in z {
+                    if s.visible && s.w.kind() == k {
+                        let mut r = s.content_rect();
+                        r.x -= zone_scrolls[zi];
+                        return Some(env.anchor(r));
+                    }
+                }
+            }
+            for idock in inline_docks {
+                let scroll_off = if idock.overflow() > 0.5 { idock.scroll } else { 0.0 };
+                for s in &idock.slots {
+                    if s.visible && s.w.kind() == k {
+                        let mut r = s.content_rect();
+                        r.x -= scroll_off;
+                        return Some(env.anchor(r));
+                    }
+                }
+            }
+            Some(centre)
+        };
         self.panel.service(gpu, &env, &anchor);
     }
 
@@ -3764,6 +4005,7 @@ impl Dock {
 
     /// Messages for the panel window.
     pub fn panel_message(&mut self, gpu: &Gpu, cfg: &Config, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let cfg = &*cfg.for_monitor(&self.monitor_device);
         let t = self.tokens;
         let env = self.env(&t, cfg);
         let r = self.panel.handle(gpu, &env, msg, wp, lp);
@@ -3793,6 +4035,7 @@ impl Dock {
     }
 
     pub fn widget_menu(&self, k: Kind, cfg: &Config) -> Vec<widgets::MenuItem> {
+        let cfg = &*cfg.for_monitor(&self.monitor_device);
         let t = self.tokens;
         let env = self.env(&t, cfg);
         self.zones
@@ -3807,6 +4050,7 @@ impl Dock {
     /// Opens the popup of the widget `k` on this dock, as a click on it would. False when
     /// this dock does not show it.
     pub fn open_widget_popup(&mut self, k: Kind, cfg: &Config) -> bool {
+        let cfg = &*cfg.for_monitor(&self.monitor_device);
         let t = self.tokens;
         let env = self.env(&t, cfg);
         let slot = self
@@ -3824,6 +4068,7 @@ impl Dock {
     }
 
     pub fn widget_menu_pick(&mut self, k: Kind, id: u32, cfg: &Config) {
+        let cfg = &*cfg.for_monitor(&self.monitor_device);
         let t = self.tokens;
         let env = self.env(&t, cfg);
         if let Some(s) = self
@@ -3896,6 +4141,7 @@ fn dock_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT>
         })
     } else if msg == startmenu::WM_APP_START_MENU {
         app::with(|a| {
+            taskbar::hide_visible();
             if !a.cfg.start_at_dock {
                 startmenu::restore();
             } else {

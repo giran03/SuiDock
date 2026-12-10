@@ -80,7 +80,9 @@ ClockStyle
 CustomDockAdd
 CustomDockAlign(0)
 CustomDockDelete(0)
+CustomDockDuplicate(0)
 CustomDockEnabled(0)
+CustomDockMaxWidth(0)
 CustomDockPlacement(0)
 CustomDockScroll(0)
 CustomDockWidth(0)
@@ -149,6 +151,14 @@ GlassTintColor4
 GlassTintOpacity
 GlassTintSwatch
 Guard
+HoverFlag(0)
+HoverFlag(1)
+HoverFlag(2)
+HoverFlag(3)
+HoverFlag(4)
+HoverFlag(5)
+HoverFlag(6)
+HoverFlag(7)
 HoverFx
 HoverLiftRise
 HoverLiftShadow
@@ -276,6 +286,8 @@ WidgetOptToggle(Apps, 2)
 WidgetOptToggle(Apps, 3)
 WidgetOptToggle(AudioOutput, 0)
 WidgetOptToggle(Brightness, 0)
+WidgetOptToggle(Brightness, 1)
+WidgetOptToggle(Brightness, 2)
 WidgetOptToggle(Clipboard, 0)
 WidgetOptToggle(Clipboard, 1)
 WidgetOptToggle(Clipboard, 2)

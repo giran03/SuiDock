@@ -857,9 +857,10 @@ impl Host {
         let (top, bottom) = if matches!(cur.place, Place::Point(..)) {
             (m.top, m.bottom)
         } else if m == base.monitor {
+            let edge_y = base.dock_edge_y();
             match base.edge {
-                Edge::Bottom => (m.top, base.window.top.clamp(m.top, m.bottom)),
-                Edge::Top => (base.window.bottom.clamp(m.top, m.bottom), m.bottom),
+                Edge::Bottom => (m.top, edge_y.clamp(m.top, m.bottom)),
+                Edge::Top => (edge_y.clamp(m.top, m.bottom), m.bottom),
             }
         } else {
             (work.top, work.bottom)
@@ -1312,6 +1313,11 @@ impl Host {
                         self.close(base);
                     }
                 } else if self.standalone && (wp.0 & 0xffff) as u32 != WA_INACTIVE {
+                    unsafe {
+                        if windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() != hwnd {
+                            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd));
+                        }
+                    }
                     self.schedule(&env);
                 }
                 return Some(LRESULT(0));

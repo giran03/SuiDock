@@ -89,10 +89,87 @@ pub enum AdaptiveContrast { #[default] Auto, Light, Dark }
 #[serde(rename_all = "snake_case")]
 pub enum GlassPreset { Clear, Frost, Prism, Smoked, Custom }
 
-/// What app icons do under the pointer. One at a time.
+/// What app icons do under the pointer. Legacy single-choice enum kept for config compatibility.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum HoverEffect { #[default] None, Magnify, Lift, Wave, Jelly, Tilt }
+
+/// Combinable hover animations for app icons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct HoverFlags {
+    /// Gaussian magnification and smooth neighbor spacing.
+    pub magnify: bool,
+    /// Allow hovered icons to rise above/below the dock capsule.
+    pub pop_out: bool,
+    /// Gaussian vertical arch across hovered icon and neighbors.
+    pub wave: bool,
+    /// Focused vertical rise with a soft shadow beneath the icon.
+    pub lift: bool,
+    /// Cursor-tracking lean angle across the icon.
+    pub tilt: bool,
+    /// Elastic squash-and-stretch wobble on hover enter.
+    pub jelly: bool,
+    /// Crisp spring hop on hover enter.
+    pub bounce: bool,
+    /// Gentle continuous levitation while hovered.
+    pub float_bob: bool,
+}
+
+impl HoverFlags {
+    pub fn any(self) -> bool {
+        self.magnify || self.pop_out || self.wave || self.lift || self.tilt || self.jelly || self.bounce || self.float_bob
+    }
+
+    /// Converts a legacy single `HoverEffect` into combinable flags.
+    pub fn from_effect(e: HoverEffect) -> Self {
+        match e {
+            HoverEffect::None => Self::default(),
+            HoverEffect::Magnify => Self { magnify: true, ..Self::default() },
+            HoverEffect::Lift => Self { lift: true, ..Self::default() },
+            HoverEffect::Wave => Self { wave: true, ..Self::default() },
+            HoverEffect::Jelly => Self { jelly: true, ..Self::default() },
+            HoverEffect::Tilt => Self { tilt: true, ..Self::default() },
+        }
+    }
+
+    /// Best-matching legacy `HoverEffect` for backward compatibility.
+    pub fn to_effect(self) -> HoverEffect {
+        if !self.any() {
+            HoverEffect::None
+        } else if self.magnify {
+            HoverEffect::Magnify
+        } else if self.wave {
+            HoverEffect::Wave
+        } else if self.tilt {
+            HoverEffect::Tilt
+        } else if self.lift {
+            HoverEffect::Lift
+        } else if self.jelly {
+            HoverEffect::Jelly
+        } else {
+            HoverEffect::Lift
+        }
+    }
+
+    /// Curated combo presets: Off, Pop & Bounce, Pop & Tilt, Wave & Tilt, Jelly Pop.
+    pub const PRESET_COUNT: usize = 5;
+
+    pub fn from_preset(idx: usize) -> Self {
+        match idx {
+            0 => Self::default(),
+            1 => Self { magnify: true, pop_out: true, bounce: true, ..Self::default() },
+            2 => Self { magnify: true, pop_out: true, tilt: true, wave: true, ..Self::default() },
+            3 => Self { wave: true, tilt: true, ..Self::default() },
+            4 => Self { magnify: true, jelly: true, bounce: true, ..Self::default() },
+            _ => Self::default(),
+        }
+    }
+
+    pub fn preset_match(self) -> Option<usize> {
+        (0..Self::PRESET_COUNT).find(|&i| Self::from_preset(i) == self)
+    }
+}
 
 /// Fine-tuning parameters for app icon hover effects.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -105,6 +182,8 @@ pub struct HoverOpts {
     pub wave_rise: f32,
     pub jelly_amp: f32,
     pub tilt_deg: f32,
+    pub bounce_height: f32,
+    pub float_amp: f32,
     pub response: f32,
 }
 
@@ -118,6 +197,8 @@ impl Default for HoverOpts {
             wave_rise: 7.0,
             jelly_amp: 0.20,
             tilt_deg: 12.0,
+            bounce_height: 7.0,
+            float_amp: 2.5,
             response: 0.14,
         }
     }
@@ -296,13 +377,32 @@ impl ContentAlign {
     }
 }
 
-/// Which side of the center dock an inline custom dock sits on.
+/// Where an inline custom dock pill sits on the dock bar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InlineSide {
+    BesideLeft,
     Left,
     #[default]
     Right,
+    BesideRight,
+}
+
+impl InlineSide {
+    pub const ALL: [InlineSide; 4] = [InlineSide::BesideLeft, InlineSide::Left, InlineSide::Right, InlineSide::BesideRight];
+
+    pub fn index(self) -> usize {
+        match self {
+            InlineSide::BesideLeft => 0,
+            InlineSide::Left => 1,
+            InlineSide::Right => 2,
+            InlineSide::BesideRight => 3,
+        }
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
 }
 
 impl CapsuleOpts {
@@ -411,7 +511,7 @@ impl CustomDockCfg {
     }
 }
 
-/// Per-monitor dock visibility & side-capsule selection for secondary monitors.
+/// Per-monitor dock visibility, side-capsule selection, and optional layout/appearance overrides.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MonitorDockOpts {
@@ -423,11 +523,40 @@ pub struct MonitorDockOpts {
     pub show_center: bool,
     /// Show the Right zone / side dock on this monitor.
     pub show_right: bool,
+    /// When true, the optional per-monitor overrides below apply instead of global Dock settings.
+    pub custom_settings: bool,
+    /// Per-monitor dock edge (`None` = inherit global `cfg.edge`).
+    pub edge: Option<Edge>,
+    /// Per-monitor behavior mode (`None` = inherit global `cfg.mode`).
+    pub mode: Option<DockMode>,
+    /// Per-monitor dock shape (`None` = inherit global `cfg.shape`).
+    pub shape: Option<Shape>,
+    /// Per-monitor capsule grouping (`None` = inherit global `cfg.glass.capsules`).
+    pub capsules: Option<Option<bool>>,
+    /// Per-monitor minimal dock (`None` = inherit global `cfg.minimal`).
+    pub minimal: Option<bool>,
+    /// Per-monitor overlay windows (`None` = inherit global `cfg.overlap_windows`).
+    pub overlap_windows: Option<bool>,
+    /// Per-monitor dock size (`None` = inherit global `cfg.size` / `cfg.custom_size`).
+    pub size: Option<Size>,
 }
 
 impl Default for MonitorDockOpts {
     fn default() -> Self {
-        Self { enabled: true, show_left: true, show_center: true, show_right: true }
+        Self {
+            enabled: true,
+            show_left: true,
+            show_center: true,
+            show_right: true,
+            custom_settings: false,
+            edge: None,
+            mode: None,
+            shape: None,
+            capsules: None,
+            minimal: None,
+            overlap_windows: None,
+            size: None,
+        }
     }
 }
 
@@ -674,6 +803,8 @@ pub struct Config {
     pub magnify: bool,
     /// See `effective_hover`.
     pub hover_effect: Option<HoverEffect>,
+    /// Combinable hover animations; falls back to `effective_hover()` while unset.
+    pub hover_fx: Option<HoverFlags>,
     pub hover: HoverOpts,
     pub effects: Effects,
     /// Endpoint id of the output the music pulse listens to; empty = the Windows default.
@@ -792,6 +923,7 @@ impl Default for Config {
             light_angle: -35.0,
             magnify: false,
             hover_effect: Some(HoverEffect::Lift),
+            hover_fx: None,
             hover: HoverOpts::default(),
             effects: Effects::default(),
             pulse_output: String::new(),
@@ -896,6 +1028,44 @@ impl Config {
         }
     }
 
+    /// Returns the effective `Config` for `device`, borrowing `self` when no per-monitor
+    /// overrides are enabled.
+    pub fn for_monitor(&self, device: &str) -> std::borrow::Cow<'_, Config> {
+        let Some(mo) = self.monitor_docks.get(device).filter(|m| m.custom_settings) else {
+            return std::borrow::Cow::Borrowed(self);
+        };
+        let mut c = self.clone();
+        if let Some(edge) = mo.edge {
+            c.edge = edge;
+        }
+        if let Some(mode) = mo.mode {
+            c.mode = mode;
+        }
+        if let Some(shape) = mo.shape {
+            c.shape = shape;
+        }
+        if let Some(capsules) = mo.capsules {
+            c.glass.capsules = capsules;
+        }
+        if let Some(minimal) = mo.minimal {
+            c.minimal = minimal;
+            if minimal {
+                c.overlap_windows = false;
+            }
+        }
+        if let Some(overlap) = mo.overlap_windows {
+            c.overlap_windows = overlap;
+            if overlap {
+                c.minimal = false;
+            }
+        }
+        if let Some(size) = mo.size {
+            c.size = size;
+            c.custom_size = None;
+        }
+        std::borrow::Cow::Owned(c)
+    }
+
     pub fn effective_capsule_bounds(&self, device: &str, zi: usize) -> (Option<f32>, Option<f32>) {
         if !self.drag_resize_sync {
             if let Some(mr) = self.monitor_resizes.get(device) {
@@ -938,7 +1108,20 @@ impl Config {
 
     pub fn set_hover(&mut self, effect: HoverEffect) {
         self.hover_effect = Some(effect);
+        self.hover_fx = Some(HoverFlags::from_effect(effect));
         self.magnify = effect == HoverEffect::Magnify;
+    }
+
+    /// Active combinable hover flags, honoring legacy `hover_effect` / `magnify` while unset.
+    pub fn effective_hover_fx(&self) -> HoverFlags {
+        self.hover_fx.unwrap_or_else(|| HoverFlags::from_effect(self.effective_hover()))
+    }
+
+    /// Updates the combinable hover flags and keeps legacy fields in sync.
+    pub fn set_hover_fx(&mut self, fx: HoverFlags) {
+        self.hover_fx = Some(fx);
+        self.hover_effect = Some(fx.to_effect());
+        self.magnify = fx.magnify;
     }
 
     /// Effective bar height in DIPs (custom slider value if set, else the preset).
@@ -1108,13 +1291,15 @@ impl Config {
             *v = if v.is_finite() { v.clamp(min, max) } else { def };
         };
         let def_h = HoverOpts::default();
-        clamp_f(&mut self.hover.mag_scale, def_h.mag_scale, 0.3, 1.8);
+        clamp_f(&mut self.hover.mag_scale, def_h.mag_scale, 0.3, 2.2);
         clamp_f(&mut self.hover.mag_spread, def_h.mag_spread, 0.7, 3.2);
         clamp_f(&mut self.hover.lift_rise, def_h.lift_rise, 1.0, 12.0);
         clamp_f(&mut self.hover.lift_shadow, def_h.lift_shadow, 0.0, 0.6);
         clamp_f(&mut self.hover.wave_rise, def_h.wave_rise, 2.0, 14.0);
         clamp_f(&mut self.hover.jelly_amp, def_h.jelly_amp, 0.05, 0.45);
         clamp_f(&mut self.hover.tilt_deg, def_h.tilt_deg, 2.0, 28.0);
+        clamp_f(&mut self.hover.bounce_height, def_h.bounce_height, 2.0, 16.0);
+        clamp_f(&mut self.hover.float_amp, def_h.float_amp, 0.5, 6.0);
         clamp_f(&mut self.hover.response, def_h.response, 0.06, 0.30);
         self.pulse.look.sanitize();
         crate::pulse_config::sanitize_presets(&mut self.pulse_presets);
@@ -1312,6 +1497,20 @@ mod tests {
     }
 
     #[test]
+    fn hover_flags_presets_and_legacy_fallback() {
+        let mut c = Config { hover_effect: Some(HoverEffect::Wave), hover_fx: None, ..Config::default() };
+        assert!(c.effective_hover_fx().wave && !c.effective_hover_fx().magnify);
+        let pop_tilt = HoverFlags::from_preset(2);
+        assert!(pop_tilt.magnify && pop_tilt.pop_out && pop_tilt.tilt && pop_tilt.wave);
+        assert_eq!(pop_tilt.preset_match(), Some(2));
+        c.set_hover_fx(pop_tilt);
+        assert_eq!(c.effective_hover_fx(), pop_tilt);
+        assert!(c.magnify);
+        let custom = HoverFlags { wave: true, bounce: true, ..Default::default() };
+        assert_eq!(custom.preset_match(), None);
+    }
+
+    #[test]
     fn older_settings_keep_the_floating_shape() {
         let c: Config = serde_json::from_str(r#"{"mode":"reserved"}"#).unwrap();
         assert!(c.shape == Shape::Floating && !c.minimal && c.reserves());
@@ -1473,17 +1672,57 @@ mod tests {
         assert_eq!(c.monitor_opts(&dev), MonitorDockOpts::default());
         assert!(c.monitor_opts(&dev).any_visible());
 
-        let custom = MonitorDockOpts { enabled: true, show_left: false, show_center: true, show_right: false };
+        let custom = MonitorDockOpts { enabled: true, show_left: false, show_center: true, show_right: false, ..Default::default() };
         assert!(custom.any_visible());
         c.set_monitor_opts(dev.clone(), custom.clone());
         assert_eq!(c.monitor_opts(&dev), custom);
 
-        let all_hidden = MonitorDockOpts { enabled: true, show_left: false, show_center: false, show_right: false };
+        let all_hidden = MonitorDockOpts { enabled: true, show_left: false, show_center: false, show_right: false, ..Default::default() };
         assert!(!all_hidden.any_visible());
 
         // Resetting to default prunes the map entry.
         c.set_monitor_opts(dev.clone(), MonitorDockOpts::default());
         assert!(!c.monitor_docks.contains_key(&dev));
+    }
+
+    #[test]
+    fn config_for_monitor_applies_overrides_only_when_custom_enabled() {
+        let mut c = Config::default();
+        let dev = r"\\.\DISPLAY2".to_string();
+        assert!(matches!(c.for_monitor(&dev), std::borrow::Cow::Borrowed(_)));
+
+        c.set_monitor_opts(
+            dev.clone(),
+            MonitorDockOpts {
+                custom_settings: false,
+                edge: Some(Edge::Top),
+                minimal: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(c.for_monitor(&dev), std::borrow::Cow::Borrowed(_)));
+
+        c.set_monitor_opts(
+            dev.clone(),
+            MonitorDockOpts {
+                custom_settings: true,
+                edge: Some(Edge::Top),
+                capsules: Some(Some(false)),
+                minimal: Some(true),
+                overlap_windows: Some(false),
+                size: Some(Size::Large),
+                ..Default::default()
+            },
+        );
+        let eff = c.for_monitor(&dev);
+        assert_eq!(eff.edge, Edge::Top);
+        assert_eq!(eff.glass.capsules, Some(false));
+        assert!(eff.minimal);
+        assert!(!eff.overlap_windows);
+        assert_eq!(eff.size, Size::Large);
+        // Global config remains unchanged.
+        assert_eq!(c.edge, Edge::Bottom);
+        assert!(!c.minimal);
     }
 
     #[test]

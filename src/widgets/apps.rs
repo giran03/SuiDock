@@ -18,7 +18,7 @@ use crate::anim::Spring;
 use crate::app;
 use crate::dock::menu;
 use crate::dock::panel;
-use crate::config::{HoverEffect, Pin};
+use crate::config::Pin;
 use crate::events::Event;
 use crate::render::image::Pixels;
 use crate::render::text::{Align, Font};
@@ -537,9 +537,14 @@ const MAG_REST_SPEED: f32 = 0.02;
 /// Hover time before window previews open.
 const PREVIEW_MS: u32 = 500;
 
-/// Largest extra scale that keeps a magnified icon inside the capsule (`bar - 6`).
-fn mag_amp_scaled(bar: f32, icon: f32, scale: f32) -> f32 {
-    ((bar - 6.0) / icon.max(1.0) - 1.0).clamp(0.0, MAG_PEAK * scale)
+/// Largest extra scale that keeps a magnified icon inside the capsule (`bar - 6`),
+/// or up to full pop-out scale when `pop_out` is enabled.
+fn mag_amp_scaled(bar: f32, icon: f32, scale: f32, pop_out: bool) -> f32 {
+    if pop_out {
+        (MAG_PEAK * 1.45 * scale).clamp(0.0, 1.35)
+    } else {
+        ((bar - 6.0) / icon.max(1.0) - 1.0).clamp(0.0, MAG_PEAK * scale)
+    }
 }
 
 /// Target scale of cell `j` with the pointer at `u` (in unmagnified cells from the left).
@@ -553,59 +558,112 @@ fn headroom(bar: f32, icon: f32, want: f32) -> f32 {
     ((bar - icon) / 2.0 - 4.0).clamp(0.0, want)
 }
 
-/// Spring target of cell `j` for a hover effect: 1.0 is at rest.
-fn hover_target(effect: HoverEffect, j: usize, u: f32, amp: f32, sigma: f32) -> f32 {
-    let under = u >= 0.0 && j == u as usize;
-    match effect {
-        HoverEffect::Lift if under => 2.0,
-        // -1 at the cell's left edge to +1 at its right, about the resting 1.
-        HoverEffect::Tilt if under => 1.0 + (u - j as f32 - 0.5) * 2.0,
-        HoverEffect::Magnify => mag_target(j, u, amp, sigma),
-        HoverEffect::Wave => mag_target(j, u, 1.0, sigma),
-        _ => 1.0,
-    }
-}
-
-/// Per-cell hover springs; empty (all 1.0) whenever no effect is on or all are settled at
-/// rest. Only magnify changes cell widths; the others read `amount`.
+/// Per-cell composable hover springs; empty whenever no effect is active or all are at rest.
 #[derive(Default)]
 struct Magnify {
-    springs: Vec<Spring>,
-    effect: HoverEffect,
+    scale: Vec<Spring>,
+    wave: Vec<Spring>,
+    lift: Vec<Spring>,
+    tilt: Vec<Spring>,
+    flags: crate::config::HoverFlags,
     last: Option<Instant>,
     last_aim: Option<(usize, f32, f32)>,
     releasing: bool,
+    bounce_cell: Option<(usize, Instant)>,
+    float_start: Option<Instant>,
 }
 
 impl Magnify {
-    fn value(&self, i: usize) -> f32 {
-        self.springs.get(i).map(|s| s.value).unwrap_or(1.0)
-    }
-
     /// Width and icon scale of cell `i`.
     fn scale(&self, i: usize) -> f32 {
-        match self.effect {
-            HoverEffect::Magnify | HoverEffect::None => self.value(i),
-            _ => 1.0,
+        if self.flags.magnify || self.scale.get(i).is_some() {
+            self.scale.get(i).map(|s| s.value).unwrap_or(1.0)
+        } else {
+            1.0
         }
     }
 
-    /// How far cell `i` is into a lift, wave or tilt.
-    fn amount(&self, i: usize) -> f32 {
-        self.value(i) - 1.0
+    fn wave_amount(&self, i: usize) -> f32 {
+        self.wave.get(i).map(|s| s.value).unwrap_or(0.0)
     }
 
-    /// Switches effect; the old one's springs mean something else, so they go.
-    fn use_effect(&mut self, effect: HoverEffect) -> bool {
-        if self.effect == effect {
+    fn lift_amount(&self, i: usize) -> f32 {
+        self.lift.get(i).map(|s| s.value).unwrap_or(0.0)
+    }
+
+    fn tilt_amount(&self, i: usize) -> f32 {
+        self.tilt.get(i).map(|s| s.value).unwrap_or(0.0)
+    }
+
+    fn bounce_offset(&self, i: usize, height: f32, now: Instant) -> f32 {
+        if !self.flags.bounce {
+            return 0.0;
+        }
+        let Some((cell, start)) = self.bounce_cell else { return 0.0 };
+        if cell != i {
+            return 0.0;
+        }
+        let t = now.duration_since(start).as_secs_f32();
+        if t >= 0.48 {
+            return 0.0;
+        }
+        let wave = (t * std::f32::consts::PI * 2.2).sin().max(0.0) * (-t * 5.8).exp();
+        wave * height
+    }
+
+    fn float_offset(&self, hovered: bool, amp: f32, now: Instant) -> f32 {
+        if !hovered || !self.flags.float_bob {
+            return 0.0;
+        }
+        let Some(start) = self.float_start else { return 0.0 };
+        let t = now.duration_since(start).as_secs_f32();
+        (t * 3.2).sin() * amp
+    }
+
+    fn trigger_bounce(&mut self, i: usize) {
+        self.bounce_cell = Some((i, Instant::now()));
+    }
+
+    /// Updates active hover flags, clearing any channel that was turned off.
+    fn use_flags(&mut self, flags: crate::config::HoverFlags) -> bool {
+        if self.flags == flags {
             return false;
         }
-        let had = self.snap_off();
-        self.effect = effect;
+        let mut had = false;
+        if !flags.magnify && !self.scale.is_empty() {
+            self.scale.clear();
+            had = true;
+        }
+        if !flags.wave && !self.wave.is_empty() {
+            self.wave.clear();
+            had = true;
+        }
+        if !flags.lift && !self.lift.is_empty() {
+            self.lift.clear();
+            had = true;
+        }
+        if !flags.tilt && !self.tilt.is_empty() {
+            self.tilt.clear();
+            had = true;
+        }
+        if !flags.bounce && self.bounce_cell.take().is_some() {
+            had = true;
+        }
+        if !flags.float_bob && self.float_start.take().is_some() {
+            had = true;
+        }
+        self.flags = flags;
+        self.last_aim = None;
+        if !flags.any() {
+            had |= self.snap_off();
+        }
         had
     }
 
     fn aim(&mut self, n: usize, u: f32, amp: f32, sigma: f32, response: f32) {
+        if self.float_start.is_none() && self.flags.float_bob {
+            self.float_start = Some(Instant::now());
+        }
         if let Some((ln, lu, lamp)) = self.last_aim {
             if !self.releasing && ln == n && (u - lu).abs() < 0.005 && (amp - lamp).abs() < 0.001 {
                 return;
@@ -613,43 +671,82 @@ impl Magnify {
         }
         self.releasing = false;
         self.last_aim = Some((n, u, amp));
-        self.springs.resize(n, Spring::new(1.0, response, 1.0));
-        let effect = match self.effect {
-            HoverEffect::None => HoverEffect::Magnify,
-            e => e,
-        };
-        for (j, s) in self.springs.iter_mut().enumerate() {
-            s.tune(response, 1.0);
-            s.set(hover_target(effect, j, u, amp, sigma));
+        let under_idx = if u >= 0.0 { Some(u as usize) } else { None };
+        if self.flags.magnify {
+            self.scale.resize(n, Spring::new(1.0, response, 1.0));
+            for (j, s) in self.scale.iter_mut().enumerate() {
+                s.tune(response, 1.0);
+                s.set(mag_target(j, u, amp, sigma));
+            }
+        }
+        if self.flags.wave {
+            self.wave.resize(n, Spring::new(0.0, response, 1.0));
+            for (j, s) in self.wave.iter_mut().enumerate() {
+                s.tune(response, 1.0);
+                s.set(mag_target(j, u, 1.0, sigma) - 1.0);
+            }
+        }
+        if self.flags.lift {
+            self.lift.resize(n, Spring::new(0.0, response, 1.0));
+            for (j, s) in self.lift.iter_mut().enumerate() {
+                s.tune(response, 1.0);
+                s.set(if under_idx == Some(j) { 1.0 } else { 0.0 });
+            }
+        }
+        if self.flags.tilt {
+            self.tilt.resize(n, Spring::new(0.0, response, 1.0));
+            for (j, s) in self.tilt.iter_mut().enumerate() {
+                s.tune(response, 1.0);
+                s.set(if under_idx == Some(j) { (u - j as f32 - 0.5) * 2.0 } else { 0.0 });
+            }
         }
     }
 
-    /// Smoothly returns every cell to 1.0; true when something is still animating.
+    /// Smoothly returns every active spring to rest; true when something is still animating.
     fn release(&mut self) -> bool {
-        if self.springs.is_empty() || self.releasing {
-            return false;
+        let had_float = self.float_start.take().is_some();
+        if (self.scale.is_empty() && self.wave.is_empty() && self.lift.is_empty() && self.tilt.is_empty()) || self.releasing {
+            return had_float;
         }
         self.releasing = true;
         self.last_aim = None;
-        for s in self.springs.iter_mut() {
+        for s in self.scale.iter_mut() {
             s.set(1.0);
+        }
+        for s in self.wave.iter_mut().chain(self.lift.iter_mut()).chain(self.tilt.iter_mut()) {
+            s.set(0.0);
         }
         self.moving()
     }
 
-    /// Immediately clears magnification (when the setting is turned off).
+    /// Immediately clears all hover springs (when hover effects are turned off).
     fn snap_off(&mut self) -> bool {
         self.last = None;
         self.last_aim = None;
         self.releasing = false;
-        !std::mem::take(&mut self.springs).is_empty()
+        self.bounce_cell = None;
+        self.float_start = None;
+        let had = !self.scale.is_empty() || !self.wave.is_empty() || !self.lift.is_empty() || !self.tilt.is_empty();
+        self.scale.clear();
+        self.wave.clear();
+        self.lift.clear();
+        self.tilt.clear();
+        had
     }
 
     fn step(&mut self) {
-        if !self.moving() {
+        if let Some((_, start)) = self.bounce_cell {
+            if start.elapsed().as_secs_f32() >= 0.48 {
+                self.bounce_cell = None;
+            }
+        }
+        if !self.springs_moving() {
             self.last = None;
             if self.releasing {
-                self.springs.clear();
+                self.scale.clear();
+                self.wave.clear();
+                self.lift.clear();
+                self.tilt.clear();
                 self.releasing = false;
             }
             return;
@@ -658,20 +755,34 @@ impl Magnify {
         let dt = self.last.map(|t| now.duration_since(t).as_secs_f32()).unwrap_or(1.0 / 60.0).min(0.05);
         self.last = Some(now);
         let mut any = false;
-        for s in self.springs.iter_mut() {
+        for s in self.scale.iter_mut().chain(self.wave.iter_mut()).chain(self.lift.iter_mut()).chain(self.tilt.iter_mut()) {
             any |= s.step_with(dt, MAG_REST_DELTA, MAG_REST_SPEED);
         }
         if !any {
             self.last = None;
             if self.releasing {
-                self.springs.clear();
+                self.scale.clear();
+                self.wave.clear();
+                self.lift.clear();
+                self.tilt.clear();
                 self.releasing = false;
             }
         }
     }
 
+    fn springs_moving(&self) -> bool {
+        self.scale
+            .iter()
+            .chain(self.wave.iter())
+            .chain(self.lift.iter())
+            .chain(self.tilt.iter())
+            .any(|s| !s.is_resting_with(MAG_REST_DELTA, MAG_REST_SPEED))
+    }
+
     fn moving(&self) -> bool {
-        self.springs.iter().any(|s| !s.is_resting_with(MAG_REST_DELTA, MAG_REST_SPEED))
+        self.springs_moving()
+            || self.bounce_cell.is_some_and(|(_, s)| s.elapsed().as_secs_f32() < 0.48)
+            || (self.flags.float_bob && self.float_start.is_some())
     }
 }
 
@@ -1218,9 +1329,9 @@ impl Widget for Apps {
         let shown = widths.len();
         *self.widths.borrow_mut() = widths.clone();
         let mut mag = self.mag.borrow_mut();
-        let effect = env.cfg.effective_hover();
-        mag.use_effect(effect);
-        if matches!(effect, HoverEffect::None | HoverEffect::Jelly) {
+        let flags = env.cfg.effective_hover_fx();
+        mag.use_flags(flags);
+        if !flags.any() {
             mag.snap_off();
             return widths.iter().sum();
         }
@@ -1248,7 +1359,8 @@ impl Widget for Apps {
         let hot = self.drops.borrow().hot;
         let mag = self.mag.borrow();
         let base = icon_cell(env);
-        let cap = env.bar - 6.0;
+        let flags = env.cfg.effective_hover_fx();
+        let cap = if flags.pop_out { env.icon * 2.5 } else { env.bar - 6.0 };
         let motion = self.motion.get();
         let now = Instant::now();
         let mut fx = self.fx.borrow_mut();
@@ -1355,23 +1467,38 @@ impl Widget for Apps {
                     pose.sy *= 1.06;
                 }
             } else {
-                let amount = mag.amount(i);
+                let flags = mag.flags;
                 let h_opts = env.cfg.hover;
-                match mag.effect {
-                    HoverEffect::Lift => {
-                        pose.dy -= amount * headroom(env.bar, env.icon, h_opts.lift_rise);
-                        if amount > 0.01 && h_opts.lift_shadow > 0.0 {
-                            let w = size * (0.8 - 0.2 * amount);
-                            cv.fill_rrect(
-                                Rect::new(cx - w / 2.0, cy + size / 2.0 - 2.0, w, 3.0),
-                                1.5,
-                                theme::C::rgb(0x000000).a(h_opts.lift_shadow * amount.clamp(0.0, 1.0)),
-                            );
-                        }
+                let dir = if env.edge == crate::config::Edge::Bottom { -1.0 } else { 1.0 };
+                let room_fn = |want: f32| if flags.pop_out { want } else { headroom(env.bar, env.icon, want) };
+                if flags.pop_out && k > 1.001 {
+                    let base_icon = env.icon.min(base - 6.0);
+                    let pop = (size - base_icon).max(0.0) * 0.48;
+                    pose.dy += dir * pop;
+                }
+                let lift_amt = mag.lift_amount(i);
+                if lift_amt > 0.001 {
+                    pose.dy += dir * lift_amt * room_fn(h_opts.lift_rise);
+                    if lift_amt > 0.01 && h_opts.lift_shadow > 0.0 {
+                        let w = size * (0.8 - 0.2 * lift_amt);
+                        cv.fill_rrect(
+                            Rect::new(cx - w / 2.0, cy + size / 2.0 - 2.0, w, 3.0),
+                            1.5,
+                            theme::C::rgb(0x000000).a(h_opts.lift_shadow * lift_amt.clamp(0.0, 1.0)),
+                        );
                     }
-                    HoverEffect::Wave => pose.dy -= amount * headroom(env.bar, env.icon, h_opts.wave_rise),
-                    HoverEffect::Tilt => pose.deg += amount * h_opts.tilt_deg,
-                    _ => {}
+                }
+                let wave_amt = mag.wave_amount(i);
+                if wave_amt.abs() > 0.001 {
+                    pose.dy += dir * wave_amt * room_fn(h_opts.wave_rise);
+                }
+                let tilt_amt = mag.tilt_amount(i);
+                if tilt_amt.abs() > 0.001 {
+                    pose.deg += tilt_amt * h_opts.tilt_deg;
+                }
+                if motion {
+                    pose.dy += dir * mag.bounce_offset(i, h_opts.bounce_height, now);
+                    pose.dy += dir * mag.float_offset(hover == Some(i), h_opts.float_amp, now);
                 }
             }
             let dim_min = c.minimized && hover != Some(i) && !c.active && !c.flashing;
@@ -1405,7 +1532,8 @@ impl Widget for Apps {
                     let lbl = if n > 99 { "99+".to_string() } else { n.to_string() };
                     let bw = (lbl.len() as f32 * 5.8 + 6.0).max(14.0);
                     let right_lim = if has_label { cr.x + base } else { cr.right() };
-                    let br = Rect::new((cx + size / 2.0 - bw * 0.6).min(right_lim - bw - 1.0), (cy - size / 2.0 - 2.0).max(cr.y + 1.0), bw, 13.0);
+                    let badge_y = (cy + pose.dy - size / 2.0 - 2.0).max(if mag.flags.pop_out { cr.y - 32.0 } else { cr.y + 1.0 });
+                    let br = Rect::new((cx + size / 2.0 - bw * 0.6).min(right_lim - bw - 1.0), badge_y, bw, 13.0);
                     let bk = fx.badge_scale(&c.id, now);
                     let old = (bk != 1.0).then(|| cv.push_transform(Pt { x: br.cx(), y: br.cy() }, 0.0, bk, bk));
                     cv.fill_rrect(br, 6.5, t.danger);
@@ -1621,7 +1749,7 @@ impl Widget for Apps {
         let idx = hit.map(|h| h.0);
         let hover_preview = env.cfg.opt::<Opts>(Kind::Apps.id()).hover_preview;
         let mut changed = false;
-        let effect = env.cfg.effective_hover();
+        let flags = env.cfg.effective_hover_fx();
         // Where the preview goes. An open one stays put while the pointer is on one icon.
         let icon_x = at.zip(hit).and_then(|(p, (i, f))| {
             let width = self.widths_for(&self.st.borrow(), r, env).get(i).copied()? * self.mag.borrow().scale(i);
@@ -1637,26 +1765,37 @@ impl Widget for Apps {
             self.hover.set(idx);
             self.hover_changed(idx, hover_preview);
             changed = true;
-            if effect == HoverEffect::Jelly && self.motion.get() {
+            if flags.jelly && self.motion.get() {
                 if let Some(c) = idx.and_then(|i| self.st.borrow().cells.get(i).map(|c| c.id.clone())) {
                     self.fx.borrow_mut().start(&c, Anim::Jelly, Instant::now());
                 }
             }
+            if flags.bounce && self.motion.get() {
+                if let Some(i) = idx {
+                    self.mag.borrow_mut().trigger_bounce(i);
+                }
+            }
         }
-        // Magnify stays with animations off, as before; the decorative ones do not.
-        let springs = match effect {
-            HoverEffect::Magnify => true,
-            HoverEffect::Lift | HoverEffect::Wave | HoverEffect::Tilt => self.motion.get(),
-            HoverEffect::None | HoverEffect::Jelly => false,
+        // Magnify stays active with animations off; decorative effects require motion enabled.
+        let motion = self.motion.get();
+        let effective = crate::config::HoverFlags {
+            magnify: flags.magnify,
+            pop_out: flags.pop_out && (flags.magnify || motion),
+            wave: flags.wave && motion,
+            lift: flags.lift && motion,
+            tilt: flags.tilt && motion,
+            jelly: flags.jelly && motion,
+            bounce: flags.bounce && motion,
+            float_bob: flags.float_bob && motion,
         };
         let shown = self.widths_for(&self.st.borrow(), r, env).len();
         let mut mag = self.mag.borrow_mut();
-        changed |= mag.use_effect(effect);
-        if springs {
+        changed |= mag.use_flags(effective);
+        if effective.magnify || effective.wave || effective.lift || effective.tilt || effective.float_bob {
             match hit {
                 Some((i, f)) => {
                     let h = env.cfg.hover;
-                    mag.aim(shown, i as f32 + f, mag_amp_scaled(env.bar, env.icon, h.mag_scale), h.mag_spread, h.response);
+                    mag.aim(shown, i as f32 + f, mag_amp_scaled(env.bar, env.icon, h.mag_scale, effective.pop_out), h.mag_spread, h.response);
                     changed |= mag.moving();
                 }
                 None => changed |= mag.release(),
@@ -2029,9 +2168,10 @@ mod tests {
 
     #[test]
     fn magnify_curve() {
-        assert!((mag_amp_scaled(48.0, 24.0, 1.0) - 0.45).abs() < 1e-6);
-        assert!((mag_amp_scaled(36.0, 26.0, 1.0) - (30.0 / 26.0 - 1.0)).abs() < 1e-6);
-        assert_eq!(mag_amp_scaled(30.0, 26.0, 1.0), 0.0);
+        assert!((mag_amp_scaled(48.0, 24.0, 1.0, false) - 0.45).abs() < 1e-6);
+        assert!((mag_amp_scaled(36.0, 26.0, 1.0, false) - (30.0 / 26.0 - 1.0)).abs() < 1e-6);
+        assert_eq!(mag_amp_scaled(30.0, 26.0, 1.0, false), 0.0);
+        assert!(mag_amp_scaled(30.0, 26.0, 1.0, true) > 0.5);
         assert!((mag_target(2, 2.5, 0.45, MAG_SIGMA) - 1.45).abs() < 1e-6);
         assert!(mag_target(1, 2.5, 0.45, MAG_SIGMA) < 1.45 && mag_target(1, 2.5, 0.45, MAG_SIGMA) > mag_target(0, 2.5, 0.45, MAG_SIGMA));
         assert!(mag_target(9, 2.5, 0.45, MAG_SIGMA) < 1.001);
@@ -2040,6 +2180,7 @@ mod tests {
     #[test]
     fn magnify_smooth_release_and_idle_cleanup() {
         let mut m = Magnify::default();
+        m.use_flags(crate::config::HoverFlags { magnify: true, wave: true, tilt: true, ..Default::default() });
         assert!(!m.moving());
         m.aim(4, 1.5, 0.45, MAG_SIGMA, MAG_RESPONSE);
         assert!(m.moving());
@@ -2049,7 +2190,8 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(8));
         }
         assert!(m.scale(1) > 1.2);
-        // Releasing starts a smooth return to 1.0 rather than snapping.
+        assert!(m.wave_amount(1) > 0.2);
+        // Releasing starts a smooth return to rest rather than snapping.
         assert!(m.release());
         assert!(m.scale(1) > 1.1);
         for _ in 0..60 {
@@ -2058,7 +2200,7 @@ mod tests {
         }
         assert!(!m.moving());
         assert_eq!(m.scale(1), 1.0);
-        assert!(m.springs.is_empty());
+        assert!(m.scale.is_empty() && m.wave.is_empty() && m.tilt.is_empty());
     }
 
     #[test]

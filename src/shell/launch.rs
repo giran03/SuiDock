@@ -8,7 +8,9 @@ use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, TerminateProcess, PROCESS_TERMINATE,
 };
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
-use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, IsWindowEnabled, KEYEVENTF_KEYUP, VK_MENU};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    keybd_event, IsWindowEnabled, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VK_MENU,
+};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{
     IShellLinkW, ShellExecuteExW, ShellLink, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
@@ -119,54 +121,93 @@ pub fn is_foreground(hwnd: isize) -> bool {
 }
 
 /// Restores (if minimized), raises a window above the others and gives it the keyboard.
+/// Works reliably even when a fullscreen or borderless-fullscreen window is open or
+/// when Start / Alt-Tab currently holds the foreground lock.
 pub fn activate(hwnd: isize) {
     let wnd = h(hwnd);
     unsafe {
         if !IsWindow(Some(wnd)).as_bool() {
             return;
         }
+        let hung = IsHungAppWindow(wnd).as_bool();
         if IsIconic(wnd).as_bool() {
-            let _ = ShowWindowAsync(wnd, SW_RESTORE);
+            if hung {
+                let _ = ShowWindowAsync(wnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(wnd, SW_RESTORE);
+            }
+        } else if !IsWindowVisible(wnd).as_bool() {
+            let _ = ShowWindowAsync(wnd, SW_SHOW);
         }
         // A window blocked by its own dialog is disabled: the dialog is what takes the keyboard.
         let popup = GetLastActivePopup(wnd);
         let target = if popup != wnd && IsWindowVisible(popup).as_bool() && IsWindowEnabled(popup).as_bool() { popup } else { wnd };
-        // Raised first, so the window comes into view even if Windows withholds the focus.
-        // Async, so a hung app cannot stall the dock.
+        let was_topmost = (GetWindowLongW(target, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as i32) != 0;
         let _ = SetWindowPos(target, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         let _ = AllowSetForegroundWindow(ASFW_ANY);
-        // SetForegroundWindow can report success and only flash the app, so each step is
-        // judged by which window is really in front.
         let _ = SetForegroundWindow(target);
         if is_front(target) {
             return;
         }
-        // The ALT key press lets this thread through the foreground lock.
-        keybd_event(VK_MENU.0 as u8, 0, Default::default(), 0);
-        keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);
-        let _ = SetForegroundWindow(target);
-        if is_front(target) {
-            return;
-        }
-        // Sharing input with the foreground thread lifts the refusal.
-        let front = GetForegroundWindow();
-        if !front.0.is_null() && !IsHungAppWindow(front).as_bool() && !IsHungAppWindow(target).as_bool() {
-            let (other, me) = (GetWindowThreadProcessId(front, None), GetCurrentThreadId());
-            if other != 0 && other != me && AttachThreadInput(me, other, true).as_bool() {
-                let _ = BringWindowToTop(target);
-                let _ = SetForegroundWindow(target);
-                let _ = AttachThreadInput(me, other, false);
+        // Only perform the topmost Z-order lift when normal foreground activation did not immediately win.
+        let raise = || {
+            if !was_topmost {
+                let _ = SetWindowPos(target, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                let _ = SetWindowPos(target, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            } else {
+                let _ = SetWindowPos(target, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
             }
+        };
+        // The extended Alt key press lifts the foreground lock even from a NOACTIVATE dock.
+        keybd_event(VK_MENU.0 as u8, 0x38, KEYEVENTF_EXTENDEDKEY, 0);
+        keybd_event(VK_MENU.0 as u8, 0x38, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
+        let _ = SetForegroundWindow(target);
+        if is_front(target) {
+            raise();
+            return;
+        }
+        // Attach to both the current foreground thread and the target thread to transfer focus.
+        let front = GetForegroundWindow();
+        let me = GetCurrentThreadId();
+        let front_tid = if !front.0.is_null() && !IsHungAppWindow(front).as_bool() {
+            GetWindowThreadProcessId(front, None)
+        } else {
+            0
+        };
+        let target_tid = if !IsHungAppWindow(target).as_bool() {
+            GetWindowThreadProcessId(target, None)
+        } else {
+            0
+        };
+        let attached_front = front_tid != 0 && front_tid != me && AttachThreadInput(me, front_tid, true).as_bool();
+        let attached_target = target_tid != 0 && target_tid != me && target_tid != front_tid && AttachThreadInput(me, target_tid, true).as_bool();
+        let _ = BringWindowToTop(target);
+        let _ = SetForegroundWindow(target);
+        if attached_target {
+            let _ = AttachThreadInput(me, target_tid, false);
+        }
+        if attached_front {
+            let _ = AttachThreadInput(me, front_tid, false);
         }
         if !is_front(target) {
             SwitchToThisWindow(target, true);
+            if target != wnd {
+                let _ = SetForegroundWindow(wnd);
+            }
         }
+        raise();
     }
 }
 
-/// True when `wnd` itself is the foreground window.
+/// True when `wnd` (or its owned child/core window) is the foreground window.
 fn is_front(wnd: HWND) -> bool {
-    unsafe { GetForegroundWindow() == wnd }
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        fg == wnd || GetAncestor(fg, GA_ROOTOWNER) == wnd
+    }
 }
 
 /// Minimizes a window.

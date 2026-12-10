@@ -214,6 +214,7 @@ pub fn sync_monitors() {
                 d.dirty();
             }
         }
+        shell::taskbar::reassert();
     });
 }
 

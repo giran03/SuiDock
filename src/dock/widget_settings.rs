@@ -240,6 +240,11 @@ pub(super) fn apply_widget_seg(c: &mut Config, k: Kind, slot: u8, i: usize) {
             o.pools = Pools::ALL[i.min(Pools::ALL.len() - 1)];
             c.set_opt(k.id(), &o);
         }
+        (Kind::AiLimits, 3) => {
+            let mut o = crate::limits::Opts::of(c);
+            o.color = if i == 0 { None } else { Some(o.color.unwrap_or(0x3ba7ff)) };
+            c.set_opt(k.id(), &o);
+        }
         (Kind::VirtualDesktops, 0) => {
             use crate::widgets::vdesktop::{Opts, VDesktopStyle};
             let mut o: Opts = c.opt(k.id());
@@ -309,9 +314,20 @@ pub(super) fn apply_widget_toggle(c: &mut Config, k: Kind, slot: u8) {
             o.show_bar = !o.show_bar;
             c.set_opt(k.id(), &o);
         }
-        (Kind::Brightness, 0) => {
+        (Kind::Brightness, slot) => {
             let mut o: crate::widgets::controls::brightness::Opts = c.opt(k.id());
-            o.show_percent = !o.show_percent;
+            match slot {
+                0 => o.show_percent = !o.show_percent,
+                1 => o.wheel_enabled = !o.wheel_enabled,
+                2 => o.invert_wheel = !o.invert_wheel,
+                s if s >= 100 => {
+                    if let Some(m) = crate::sensors::display::cached().get((s - 100) as usize) {
+                        let next = !o.targets_monitor(&m.name);
+                        o.set_target_monitor(&m.name, next);
+                    }
+                }
+                _ => {}
+            }
             c.set_opt(k.id(), &o);
         }
         (Kind::Wifi, 0..=3) => {
@@ -352,6 +368,16 @@ pub(super) fn apply_widget_toggle(c: &mut Config, k: Kind, slot: u8) {
         (Kind::AiLimits, 1) => {
             let mut o = crate::limits::Opts::of(c);
             o.letters = !o.letters;
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::AiLimits, 2) => {
+            let mut o = crate::limits::Opts::of(c);
+            o.remaining = !o.remaining;
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::AiLimits, 3) => {
+            let mut o = crate::limits::Opts::of(c);
+            o.sync_now_playing = !o.sync_now_playing;
             c.set_opt(k.id(), &o);
         }
         (Kind::WorldClock, 0) => {
@@ -659,8 +685,22 @@ impl Customize {
             Kind::Brightness => {
                 let o: crate::widgets::controls::brightness::Opts = cfg.opt(k.id());
                 b.group(env, "Show", "What the widget shows beside its icon", vec![chip("Percentage", "The brightness as a number", o.show_percent, Id::WidgetOptToggle(k, 0))]);
-                let step = WHEEL_STEPS.iter().position(|&x| x == o.wheel_step);
-                b.row(ROW_H, "Wheel step", None, Ctl::Seg(vec!["1%", "2%", "4%", "5%", "10%"], step), Some(Id::WidgetOptSeg(k, 0)));
+                b.row(ROW_H, "Scroll wheel adjusts brightness", Some("Scroll over the widget icon to change display brightness"), Ctl::Toggle(o.wheel_enabled), Some(Id::WidgetOptToggle(k, 1)));
+                if o.wheel_enabled {
+                    let step = WHEEL_STEPS.iter().position(|&x| x == o.wheel_step);
+                    b.row(ROW_H, "Wheel step", None, Ctl::Seg(vec!["1%", "2%", "4%", "5%", "10%"], step), Some(Id::WidgetOptSeg(k, 0)));
+                    b.row(ROW_H, "Invert scroll direction", Some("Flip which scroll direction increases or decreases brightness"), Ctl::Toggle(o.invert_wheel), Some(Id::WidgetOptToggle(k, 2)));
+                    let mons = crate::sensors::display::cached();
+                    for (mi, m) in mons.iter().take(150).enumerate() {
+                        b.row(
+                            ROW_H,
+                            format!("Adjust {}", m.name),
+                            Some("Include this monitor when scrolling the widget"),
+                            Ctl::Toggle(o.targets_monitor(&m.name)),
+                            Some(Id::WidgetOptToggle(k, 100 + mi as u8)),
+                        );
+                    }
+                }
             }
             Kind::Wifi => {
                 use crate::widgets::controls::wifi::WifiOpts;
@@ -752,6 +792,34 @@ impl Customize {
                     chip("Animate", "Liquid, Chomp, Orbs, Orbit and Hourglass move", !o.still, Id::WidgetOptToggle(k, 0)),
                 ];
                 b.group(env, "Options", "How the widget looks", chips);
+                b.row(ROW_H, "Show remaining", Some("Display remaining quota instead of used percentage"), Ctl::Toggle(o.remaining), Some(Id::WidgetOptToggle(k, 2)));
+                b.row(ROW_H, "Sync with Now Playing", Some("Use the playing song's colors for bars, liquids, and dials"), Ctl::Toggle(o.sync_now_playing), Some(Id::WidgetOptToggle(k, 3)));
+                let sync_reason = o.sync_now_playing.then_some("Turn off Sync with Now Playing to pick a preset or custom color");
+                b.row_disabled(
+                    ROW_H,
+                    "Bar & liquid color",
+                    Some("Follow your theme accent or pick a preset or custom color"),
+                    Ctl::Seg(vec!["Accent", "Custom"], Some(usize::from(o.color.is_some()))),
+                    Some(Id::WidgetOptSeg(k, 3)),
+                    sync_reason,
+                );
+                let sw_sel = TINT_SWATCHES.iter().position(|&h| o.color == Some(h));
+                b.row_disabled(
+                    68.0,
+                    "Color presets",
+                    Some("Pick a preset swatch or + for a custom color"),
+                    Ctl::Swatches(TINT_SWATCHES.iter().map(|&h| C::rgb(h)).collect(), sw_sel),
+                    Some(Id::AiLimitsSwatch),
+                    sync_reason,
+                );
+                if !o.sync_now_playing && self.color_picker == Some(ColorTarget::AiLimits) {
+                    let (h, s, v) = self.picker_hsv
+                        .filter(|p| p.0 == ColorTarget::AiLimits)
+                        .map(|p| (p.1, p.2, p.3))
+                        .unwrap_or_else(|| crate::dock::pulse::color::to_hsv(ColorTarget::AiLimits.read(cfg)));
+                    let preview = crate::dock::pulse::color::from_hsv(h, s, v);
+                    b.row(156.0, "", None, Ctl::ColorPicker { h, s, v, hex: pulse_page::hex_of(preview) }, Some(Id::PickerSv(ColorTarget::AiLimits)));
+                }
                 Self::popup_row(b, "Accounts", "Connect or disconnect in the widget's popup", "Open popup", k, cfg);
             }
             Kind::Battery => {

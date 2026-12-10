@@ -59,8 +59,6 @@ pub enum Tab {
     Dev,
 }
 
-const HOVERS: [HoverEffect; 6] = [HoverEffect::None, HoverEffect::Magnify, HoverEffect::Lift, HoverEffect::Wave, HoverEffect::Jelly, HoverEffect::Tilt];
-
 #[path = "customize_pulse.rs"]
 mod pulse_page;
 #[path = "customize_groups.rs"]
@@ -386,6 +384,7 @@ pub(super) enum ColorTarget {
     GlassTint2,
     GlassTint3,
     GlassTint4,
+    AiLimits,
 }
 
 impl ColorTarget {
@@ -398,6 +397,7 @@ impl ColorTarget {
             Id::GlassTint2Swatch => Some(Self::GlassTint2),
             Id::GlassTint3Swatch => Some(Self::GlassTint3),
             Id::GlassTint4Swatch => Some(Self::GlassTint4),
+            Id::AiLimitsSwatch => Some(Self::AiLimits),
             _ => None,
         }
     }
@@ -411,6 +411,7 @@ impl ColorTarget {
             Self::GlassTint2 => cfg.glass.tint_color2.as_deref().and_then(theme::parse_hex).unwrap_or(C::rgb(0x8b5cf6)),
             Self::GlassTint3 => cfg.glass.tint_color3.as_deref().and_then(theme::parse_hex).unwrap_or(C::rgb(0xec4899)),
             Self::GlassTint4 => cfg.glass.tint_color4.as_deref().and_then(theme::parse_hex).unwrap_or(C::rgb(0xf59e0b)),
+            Self::AiLimits => crate::limits::Opts::of(cfg).color.map_or(C::rgb(0x3ba7ff), C::rgb),
         }
     }
 
@@ -423,6 +424,13 @@ impl ColorTarget {
             Self::GlassTint2 => mutate_glass(cfg, |c| set_tint_stop(c, 1, Some(hex))),
             Self::GlassTint3 => mutate_glass(cfg, |c| set_tint_stop(c, 2, Some(hex))),
             Self::GlassTint4 => mutate_glass(cfg, |c| set_tint_stop(c, 3, Some(hex))),
+            Self::AiLimits => {
+                if let Ok(rgb) = u32::from_str_radix(hex.trim_start_matches('#'), 16) {
+                    let mut o = crate::limits::Opts::of(cfg);
+                    o.color = Some(rgb);
+                    cfg.set_opt(Kind::AiLimits.id(), &o);
+                }
+            }
         }
     }
 }
@@ -454,6 +462,7 @@ enum Id {
     Size,
     CustomSize,
     HoverFx,
+    HoverFlag(u8),
     HoverPreset,
     HoverMagScale,
     HoverMagSpread,
@@ -462,6 +471,8 @@ enum Id {
     HoverWaveRise,
     HoverJellyAmp,
     HoverTiltDeg,
+    HoverBounceHeight,
+    HoverFloatAmp,
     HoverResponse,
     /// Index into `EFFECT_ROWS`.
     Effect(usize),
@@ -537,11 +548,23 @@ enum Id {
     /// A custom dock (first) on one of the monitors (second).
     CustomDockOn(usize, usize),
     CustomDockWidth(usize),
+    CustomDockMaxWidth(usize),
     CustomDockScroll(usize),
+    CustomDockDuplicate(usize),
+    CustomDockMoveUp(usize),
+    CustomDockMoveDown(usize),
     MonitorEnabled(usize),
     MonitorLeft(usize),
     MonitorCenter(usize),
     MonitorRight(usize),
+    MonitorCustom(usize),
+    MonitorEdge(usize),
+    MonitorMode(usize),
+    MonitorShape(usize),
+    MonitorCapsules(usize),
+    MonitorMinimal(usize),
+    MonitorOverlap(usize),
+    MonitorSize(usize),
     LiveMode,
     LiveFps,
     PanelGlass,
@@ -577,6 +600,7 @@ enum Id {
     GlassTint3Swatch,
     GlassTintColor4,
     GlassTint4Swatch,
+    AiLimitsSwatch,
     GlassGradientAngle,
     GlassGradScaleX,
     GlassGradScaleY,
@@ -776,13 +800,15 @@ fn range(id: Id) -> Option<Range> {
     let pct = |min, max, step| Some(Range { min, max, step, decimals: 0, percent: true });
     match id {
         Id::CustomSize => r(CUSTOM_SIZE_MIN, CUSTOM_SIZE_MAX, 1.0, 0),
-        Id::HoverMagScale => pct(0.3, 1.8, 0.05),
+        Id::HoverMagScale => pct(0.3, 2.2, 0.05),
         Id::HoverMagSpread => r(0.7, 3.2, 0.1, 1),
         Id::HoverLiftRise => r(1.0, 12.0, 0.5, 1),
         Id::HoverLiftShadow => pct(0.0, 0.6, 0.02),
         Id::HoverWaveRise => r(2.0, 14.0, 0.5, 1),
         Id::HoverJellyAmp => pct(0.05, 0.45, 0.01),
         Id::HoverTiltDeg => r(2.0, 28.0, 1.0, 0),
+        Id::HoverBounceHeight => r(2.0, 16.0, 0.5, 1),
+        Id::HoverFloatAmp => r(0.5, 6.0, 0.5, 1),
         Id::HoverResponse => r(0.06, 0.30, 0.01, 2),
         Id::GlassFrost | Id::PanelFrost => r(0.0, 5.0, 0.1, 1),
         Id::GlassIor => r(1.0, 2.0, 0.01, 2),
@@ -823,6 +849,7 @@ fn range(id: Id) -> Option<Range> {
         Id::CapsPad => r(2.0, 28.0, 1.0, 0),
         Id::BarWidth => r(0.0, 3840.0, 20.0, 0),
         Id::CustomDockWidth(_) => r(0.0, 1800.0, 20.0, 0),
+        Id::CustomDockMaxWidth(_) => r(0.0, 1200.0, 20.0, 0),
         Id::TextShadowOpacity => pct(0.0, 1.0, 0.05),
         Id::TextShadowX | Id::TextShadowY => r(-4.0, 4.0, 0.5, 1),
         Id::TextShadowSoftness => r(0.0, 2.0, 0.2, 1),
@@ -849,6 +876,8 @@ fn set_slider(id: Id, v: f32) {
         Id::HoverWaveRise => app::update_config(move |c| c.hover.wave_rise = v),
         Id::HoverJellyAmp => app::update_config(move |c| c.hover.jelly_amp = v),
         Id::HoverTiltDeg => app::update_config(move |c| c.hover.tilt_deg = v),
+        Id::HoverBounceHeight => app::update_config(move |c| c.hover.bounce_height = v),
+        Id::HoverFloatAmp => app::update_config(move |c| c.hover.float_amp = v),
         Id::HoverResponse => app::update_config(move |c| c.hover.response = v),
         Id::PomodoroFocus => app::update_config(move |c| c.pomodoro.focus_min = v.round() as u32),
         Id::PomodoroShort => app::update_config(move |c| c.pomodoro.short_break_min = v.round() as u32),
@@ -903,6 +932,11 @@ fn set_slider(id: Id, v: f32) {
         Id::CustomDockWidth(idx) => app::update_config(move |c| {
             if let Some(cd) = c.custom_docks.get_mut(idx) {
                 cd.width = (v >= 80.0).then_some(v);
+            }
+        }),
+        Id::CustomDockMaxWidth(idx) => app::update_config(move |c| {
+            if let Some(cd) = c.custom_docks.get_mut(idx) {
+                cd.max_width = (v >= 80.0).then_some(v);
             }
         }),
         Id::TextShadowOpacity => app::update_config(move |c| c.text_shadow.opacity = v),
@@ -1059,6 +1093,7 @@ enum Hit {
 
 enum Ctl {
     Seg(Vec<&'static str>, Option<usize>),
+    IconSeg(Vec<(&'static str, &'static str)>, Option<usize>),
     Toggle(bool),
     Slider { value: f32, readout: String },
     Button { label: &'static str, icon: &'static str, danger: bool },
@@ -1103,6 +1138,7 @@ fn row_hit(row: Rect, hint: bool, ctl: &Ctl, id: Id, p: Pt, env: &Env) -> Option
         Ctl::Chips(..) | Ctl::Swatches(..) | Ctl::Icons(..) | Ctl::Stops(..) => pulse_page::row_chips(row, hint, ctl, env).iter().position(|r| r.contains(p)).map(|i| Hit::Seg(id, i)),
         Ctl::NameField => Some(Hit::Toggle(id)),
         Ctl::Seg(labels, _) => ui::segmented_hit(seg_rect(row, labels, row.right() - 16.0, env), labels.len(), p).map(|i| Hit::Seg(id, i)),
+        Ctl::IconSeg(items, _) => ui::segmented_hit(icon_seg_rect(row, items, row.right() - 16.0, env), items.len(), p).map(|i| Hit::Seg(id, i)),
         Ctl::Toggle(_) | Ctl::Dropdown { .. } => Some(Hit::Toggle(id)),
         Ctl::Slider { .. } if slider_readout_rect(row).contains(p) => Some(Hit::Readout(id)),
         Ctl::Slider { .. } if slider_reset_rect(row).contains(p) => Some(Hit::SliderReset(id)),
@@ -1166,6 +1202,7 @@ fn matching(ctl: Ctl, said: bool, query: &str) -> Option<Ctl> {
         }
         Ctl::Buttons(actions) => actions.iter().any(|a| text_matches(&a.label, query)).then_some(Ctl::Buttons(actions)),
         Ctl::Seg(labels, sel) => labels.iter().any(|l| text_matches(l, query)).then_some(Ctl::Seg(labels, sel)),
+        Ctl::IconSeg(items, sel) => items.iter().any(|(_, l)| text_matches(l, query)).then_some(Ctl::IconSeg(items, sel)),
         _ => None,
     }
 }
@@ -1233,6 +1270,7 @@ impl Builder {
             if let Some(s) = shown_hint.as_ref() {
                 let est_reserve = match &ctl {
                     Ctl::Seg(labels, _) => (labels.iter().map(|l| l.len() as f32 * 7.2 + 22.0).sum::<f32>() + 24.0).max(140.0),
+                    Ctl::IconSeg(items, _) => (items.iter().map(|(_, l)| l.len() as f32 * 7.2 + 40.0).sum::<f32>() + 24.0).max(160.0),
                     Ctl::Slider { .. } => 255.0,
                     Ctl::Button { label, .. } => label.len() as f32 * 7.5 + 72.0,
                     Ctl::Buttons(actions) => actions.iter().map(|a| a.label.len() as f32 * 7.5 + 64.0).sum::<f32>() + 16.0,
@@ -1716,6 +1754,8 @@ fn reset_slider_config(
         | Id::HoverWaveRise
         | Id::HoverJellyAmp
         | Id::HoverTiltDeg
+        | Id::HoverBounceHeight
+        | Id::HoverFloatAmp
         | Id::HoverResponse => {
             let mut base = crate::config::HoverOpts::default();
             if let Some(p) = hover_preset {
@@ -1729,6 +1769,8 @@ fn reset_slider_config(
                 Id::HoverWaveRise => c.hover.wave_rise = base.wave_rise,
                 Id::HoverJellyAmp => c.hover.jelly_amp = base.jelly_amp,
                 Id::HoverTiltDeg => c.hover.tilt_deg = base.tilt_deg,
+                Id::HoverBounceHeight => c.hover.bounce_height = base.bounce_height,
+                Id::HoverFloatAmp => c.hover.float_amp = base.float_amp,
                 Id::HoverResponse => c.hover.response = base.response,
                 _ => {}
             }
@@ -1963,6 +2005,15 @@ fn bar_rows(b: &mut Builder, env: &Env) {
 fn seg_rect(row: Rect, labels: &[&str], right: f32, env: &Env) -> Rect {
     let widest = labels.iter().map(|l| env.measure(l, Font::Text, ui::SMALL + 0.5, 600)).fold(0.0, f32::max);
     let w = ((widest + 24.0).max(58.0) * labels.len() as f32 + 4.0).min(row.w * 0.64);
+    Rect::new(right - w, row.cy() - 15.0, w, 30.0)
+}
+
+fn icon_seg_rect(row: Rect, items: &[(&str, &str)], right: f32, env: &Env) -> Rect {
+    let widest = items
+        .iter()
+        .map(|(_, l)| env.measure(l, Font::Text, ui::SMALL + 0.5, 600) + 18.0)
+        .fold(0.0, f32::max);
+    let w = ((widest + 22.0).max(66.0) * items.len() as f32 + 4.0).min(row.w * 0.68);
     Rect::new(right - w, row.cy() - 15.0, w, 30.0)
 }
 
@@ -2428,7 +2479,7 @@ impl Customize {
         b.section("Featured", Some("star"));
         b.card();
         let live_mode = if cfg.renderer == Renderer::Gpu { cfg.effective_live_mode() } else { LiveMode::Off };
-        b.row_disabled(ROW_H, "Live glass", Some("The glass shows what is really behind it, moving windows too"), Ctl::Seg(vec!["Off", "Auto", "Always"], pos(&LIVE_MODES, &live_mode)), Some(Id::LiveMode), glass_reason);
+        b.row_disabled(ROW_H, "Live glass", Some("The glass shows what is really behind it, moving windows too"), Ctl::IconSeg(vec![("visibility_off", "Off"), ("contrast", "Auto"), ("visibility", "Always")], pos(&LIVE_MODES, &live_mode)), Some(Id::LiveMode), glass_reason);
         if (cfg.renderer == Renderer::Cpu) != crate::render::running_on_cpu() {
             b.row(ROW_H, "Restart to apply", Some("Live glass requires the GPU renderer"), Ctl::Button { label: "Restart", icon: "restart_alt", danger: false }, Some(Id::Restart));
         }
@@ -2521,7 +2572,7 @@ impl Customize {
                 b.block(96.0, |r| Item::Styles { r, sel: STYLES.iter().position(|s| s.0 == cfg.style) });
                 b.section("Theme & color", Some("palette"));
                 b.card();
-                b.row(ROW_H, "Customize & panels theme", Some("Dark or light mode for this window, menus and popovers"), Ctl::Seg(vec!["System", "Dark", "Light"], pos(&THEMES, &cfg.theme)), Some(Id::Theme));
+                b.row(ROW_H, "Customize & panels theme", Some("Dark or light mode for this window, menus and popovers"), Ctl::IconSeg(vec![("brightness_6", "System"), ("dark_mode", "Dark"), ("light_mode", "Light")], pos(&THEMES, &cfg.theme)), Some(Id::Theme));
                 let accent = match cfg.accent.as_str() {
                     "" => Some(0),
                     "system" => Some(1),
@@ -2536,7 +2587,7 @@ impl Customize {
                     "accent" => Some(CONTRASTS.len()),
                     _ => None,
                 };
-                b.row(ROW_H, "Text color", Some("Text and icons on the dock, and their contrast. Auto adapts to what is behind"), Ctl::Seg(vec!["Auto", "Light", "Dark", "Accent"], mode_sel), Some(Id::DockTextMode));
+                b.row(ROW_H, "Text color", Some("Text and icons on the dock, and their contrast. Auto adapts to what is behind"), Ctl::IconSeg(vec![("contrast", "Auto"), ("light_mode", "Light"), ("dark_mode", "Dark"), ("palette", "Accent")], mode_sel), Some(Id::DockTextMode));
                 let text_swatches = [0xffffff, 0x14161a, 0x3ba7ff, 0xbae6fd, 0xfde68a, 0xa7f3d0, 0xfecdd3, 0xd8b4fe];
                 let ts_sel = text_swatches.iter().position(|&h| cfg.dock_text_color.eq_ignore_ascii_case(&format!("#{h:06x}")));
                 b.row(68.0, "Custom text color", None, Ctl::Swatches(text_swatches.iter().map(|&h| C::rgb(h)).collect(), ts_sel), Some(Id::DockTextSwatch));
@@ -2582,37 +2633,76 @@ impl Customize {
                 }
                 b.section("Hover", Some("bolt"));
                 b.card();
-                let hover_fx = cfg.effective_hover();
-                let sel = HOVERS.iter().position(|&h| h == hover_fx);
-                b.row_disabled(ROW_H, "App icons", None, Ctl::Seg(vec!["Off", "Magnify", "Lift", "Wave", "Jelly", "Tilt"], sel), Some(Id::HoverFx), motion_reason);
-                if hover_fx != HoverEffect::None {
+                let fx = cfg.effective_hover_fx();
+                let combo_sel = fx.preset_match();
+                b.row_disabled(
+                    ROW_H,
+                    "Hover combo",
+                    Some("Pick a preset combination or mix your own below"),
+                    Ctl::IconSeg(
+                        vec![
+                            ("visibility_off", "Off"),
+                            ("vertical_align_top", "Pop & Bounce"),
+                            ("bolt", "Pop & Tilt"),
+                            ("swap_horiz", "Wave & Tilt"),
+                            ("star", "Jelly Pop"),
+                        ],
+                        combo_sel,
+                    ),
+                    Some(Id::HoverFx),
+                    motion_reason,
+                );
+                let flag_rows: [(u8, &str, &str, bool); 8] = [
+                    (0, "Magnify", "Swell icons smoothly under the pointer and spread neighbors", fx.magnify),
+                    (1, "Pop out", "Let hovered icons rise beyond the dock capsule", fx.pop_out),
+                    (2, "Wave", "Lift the hovered icon and its neighbors in a smooth arch", fx.wave),
+                    (3, "Lift", "Raise the hovered icon with a soft drop shadow", fx.lift),
+                    (4, "Tilt", "Lean the icon gently toward the pointer", fx.tilt),
+                    (5, "Jelly", "Playful squash-and-stretch wobble on hover", fx.jelly),
+                    (6, "Bounce", "Crisp spring hop when entering an icon", fx.bounce),
+                    (7, "Float", "Gentle levitation while resting on an icon", fx.float_bob),
+                ];
+                let hover_chips: Vec<Chip> = flag_rows
+                    .into_iter()
+                    .map(|(fi, label, about, on)| {
+                        let row_reason = if fi == 0 { None } else { motion_reason };
+                        chip(label, about, on, Id::HoverFlag(fi)).off_if(row_reason)
+                    })
+                    .collect();
+                b.group(env, "Mix & match", "Point at a button to see what each animation does", hover_chips);
+                if fx.any() {
+                    let hover_fx = cfg.effective_hover();
                     let hp = hover_preset_match(hover_fx, &cfg.hover);
-                    b.row_disabled(ROW_H, "Preset", Some("Quick feel for the active hover effect"), Ctl::Seg(vec!["Subtle", "Balanced", "Playful"], hp), Some(Id::HoverPreset), motion_reason);
+                    b.row_disabled(ROW_H, "Feel", Some("Quick feel for the active hover effects"), Ctl::Seg(vec!["Subtle", "Balanced", "Playful"], hp), Some(Id::HoverPreset), motion_reason);
                     let ho = cfg.hover;
-                    match hover_fx {
-                        HoverEffect::Magnify => {
-                            b.row_disabled(ROW_H, "Magnification", Some("Peak icon scale under the pointer"), Ctl::Slider { value: frac(Id::HoverMagScale, ho.mag_scale), readout: format!("{}%", (ho.mag_scale * 100.0).round() as i32) }, Some(Id::HoverMagScale), motion_reason);
-                            b.row_disabled(ROW_H, "Neighbour spread", Some("How many adjacent icons swell along"), Ctl::Slider { value: frac(Id::HoverMagSpread, ho.mag_spread), readout: format!("{:.1}", ho.mag_spread) }, Some(Id::HoverMagSpread), motion_reason);
-                            b.row_disabled(ROW_H, "Spring speed", Some("Lower is snappier; higher is softer"), Ctl::Slider { value: frac(Id::HoverResponse, ho.response), readout: format!("{} ms", (ho.response * 1000.0).round() as i32) }, Some(Id::HoverResponse), motion_reason);
-                        }
-                        HoverEffect::Lift => {
-                            b.row_disabled(ROW_H, "Lift height", Some("How far the icon rises on hover"), Ctl::Slider { value: frac(Id::HoverLiftRise, ho.lift_rise), readout: format!("{:.1} px", ho.lift_rise) }, Some(Id::HoverLiftRise), motion_reason);
-                            b.row_disabled(ROW_H, "Shadow strength", Some("Soft shadow beneath the lifted icon"), Ctl::Slider { value: frac(Id::HoverLiftShadow, ho.lift_shadow), readout: format!("{}%", (ho.lift_shadow * 100.0).round() as i32) }, Some(Id::HoverLiftShadow), motion_reason);
-                            b.row_disabled(ROW_H, "Spring speed", Some("Lower is snappier; higher is softer"), Ctl::Slider { value: frac(Id::HoverResponse, ho.response), readout: format!("{} ms", (ho.response * 1000.0).round() as i32) }, Some(Id::HoverResponse), motion_reason);
-                        }
-                        HoverEffect::Wave => {
-                            b.row_disabled(ROW_H, "Wave height", Some("Peak lift at the pointer"), Ctl::Slider { value: frac(Id::HoverWaveRise, ho.wave_rise), readout: format!("{:.1} px", ho.wave_rise) }, Some(Id::HoverWaveRise), motion_reason);
+                    if fx.magnify {
+                        b.row_disabled(ROW_H, "Magnification", Some("Peak icon scale under the pointer"), Ctl::Slider { value: frac(Id::HoverMagScale, ho.mag_scale), readout: format!("{}%", (ho.mag_scale * 100.0).round() as i32) }, Some(Id::HoverMagScale), None);
+                        b.row_disabled(ROW_H, "Neighbour spread", Some("How many adjacent icons swell along"), Ctl::Slider { value: frac(Id::HoverMagSpread, ho.mag_spread), readout: format!("{:.1}", ho.mag_spread) }, Some(Id::HoverMagSpread), None);
+                    }
+                    if fx.lift {
+                        b.row_disabled(ROW_H, "Lift height", Some("How far the icon rises on hover"), Ctl::Slider { value: frac(Id::HoverLiftRise, ho.lift_rise), readout: format!("{:.1} px", ho.lift_rise) }, Some(Id::HoverLiftRise), motion_reason);
+                        b.row_disabled(ROW_H, "Shadow strength", Some("Soft shadow beneath the lifted icon"), Ctl::Slider { value: frac(Id::HoverLiftShadow, ho.lift_shadow), readout: format!("{}%", (ho.lift_shadow * 100.0).round() as i32) }, Some(Id::HoverLiftShadow), motion_reason);
+                    }
+                    if fx.wave {
+                        b.row_disabled(ROW_H, "Wave height", Some("Peak lift at the pointer"), Ctl::Slider { value: frac(Id::HoverWaveRise, ho.wave_rise), readout: format!("{:.1} px", ho.wave_rise) }, Some(Id::HoverWaveRise), motion_reason);
+                        if !fx.magnify {
                             b.row_disabled(ROW_H, "Neighbour spread", Some("How wide the wave carries across icons"), Ctl::Slider { value: frac(Id::HoverMagSpread, ho.mag_spread), readout: format!("{:.1}", ho.mag_spread) }, Some(Id::HoverMagSpread), motion_reason);
-                            b.row_disabled(ROW_H, "Spring speed", Some("Lower is snappier; higher is softer"), Ctl::Slider { value: frac(Id::HoverResponse, ho.response), readout: format!("{} ms", (ho.response * 1000.0).round() as i32) }, Some(Id::HoverResponse), motion_reason);
                         }
-                        HoverEffect::Jelly => {
-                            b.row_disabled(ROW_H, "Squash strength", Some("How much the icon stretches and wobbles"), Ctl::Slider { value: frac(Id::HoverJellyAmp, ho.jelly_amp), readout: format!("{}%", (ho.jelly_amp * 100.0).round() as i32) }, Some(Id::HoverJellyAmp), motion_reason);
-                        }
-                        HoverEffect::Tilt => {
-                            b.row_disabled(ROW_H, "Tilt angle", Some("Maximum lean angle at the icon edges"), Ctl::Slider { value: frac(Id::HoverTiltDeg, ho.tilt_deg), readout: format!("{}°", ho.tilt_deg.round() as i32) }, Some(Id::HoverTiltDeg), motion_reason);
-                            b.row_disabled(ROW_H, "Spring speed", Some("Lower is snappier; higher is softer"), Ctl::Slider { value: frac(Id::HoverResponse, ho.response), readout: format!("{} ms", (ho.response * 1000.0).round() as i32) }, Some(Id::HoverResponse), motion_reason);
-                        }
-                        HoverEffect::None => {}
+                    }
+                    if fx.jelly {
+                        b.row_disabled(ROW_H, "Squash strength", Some("How much the icon stretches and wobbles"), Ctl::Slider { value: frac(Id::HoverJellyAmp, ho.jelly_amp), readout: format!("{}%", (ho.jelly_amp * 100.0).round() as i32) }, Some(Id::HoverJellyAmp), motion_reason);
+                    }
+                    if fx.tilt {
+                        b.row_disabled(ROW_H, "Tilt angle", Some("Maximum lean angle at the icon edges"), Ctl::Slider { value: frac(Id::HoverTiltDeg, ho.tilt_deg), readout: format!("{}°", ho.tilt_deg.round() as i32) }, Some(Id::HoverTiltDeg), motion_reason);
+                    }
+                    if fx.bounce {
+                        b.row_disabled(ROW_H, "Bounce height", Some("Peak hop height when entering an icon"), Ctl::Slider { value: frac(Id::HoverBounceHeight, ho.bounce_height), readout: format!("{:.1} px", ho.bounce_height) }, Some(Id::HoverBounceHeight), motion_reason);
+                    }
+                    if fx.float_bob {
+                        b.row_disabled(ROW_H, "Float range", Some("Gentle vertical bobbing distance"), Ctl::Slider { value: frac(Id::HoverFloatAmp, ho.float_amp), readout: format!("{:.1} px", ho.float_amp) }, Some(Id::HoverFloatAmp), motion_reason);
+                    }
+                    if fx.magnify || fx.lift || fx.wave || fx.tilt {
+                        b.row_disabled(ROW_H, "Spring speed", Some("Lower is snappier; higher is softer"), Ctl::Slider { value: frac(Id::HoverResponse, ho.response), readout: format!("{} ms", (ho.response * 1000.0).round() as i32) }, Some(Id::HoverResponse), if fx.magnify { None } else { motion_reason });
                     }
                 }
                 b.end();
@@ -2824,13 +2914,13 @@ impl Customize {
             Tab::Dock => {
                 b.section("Placement", Some("desktop_windows"));
                 b.card();
-                b.row(ROW_H, "Position", None, Ctl::Seg(vec!["Bottom", "Top"], pos(&EDGES, &cfg.edge)), Some(Id::Edge));
+                b.row(ROW_H, "Position", None, Ctl::IconSeg(vec![("vertical_align_bottom", "Bottom"), ("vertical_align_top", "Top")], pos(&EDGES, &cfg.edge)), Some(Id::Edge));
                 let (hint, mode) = if cfg.minimal {
                     ("Minimal dock is on. Picking one here turns it off", None)
                 } else {
                     ("Floating sits over windows and reserves no space", pos(&MODES, &cfg.mode))
                 };
-                b.row(ROW_H, "Behavior", Some(hint), Ctl::Seg(vec!["Reserve", "Auto-hide", "Floating"], mode), Some(Id::Mode));
+                b.row(ROW_H, "Behavior", Some(hint), Ctl::IconSeg(vec![("dock_to_bottom", "Reserve"), ("visibility_off", "Auto-hide"), ("filter_none", "Floating")], mode), Some(Id::Mode));
                 b.row(ROW_H, "Open Start at the dock", Some("Start and Search open beside the dock's Start button"), Ctl::Toggle(cfg.start_at_dock), Some(Id::StartAtDock));
                 b.row(ROW_H, "Drag edges to resize", Some("Drag left/right edges of capsules or bars; double-click an edge to reset"), Ctl::Toggle(cfg.drag_resize), Some(Id::DragResize));
                 let resize_reason = (!cfg.drag_resize).then_some("Turn on 'Drag edges to resize' first");
@@ -2847,17 +2937,17 @@ impl Customize {
                 b.end();
                 b.section("Shape & size", Some("window"));
                 b.card();
-                b.row(ROW_H, "Dock shape", Some("How the dock meets the screen edge"), Ctl::Seg(vec!["Inset", "Docked", "Flat"], pos(&SHAPES, &cfg.effective_shape())), Some(Id::Shape));
+                b.row(ROW_H, "Dock shape", Some("How the dock meets the screen edge"), Ctl::IconSeg(vec![("rounded_corner", "Inset"), ("crop_square", "Docked"), ("remove", "Flat")], pos(&SHAPES, &cfg.effective_shape())), Some(Id::Shape));
                 let cap_sel = match cfg.glass.capsules {
                     None => Some(0),
                     Some(true) => Some(1),
                     Some(false) => Some(2),
                 };
-                b.row(ROW_H, "Capsule grouping", Some("Separate zone pills or one continuous bar"), Ctl::Seg(vec!["Auto", "Separate", "Bar"], cap_sel), Some(Id::GlassCapsules));
+                b.row(ROW_H, "Capsule grouping", Some("Separate zone pills or one continuous bar"), Ctl::IconSeg(vec![("contrast", "Auto"), ("pill", "Separate"), ("web_asset", "Bar")], cap_sel), Some(Id::GlassCapsules));
                 b.row(ROW_H, "Minimal dock", Some("A thin line until you point at it. Windows use the full screen"), Ctl::Toggle(cfg.minimal), Some(Id::Minimal));
                 b.row(ROW_H, "Overlay windows", Some("Keep the full dock visible while apps ignore its reserved space and use the full screen"), Ctl::Toggle(cfg.overlap_windows), Some(Id::OverlapWindows));
                 let size_sel = if cfg.custom_size.is_some() { Some(SIZES.len()) } else { pos(&SIZES, &cfg.size) };
-                b.row(ROW_H, "Dock size", None, Ctl::Seg(vec!["Small", "Medium", "Large", "Custom"], size_sel), Some(Id::Size));
+                b.row(ROW_H, "Dock size", None, Ctl::IconSeg(vec![("minimize", "Small"), ("horizontal_rule", "Medium"), ("aspect_ratio", "Large"), ("tune", "Custom")], size_sel), Some(Id::Size));
                 if cfg.custom_size.is_some() || searching {
                     let bar = cfg.bar_height();
                     b.row(ROW_H, "Custom size", Some("Fine-tune the dock height"), Ctl::Slider { value: frac(Id::CustomSize, bar), readout: format!("{} px", bar.round() as i32) }, Some(Id::CustomSize));
@@ -2899,10 +2989,10 @@ impl Customize {
                         chip("Lock center", "Keep the Center capsule centered even when the sides differ", co.center_lock, Id::CapsCenterLock).off_if(caps_reason),
                         chip("Dim inactive", "Dim the other capsules while you point at one", co.dim_inactive, Id::CapsDimInactive).off_if(caps_reason),
                     ]);
-                    let align_opts = || vec!["Left", "Center", "Right", "Distributed"];
-                    b.row_disabled(ROW_H, "Left capsule align", Some("Where widgets anchor inside the Left capsule"), Ctl::Seg(align_opts(), Some(co.left_align.index())), Some(Id::CapsLeftAlign), caps_reason);
-                    b.row_disabled(ROW_H, "Center capsule align", Some("Where apps and widgets anchor inside the Center capsule"), Ctl::Seg(align_opts(), Some(co.center_align.index())), Some(Id::CapsCenterAlign), caps_reason);
-                    b.row_disabled(ROW_H, "Right capsule align", Some("Where widgets anchor inside the Right capsule"), Ctl::Seg(align_opts(), Some(co.right_align.index())), Some(Id::CapsRightAlign), caps_reason);
+                    let align_icons = || vec![("arrow_back", "Left"), ("center_focus_strong", "Center"), ("arrow_forward", "Right"), ("swap_horiz", "Dist.")];
+                    b.row_disabled(ROW_H, "Left capsule align", Some("Where widgets anchor inside the Left capsule"), Ctl::IconSeg(align_icons(), Some(co.left_align.index())), Some(Id::CapsLeftAlign), caps_reason);
+                    b.row_disabled(ROW_H, "Center capsule align", Some("Where apps and widgets anchor inside the Center capsule"), Ctl::IconSeg(align_icons(), Some(co.center_align.index())), Some(Id::CapsCenterAlign), caps_reason);
+                    b.row_disabled(ROW_H, "Right capsule align", Some("Where widgets anchor inside the Right capsule"), Ctl::IconSeg(align_icons(), Some(co.right_align.index())), Some(Id::CapsRightAlign), caps_reason);
                     if self.fine_tuning(b, More::Capsules, "Widths, spacing and padding") {
                         b.row_disabled(ROW_H, "Center capsule min width", Some("0 = Auto (fit content); keeps a minimum pill width"), Ctl::Slider { value: frac(Id::CapsCenterMin, c_min), readout: if c_min < 80.0 { "Auto".into() } else { format!("{} px", c_min.round() as i32) } }, Some(Id::CapsCenterMin), caps_reason);
                         b.row_disabled(ROW_H, "Center capsule max width", Some("0 = Auto (fit screen); excess items scroll horizontally"), Ctl::Slider { value: frac(Id::CapsCenterMax, c_max), readout: if c_max < 200.0 { "Auto".into() } else { format!("{} px", c_max.round() as i32) } }, Some(Id::CapsCenterMax), caps_reason);
@@ -2931,25 +3021,66 @@ impl Customize {
                     }
                     m.clone()
                 };
-                let secondary: Vec<(usize, &crate::sys::MonitorDesc)> = monitors.iter().enumerate().filter(|(_, m)| !m.primary).collect();
-                if secondary.is_empty() {
+                let has_secondary = monitors.iter().any(|m| !m.primary);
+                let show_primary_card = monitors.iter().find(|m| m.primary).is_some_and(|m| has_secondary || cfg.monitor_opts(&m.device).custom_settings);
+                if !has_secondary && !show_primary_card {
                     b.y += 12.0;
                     b.card();
                     b.row(ROW_H, "Other monitors", Some("Connect another display to choose which docks or side docks appear on it"), Ctl::Detail("None detected".into()), None);
                     b.end();
                 } else {
-                    for (idx, m) in secondary {
+                    for (idx, m) in monitors.iter().enumerate() {
+                        if m.primary && !show_primary_card {
+                            continue;
+                        }
                         b.y += 12.0;
                         b.card();
                         let mo = cfg.monitor_opts(&m.device);
-                        b.row_disabled(ROW_H, m.label(), Some("Show dock on this monitor"), Ctl::Toggle(mo.enabled), Some(Id::MonitorEnabled(idx)), multi_reason);
-                        if mo.enabled {
-                            let parts = vec![
-                                chip("Left", "The Left side dock: its zone or capsule", mo.show_left, Id::MonitorLeft(idx)).off_if(multi_reason),
-                                chip("Center", "The Center zone or capsule", mo.show_center, Id::MonitorCenter(idx)).off_if(multi_reason),
-                                chip("Right", "The Right side dock: its zone or capsule", mo.show_right, Id::MonitorRight(idx)).off_if(multi_reason),
-                            ];
-                            b.group(env, "Show on this monitor", "Which parts of the dock appear here", parts);
+                        let mon_reason = if m.primary { None } else { multi_reason };
+                        if m.primary {
+                            b.row(ROW_H, format!("{} (Main)", m.label()), Some("Primary display"), Ctl::Detail("Always shown".into()), None);
+                        } else {
+                            b.row_disabled(ROW_H, m.label(), Some("Show dock on this monitor"), Ctl::Toggle(mo.enabled), Some(Id::MonitorEnabled(idx)), multi_reason);
+                        }
+                        if m.primary || mo.enabled {
+                            if !m.primary {
+                                let parts = vec![
+                                    chip("Left", "The Left side dock: its zone or capsule", mo.show_left, Id::MonitorLeft(idx)).off_if(multi_reason),
+                                    chip("Center", "The Center zone or capsule", mo.show_center, Id::MonitorCenter(idx)).off_if(multi_reason),
+                                    chip("Right", "The Right side dock: its zone or capsule", mo.show_right, Id::MonitorRight(idx)).off_if(multi_reason),
+                                ];
+                                b.group(env, "Show on this monitor", "Which parts of the dock appear here", parts);
+                            }
+                            b.row_disabled(
+                                ROW_H,
+                                "Custom settings on this monitor",
+                                Some("Override position, behavior, shape, capsules, minimal, and overlay for this display"),
+                                Ctl::Toggle(mo.custom_settings),
+                                Some(Id::MonitorCustom(idx)),
+                                mon_reason,
+                            );
+                            if mo.custom_settings {
+                                let eff_edge = mo.edge.unwrap_or(cfg.edge);
+                                let eff_minimal = mo.minimal.unwrap_or(cfg.minimal);
+                                let eff_mode = mo.mode.unwrap_or(cfg.mode);
+                                let eff_shape = mo.shape.unwrap_or_else(|| cfg.effective_shape());
+                                let eff_caps = mo.capsules.unwrap_or(cfg.glass.capsules);
+                                let eff_overlap = if eff_minimal { false } else { mo.overlap_windows.unwrap_or(cfg.overlap_windows) };
+                                let eff_size = mo.size.unwrap_or(cfg.size);
+                                let cap_sel = match eff_caps {
+                                    None => Some(0),
+                                    Some(true) => Some(1),
+                                    Some(false) => Some(2),
+                                };
+                                let mode_sel = if eff_minimal { None } else { pos(&MODES, &eff_mode) };
+                                b.row_disabled(ROW_H, "Position", None, Ctl::IconSeg(vec![("vertical_align_bottom", "Bottom"), ("vertical_align_top", "Top")], pos(&EDGES, &eff_edge)), Some(Id::MonitorEdge(idx)), mon_reason);
+                                b.row_disabled(ROW_H, "Behavior", Some("Floating sits over windows and reserves no space"), Ctl::IconSeg(vec![("dock_to_bottom", "Reserve"), ("visibility_off", "Auto-hide"), ("filter_none", "Floating")], mode_sel), Some(Id::MonitorMode(idx)), mon_reason);
+                                b.row_disabled(ROW_H, "Dock shape", None, Ctl::IconSeg(vec![("rounded_corner", "Inset"), ("crop_square", "Docked"), ("remove", "Flat")], pos(&SHAPES, &eff_shape)), Some(Id::MonitorShape(idx)), mon_reason);
+                                b.row_disabled(ROW_H, "Capsule grouping", None, Ctl::IconSeg(vec![("contrast", "Auto"), ("pill", "Separate"), ("web_asset", "Bar")], cap_sel), Some(Id::MonitorCapsules(idx)), mon_reason);
+                                b.row_disabled(ROW_H, "Minimal dock", Some("A thin line until you point at it. Windows use the full screen"), Ctl::Toggle(eff_minimal), Some(Id::MonitorMinimal(idx)), mon_reason);
+                                b.row_disabled(ROW_H, "Overlay windows", Some("Keep the full dock visible while apps ignore its reserved space"), Ctl::Toggle(eff_overlap), Some(Id::MonitorOverlap(idx)), mon_reason);
+                                b.row_disabled(ROW_H, "Dock size", None, Ctl::IconSeg(vec![("minimize", "Small"), ("horizontal_rule", "Medium"), ("aspect_ratio", "Large")], pos(&SIZES, &eff_size)), Some(Id::MonitorSize(idx)), mon_reason);
+                            }
                         }
                         b.end();
                     }
@@ -2968,26 +3099,69 @@ impl Customize {
                     b.y += 12.0;
                     b.card();
                     b.row(ROW_H, cd.name.clone(), Some("Enable or disable this inline custom dock"), Ctl::Toggle(cd.enabled), Some(Id::CustomDockEnabled(ci)));
-                    b.row(ROW_H, "Placement", Some("Which side of the main center dock this pill sits on"), Ctl::Seg(vec!["Left of center", "Right of center"], Some(usize::from(cd.placement == crate::config::InlineSide::Right))), Some(Id::CustomDockPlacement(ci)));
-                    b.row(ROW_H, "Content align", Some("Where widgets anchor when this dock has extra width"), Ctl::Seg(vec!["Left", "Center", "Right", "Distributed"], Some(cd.align.index())), Some(Id::CustomDockAlign(ci)));
-                    let screens = monitors
-                        .iter()
-                        .enumerate()
-                        .map(|(mi, m)| {
-                            // The main monitor always has a dock; the others only when asked for.
+                    if cd.enabled {
+                        let widget_names: Vec<String> = cd.widgets.iter().filter_map(|id| Kind::from_id(id).map(|k| k.name().to_string())).collect();
+                        let widget_summary = if widget_names.is_empty() {
+                            "Empty — drag widgets here on screen".to_string()
+                        } else {
+                            format!("{}: {}", widget_names.len(), widget_names.join(", "))
+                        };
+                        b.row(ROW_H, "Widgets", Some("Drag widgets onto or off this pill directly on screen"), Ctl::Detail(widget_summary), None);
+                        b.row(
+                            ROW_H,
+                            "Placement",
+                            Some("Where this pill sits relative to the Left, Center, and Right docks"),
+                            Ctl::IconSeg(
+                                vec![
+                                    ("chevron_left", "After Left"),
+                                    ("arrow_back", "Left Center"),
+                                    ("arrow_forward", "Right Center"),
+                                    ("chevron_right", "Before Right"),
+                                ],
+                                Some(cd.placement.index()),
+                            ),
+                            Some(Id::CustomDockPlacement(ci)),
+                        );
+                        b.row(ROW_H, "Content align", Some("Where widgets anchor when this dock has extra width"), Ctl::IconSeg(vec![("arrow_back", "Left"), ("center_focus_strong", "Center"), ("arrow_forward", "Right"), ("swap_horiz", "Dist.")], Some(cd.align.index())), Some(Id::CustomDockAlign(ci)));
+                        for (mi, m) in monitors.iter().enumerate() {
                             let reason = if m.primary {
                                 None
                             } else {
                                 multi_reason.or_else(|| (!cfg.monitor_opts(&m.device).enabled).then_some("The dock is off on this monitor"))
                             };
-                            chip(m.label(), "Show this custom dock on this monitor", cd.shown_on(&m.device, m.primary), Id::CustomDockOn(ci, mi)).off_if(reason)
-                        })
-                        .collect();
-                    b.group(env, "Monitors", "Where this custom dock appears", screens);
-                    let cw = cd.width.unwrap_or(0.0);
-                    b.row(ROW_H, "Width", Some("0 = Auto; or drag the dock's left/right edges on screen"), Ctl::Slider { value: frac(Id::CustomDockWidth(ci), cw), readout: if cw < 80.0 { "Auto".into() } else { format!("{} px", cw.round() as i32) } }, Some(Id::CustomDockWidth(ci)));
-                    b.row(ROW_H, "Scroll on overflow", Some("Allow horizontal scrolling when widgets exceed width"), Ctl::Toggle(cd.scroll_on_overflow), Some(Id::CustomDockScroll(ci)));
-                    b.row(ROW_H, "Remove dock", None, Ctl::Button { label: "Delete", icon: "delete", danger: true }, Some(Id::CustomDockDelete(ci)));
+                            let label = if m.primary {
+                                format!("Show on {} (Main)", m.label())
+                            } else {
+                                format!("Show on {}", m.label())
+                            };
+                            b.row_disabled(
+                                ROW_H,
+                                label,
+                                Some("Toggle whether this custom dock appears on this monitor"),
+                                Ctl::Toggle(cd.shown_on(&m.device, m.primary)),
+                                Some(Id::CustomDockOn(ci, mi)),
+                                reason,
+                            );
+                        }
+                        let cw = cd.width.unwrap_or(0.0);
+                        b.row(ROW_H, "Width", Some("0 = Auto; or drag the dock's left/right edges on screen"), Ctl::Slider { value: frac(Id::CustomDockWidth(ci), cw), readout: if cw < 80.0 { "Auto".into() } else { format!("{} px", cw.round() as i32) } }, Some(Id::CustomDockWidth(ci)));
+                        if cd.width.is_none() {
+                            let mw = cd.max_width.unwrap_or(0.0);
+                            b.row(ROW_H, "Max width", Some("0 = No limit; caps auto-width before scrolling"), Ctl::Slider { value: frac(Id::CustomDockMaxWidth(ci), mw), readout: if mw < 80.0 { "No limit".into() } else { format!("{} px", mw.round() as i32) } }, Some(Id::CustomDockMaxWidth(ci)));
+                        }
+                        b.row(ROW_H, "Scroll on overflow", Some("Allow horizontal scrolling when widgets exceed width"), Ctl::Toggle(cd.scroll_on_overflow), Some(Id::CustomDockScroll(ci)));
+                        let mut actions = vec![action("Duplicate", "content_copy", Id::CustomDockDuplicate(ci))];
+                        if ci > 0 {
+                            actions.push(action("Move up", "arrow_upward", Id::CustomDockMoveUp(ci)));
+                        }
+                        if ci + 1 < cfg.custom_docks.len() {
+                            actions.push(action("Move down", "arrow_downward", Id::CustomDockMoveDown(ci)));
+                        }
+                        actions.push(action("Delete", "delete", Id::CustomDockDelete(ci)).danger());
+                        b.actions("Manage dock", None, actions);
+                    } else {
+                        b.row(ROW_H, "Remove dock", None, Ctl::Button { label: "Delete", icon: "delete", danger: true }, Some(Id::CustomDockDelete(ci)));
+                    }
                     b.end();
                 }
             }
@@ -3017,7 +3191,7 @@ impl Customize {
             Tab::Advanced => {
                 b.section("Rendering & performance", Some("speed"));
                 b.card();
-                b.row(ROW_H, "Renderer", Some("Applies on restart. CPU uses the least memory; GPU enables live glass"), Ctl::Seg(vec!["CPU", "GPU"], pos(&RENDERERS, &cfg.renderer)), Some(Id::Renderer));
+                b.row(ROW_H, "Renderer", Some("Applies on restart. CPU uses the least memory; GPU enables live glass"), Ctl::IconSeg(vec![("memory", "CPU"), ("developer_board", "GPU")], pos(&RENDERERS, &cfg.renderer)), Some(Id::Renderer));
                 if (cfg.renderer == Renderer::Cpu) != crate::render::running_on_cpu() {
                     b.row(ROW_H, "Restart to apply", Some("The new renderer starts with SuiDock"), Ctl::Button { label: "Restart", icon: "restart_alt", danger: false }, Some(Id::Restart));
                 }
@@ -3763,7 +3937,7 @@ impl Customize {
             Hit::Seg(id, i) if ColorTarget::from_swatch_id(id).is_some_and(|t| {
                 let n = match t {
                     ColorTarget::Pulse(_) => 12,
-                    ColorTarget::DockText | ColorTarget::TextShadow | ColorTarget::GlassTint | ColorTarget::GlassTint2 | ColorTarget::GlassTint3 | ColorTarget::GlassTint4 => 8,
+                    ColorTarget::DockText | ColorTarget::TextShadow | ColorTarget::GlassTint | ColorTarget::GlassTint2 | ColorTarget::GlassTint3 | ColorTarget::GlassTint4 | ColorTarget::AiLimits => 8,
                 };
                 i == n
             }) => {
@@ -3842,9 +4016,15 @@ impl Customize {
                 let storage_letter = (id == Id::WidgetOptSeg(Kind::Storage, 4))
                     .then(|| self.drive_letters().get(i).copied())
                     .flatten();
+                let mon_dev = match id {
+                    Id::MonitorEdge(idx) | Id::MonitorMode(idx) | Id::MonitorShape(idx) | Id::MonitorCapsules(idx) | Id::MonitorSize(idx) => {
+                        self.monitors.borrow().get(idx).map(|m| m.device.clone())
+                    }
+                    _ => None,
+                };
                 app::update_config(move |c| match id {
                 Id::Theme => c.theme = THEMES[i],
-                Id::HoverFx => c.set_hover(HOVERS[i.min(HOVERS.len() - 1)]),
+                Id::HoverFx => c.set_hover_fx(crate::config::HoverFlags::from_preset(i)),
                 Id::HoverPreset => {
                     let fx = c.effective_hover();
                     apply_hover_preset(fx, &mut c.hover, i);
@@ -3865,9 +4045,37 @@ impl Customize {
                     c.mode = MODES[i];
                     c.minimal = false;
                 }
+                Id::MonitorEdge(_) | Id::MonitorMode(_) | Id::MonitorShape(_) | Id::MonitorCapsules(_) | Id::MonitorSize(_) => {
+                    if let Some(dev) = mon_dev {
+                        let mut mo = c.monitor_opts(&dev);
+                        match id {
+                            Id::MonitorEdge(_) => mo.edge = Some(EDGES[i]),
+                            Id::MonitorMode(_) => {
+                                mo.mode = Some(MODES[i]);
+                                mo.minimal = Some(false);
+                            }
+                            Id::MonitorShape(_) => mo.shape = Some(SHAPES[i]),
+                            Id::MonitorCapsules(_) => {
+                                mo.capsules = Some(match i {
+                                    0 => None,
+                                    1 => Some(true),
+                                    2 => Some(false),
+                                    _ => None,
+                                });
+                            }
+                            Id::MonitorSize(_) => {
+                                if let Some(&size) = SIZES.get(i) {
+                                    mo.size = Some(size);
+                                }
+                            }
+                            _ => {}
+                        }
+                        c.set_monitor_opts(dev, mo);
+                    }
+                }
                 Id::CustomDockPlacement(idx) => {
                     if let Some(cd) = c.custom_docks.get_mut(idx) {
-                        cd.placement = if i == 0 { crate::config::InlineSide::Left } else { crate::config::InlineSide::Right };
+                        cd.placement = crate::config::InlineSide::from_index(i);
                     }
                 }
                 Id::CustomDockAlign(idx) => {
@@ -3927,6 +4135,13 @@ impl Customize {
                         set_tint_stop(c, stop, Some(format!("#{hex:06x}")));
                     }
                 }),
+                Id::AiLimitsSwatch => {
+                    if let Some(&hex) = TINT_SWATCHES.get(i) {
+                        let mut o = crate::limits::Opts::of(c);
+                        o.color = Some(hex);
+                        c.set_opt(Kind::AiLimits.id(), &o);
+                    }
+                }
                 Id::GlassCapsules => mutate_glass(c, |c| {
                     c.glass.capsules = match i {
                         0 => None,
@@ -4120,9 +4335,14 @@ impl Customize {
             }
             Hit::Toggle(id) => {
                 let mon_dev = match id {
-                    Id::MonitorEnabled(idx) | Id::MonitorLeft(idx) | Id::MonitorCenter(idx) | Id::MonitorRight(idx) | Id::CustomDockOn(_, idx) => {
-                        self.monitors.borrow().get(idx).map(|m| m.device.clone())
-                    }
+                    Id::MonitorEnabled(idx)
+                    | Id::MonitorLeft(idx)
+                    | Id::MonitorCenter(idx)
+                    | Id::MonitorRight(idx)
+                    | Id::MonitorCustom(idx)
+                    | Id::MonitorMinimal(idx)
+                    | Id::MonitorOverlap(idx)
+                    | Id::CustomDockOn(_, idx) => self.monitors.borrow().get(idx).map(|m| m.device.clone()),
                     _ => None,
                 };
                 let connected: Vec<(String, bool)> = self.monitors.borrow().iter().map(|m| (m.device.clone(), m.primary)).collect();
@@ -4137,6 +4357,21 @@ impl Customize {
                 Id::BgScreenTime => c.background_screen_time = !c.background_screen_time,
                 Id::BgClipboard => c.background_clipboard = !c.background_clipboard,
                 Id::StartAtDock => c.start_at_dock = !c.start_at_dock,
+                Id::HoverFlag(fi) => {
+                    let mut fx = c.effective_hover_fx();
+                    match fi {
+                        0 => fx.magnify = !fx.magnify,
+                        1 => fx.pop_out = !fx.pop_out,
+                        2 => fx.wave = !fx.wave,
+                        3 => fx.lift = !fx.lift,
+                        4 => fx.tilt = !fx.tilt,
+                        5 => fx.jelly = !fx.jelly,
+                        6 => fx.bounce = !fx.bounce,
+                        7 => fx.float_bob = !fx.float_bob,
+                        _ => {}
+                    }
+                    c.set_hover_fx(fx);
+                }
                 Id::Effect(i) => {
                     if let Some(row) = EFFECT_ROWS.get(i) {
                         let on = (row.field)(&mut c.effects);
@@ -4175,7 +4410,13 @@ impl Customize {
                         cd.scroll_on_overflow = !cd.scroll_on_overflow;
                     }
                 }
-                Id::MonitorEnabled(_) | Id::MonitorLeft(_) | Id::MonitorCenter(_) | Id::MonitorRight(_) => {
+                Id::MonitorEnabled(_)
+                | Id::MonitorLeft(_)
+                | Id::MonitorCenter(_)
+                | Id::MonitorRight(_)
+                | Id::MonitorCustom(_)
+                | Id::MonitorMinimal(_)
+                | Id::MonitorOverlap(_) => {
                     if let Some(dev) = mon_dev {
                         let mut mo = c.monitor_opts(&dev);
                         match id {
@@ -4183,6 +4424,21 @@ impl Customize {
                             Id::MonitorLeft(_) => mo.show_left = !mo.show_left,
                             Id::MonitorCenter(_) => mo.show_center = !mo.show_center,
                             Id::MonitorRight(_) => mo.show_right = !mo.show_right,
+                            Id::MonitorCustom(_) => mo.custom_settings = !mo.custom_settings,
+                            Id::MonitorMinimal(_) => {
+                                let next = !mo.minimal.unwrap_or(c.minimal);
+                                mo.minimal = Some(next);
+                                if next {
+                                    mo.overlap_windows = Some(false);
+                                }
+                            }
+                            Id::MonitorOverlap(_) => {
+                                let next = !mo.overlap_windows.unwrap_or(c.overlap_windows);
+                                mo.overlap_windows = Some(next);
+                                if next {
+                                    mo.minimal = Some(false);
+                                }
+                            }
                             _ => {}
                         }
                         c.set_monitor_opts(dev, mo);
@@ -4247,6 +4503,40 @@ impl Customize {
                 app::update_config(move |c| {
                     if idx < c.custom_docks.len() {
                         c.custom_docks.remove(idx);
+                    }
+                });
+                return Reply::Redraw;
+            }
+            Hit::Button(Id::CustomDockDuplicate(idx)) => {
+                app::update_config(move |c| {
+                    if let Some(src) = c.custom_docks.get(idx).cloned() {
+                        let mut k = c.custom_docks.len() + 1;
+                        let mut id = format!("custom-{k}");
+                        while c.custom_docks.iter().any(|d| d.id == id) {
+                            k += 1;
+                            id = format!("custom-{k}");
+                        }
+                        c.custom_docks.insert(idx + 1, crate::config::CustomDockCfg {
+                            id,
+                            name: format!("{} (Copy)", src.name),
+                            ..src
+                        });
+                    }
+                });
+                return Reply::Redraw;
+            }
+            Hit::Button(Id::CustomDockMoveUp(idx)) => {
+                app::update_config(move |c| {
+                    if idx > 0 && idx < c.custom_docks.len() {
+                        c.custom_docks.swap(idx, idx - 1);
+                    }
+                });
+                return Reply::Redraw;
+            }
+            Hit::Button(Id::CustomDockMoveDown(idx)) => {
+                app::update_config(move |c| {
+                    if idx + 1 < c.custom_docks.len() {
+                        c.custom_docks.swap(idx, idx + 1);
                     }
                 });
                 return Reply::Redraw;
@@ -4621,6 +4911,7 @@ impl Customize {
         }
         let reserve = match ctl {
             Ctl::Seg(labels, _) => row.right() - seg_rect(row, labels, row.right() - 16.0, env).x,
+            Ctl::IconSeg(items, _) => row.right() - icon_seg_rect(row, items, row.right() - 16.0, env).x,
             Ctl::Button { label, .. } => row.right() - button_rect(row, label, env).x,
             Ctl::Slider { .. } => row.right() - slider_reset_rect(row).x,
             Ctl::Toggle(_) => 68.0,
@@ -4786,6 +5077,23 @@ impl Customize {
                     None => to,
                 };
                 ui::segmented(cv, sr, labels, pill, hv, env);
+            }
+            Ctl::IconSeg(items, sel) => {
+                let sr = icon_seg_rect(row, items, row.right() - 16.0, env);
+                let hv = if disabled {
+                    None
+                } else {
+                    match (self.hover, id) {
+                        (Some(Hit::Seg(h, i)), Some(id)) if h == id => Some(i),
+                        _ => None,
+                    }
+                };
+                let to = sel.map(|i| ui::SegPill::at(i, None, env));
+                let pill = match id {
+                    Some(id) => self.seg_pill(SegKey::Row(id), to),
+                    None => to,
+                };
+                ui::segmented_icons(cv, sr, items, pill, hv, env);
             }
             Ctl::Toggle(on) => {
                 ui::toggle(cv, toggle_rect(row), *on, env);
@@ -5955,7 +6263,7 @@ impl Panel for Customize {
             let (card, b) = self.build_modal(k, r, env);
             let max_scroll = (b.height() - Self::modal_body(card, env).h).max(0.0);
             let cur = self.modal_scroll.get();
-            let to = (cur - delta * 36.0).clamp(0.0, max_scroll);
+            let to = (cur - delta * 72.0).clamp(0.0, max_scroll);
             self.modal_scroll.set(to);
             return Reply::redraw((to - cur).abs() > 0.01);
         }
@@ -5969,7 +6277,8 @@ impl Panel for Customize {
         }
         let v = self.view_for(r, env);
         let content = self.build(r, env).height();
-        let moved = self.scroll.wheel(delta, content, v.h);
+        let animated = !self.motion_held && crate::sys::animations_enabled();
+        let moved = self.scroll.wheel_scaled(delta, content, v.h, 1.65, animated);
         if moved {
             self.outline_pick = None;
         }
@@ -6599,6 +6908,14 @@ mod tests {
                                     let sr = seg_rect(*row, labels, row.right() - 16.0, &env);
                                     let seg_w = sr.w / labels.len().max(1) as f32;
                                     assert!(seg_w >= 36.0, "{id:?} seg too narrow ({seg_w:.1} px) in {row:?}");
+                                }
+                                continue;
+                            }
+                            Ctl::IconSeg(items, _) => {
+                                if let Some(id) = *id {
+                                    let sr = icon_seg_rect(*row, items, row.right() - 16.0, &env);
+                                    let seg_w = sr.w / items.len().max(1) as f32;
+                                    assert!(seg_w >= 36.0, "{id:?} icon seg too narrow ({seg_w:.1} px) in {row:?}");
                                 }
                                 continue;
                             }

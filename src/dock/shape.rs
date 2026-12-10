@@ -18,15 +18,35 @@ pub const LINE_FLARE: f32 = 5.0;
 /// Wider than the glass bezel, so no curved edge shows where a shape runs off screen.
 const OVERRUN: f32 = 20.0;
 
-/// Height of the dock window: attached shapes need no room between capsule and screen edge.
+/// Height of the dock bar (excluding pop-out render headroom): attached shapes need no
+/// room between capsule and screen edge.
 pub fn thickness(cfg: &Config) -> f32 {
     let gaps = if cfg.effective_shape() == Shape::Floating { 2.0 } else { 1.0 };
     cfg.bar_height() + gaps * GAP
 }
 
+/// Extra transparent render headroom (DIPs) on the dock's inner edge when pop-out
+/// magnification is active, so magnified and raised icons are never clipped.
+pub fn pop_headroom(cfg: &Config) -> f32 {
+    let fx = cfg.effective_hover_fx();
+    if !fx.pop_out {
+        return 0.0;
+    }
+    let peak_extra = if fx.magnify { (cfg.hover.mag_scale * 24.0).clamp(18.0, 56.0) } else { 16.0 };
+    let motion_extra = if fx.wave { cfg.hover.wave_rise } else if fx.lift { cfg.hover.lift_rise } else { 0.0 };
+    let bounce_extra = if fx.bounce { cfg.hover.bounce_height } else { 0.0 };
+    (peak_extra + (motion_extra + bounce_extra) * 0.5).clamp(24.0, 64.0)
+}
+
 /// Top of the widgets inside the window.
 pub fn content_y(shape: Shape, edge: Edge) -> f32 {
     if shape != Shape::Floating && edge == Edge::Top { 0.0 } else { GAP }
+}
+
+/// Top of the widgets inside the window, accounting for any pop-out render headroom.
+pub fn content_y_for(cfg: &Config) -> f32 {
+    let base = content_y(cfg.effective_shape(), cfg.edge);
+    if cfg.edge == Edge::Bottom { base + pop_headroom(cfg) } else { base }
 }
 
 /// How far, in physical pixels, the capsules' shadow may reach: the room left around them,
@@ -168,6 +188,21 @@ mod tests {
         assert_eq!(content_y(Shape::Flat, Edge::Top), 0.0);
         // Bottom: window height is bar + GAP, so the bar ends at the screen edge.
         assert_eq!(content_y(Shape::Flat, Edge::Bottom), GAP);
+    }
+
+    #[test]
+    fn pop_headroom_offsets_bottom_content_without_affecting_thickness() {
+        let mut c = Config::default();
+        let base_thick = thickness(&c);
+        assert_eq!(pop_headroom(&c), 0.0);
+        c.set_hover_fx(crate::config::HoverFlags::from_preset(1));
+        let head = pop_headroom(&c);
+        assert!(head >= 24.0);
+        assert_eq!(thickness(&c), base_thick);
+        c.edge = Edge::Bottom;
+        assert_eq!(content_y_for(&c), content_y(c.effective_shape(), Edge::Bottom) + head);
+        c.edge = Edge::Top;
+        assert_eq!(content_y_for(&c), content_y(c.effective_shape(), Edge::Top));
     }
 
     #[test]

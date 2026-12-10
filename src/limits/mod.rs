@@ -174,8 +174,12 @@ impl Pools {
     }
 }
 
+fn yes() -> bool {
+    true
+}
+
 /// The widget's settings: which providers the user connected, and how it looks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Opts {
     pub claude: bool,
@@ -188,6 +192,13 @@ pub struct Opts {
     pub vertical: bool,
     /// Marks the providers with letters in place of their app icons.
     pub letters: bool,
+    /// Show remaining percentage (100 - used) instead of used percentage.
+    pub remaining: bool,
+    /// Sync bar, liquid, and dial accent color with the playing song's cover art.
+    #[serde(default = "yes")]
+    pub sync_now_playing: bool,
+    /// Optional preset or custom `0xRRGGBB` color for bars, liquids, and dials when not synced.
+    pub color: Option<u32>,
     /// Which Antigravity limits the dock shows.
     pub pools: Pools,
     /// Connects every provider whose tool is installed.
@@ -196,6 +207,27 @@ pub struct Opts {
     pub skipped: [bool; 3],
     /// Connected but left off the dock; in `Provider::ALL` order.
     pub hidden: [bool; 3],
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Self {
+            claude: false,
+            codex: false,
+            antigravity: false,
+            style: Style::default(),
+            still: false,
+            vertical: false,
+            letters: false,
+            remaining: false,
+            sync_now_playing: true,
+            color: None,
+            pools: Pools::default(),
+            auto: false,
+            skipped: [false; 3],
+            hidden: [false; 3],
+        }
+    }
 }
 
 impl Opts {
@@ -486,6 +518,11 @@ pub fn toggle_icons() {
 /// Starts or holds the moving styles. Call from `app::defer`.
 pub fn toggle_motion() {
     change(|o| o.still = !o.still);
+}
+
+/// Switches between remaining quota and used percentage. Call from `app::defer`.
+pub fn toggle_remaining() {
+    change(|o| o.remaining = !o.remaining);
 }
 
 fn change(edit: impl FnOnce(&mut Opts) + 'static) {

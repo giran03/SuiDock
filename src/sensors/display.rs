@@ -45,6 +45,12 @@ enum Cmd {
 }
 
 static TX: OnceLock<Sender<Cmd>> = OnceLock::new();
+static LAST: std::sync::Mutex<Vec<MonInfo>> = std::sync::Mutex::new(Vec::new());
+
+/// Most recent brightness-capable monitors discovered by the display worker.
+pub fn cached() -> Vec<MonInfo> {
+    LAST.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 fn sender() -> &'static Sender<Cmd> {
     TX.get_or_init(|| {
@@ -142,8 +148,9 @@ fn run(rx: Receiver<Cmd>) {
 }
 
 fn publish(mons: &[Mon]) {
-    let snap = DisplaySnap(mons.iter().map(|m| MonInfo { name: m.name.clone(), pct: m.pct }).collect());
-    events::post_data(Kind::Brightness, snap);
+    let list: Vec<MonInfo> = mons.iter().map(|m| MonInfo { name: m.name.clone(), pct: m.pct }).collect();
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = list.clone();
+    events::post_data(Kind::Brightness, DisplaySnap(list));
 }
 
 fn release(mons: &mut Vec<Mon>) {

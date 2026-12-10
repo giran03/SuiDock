@@ -146,6 +146,20 @@ pub fn hide() {
 
 static HIDE_WORKER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
 
+/// Hides any Explorer taskbar window that is currently visible, without round-tripping `ABM_SETSTATE`.
+pub fn hide_visible() {
+    if !HIDDEN.load(Ordering::SeqCst) {
+        return;
+    }
+    for t in trays() {
+        unsafe {
+            if IsWindowVisible(t).as_bool() {
+                let _ = ShowWindowAsync(t, SW_HIDE);
+            }
+        }
+    }
+}
+
 /// Explorer re-shows its bar now and then (Start, explorer restart, display change).
 pub fn reassert() {
     if !HIDDEN.load(Ordering::SeqCst) {
@@ -155,13 +169,7 @@ pub fn reassert() {
         let state = load_state();
         appbar_msg(ABM_SETSTATE, tray, (state.appbar_state | ABS_AUTOHIDE) as isize);
     }
-    for t in trays() {
-        unsafe {
-            if IsWindowVisible(t).as_bool() {
-                let _ = ShowWindow(t, SW_HIDE);
-            }
-        }
-    }
+    hide_visible();
 }
 
 /// Puts everything back. Idempotent and safe to call from crash handlers and the watchdog.
@@ -237,15 +245,15 @@ pub fn is_hidden() -> bool {
     HIDDEN.load(Ordering::SeqCst)
 }
 
-unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _event: u32, hwnd: HWND, id_object: i32, _: i32, _: u32, _: u32) {
-    if id_object != OBJID_WINDOW.0 || !HIDDEN.load(Ordering::SeqCst) {
+unsafe extern "system" fn on_show(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, _: i32, _: u32, _: u32) {
+    if !matches!(event, EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW) || id_object != OBJID_WINDOW.0 || !HIDDEN.load(Ordering::SeqCst) {
         return;
     }
     let mut buf = [0u16; 64];
     let n = GetClassNameW(hwnd, &mut buf) as usize;
     let class = String::from_utf16_lossy(&buf[..n]);
     if class == "Shell_TrayWnd" || class == "Shell_SecondaryTrayWnd" {
-        let _ = ShowWindow(hwnd, SW_HIDE);
+        let _ = ShowWindowAsync(hwnd, SW_HIDE);
     }
 }
 
@@ -256,7 +264,7 @@ fn install_show_hook() {
     let Some(tray) = primary() else { return };
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(tray, Some(&mut pid)) };
-    let hook = unsafe { SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_show), pid, 0, WINEVENT_OUTOFCONTEXT) };
+    let hook = unsafe { SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, None, Some(on_show), pid, 0, WINEVENT_OUTOFCONTEXT) };
     HOOK.store(hook.0 as isize, Ordering::SeqCst);
 }
 

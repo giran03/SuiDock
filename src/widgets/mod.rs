@@ -308,14 +308,20 @@ impl Env<'_> {
         crate::render::canvas::text_width(s, font, size, weight)
     }
 
+    /// Screen-pixel Y coordinate of the dock's inner edge (above the bar on Bottom,
+    /// below it on Top), excluding any transparent pop-out headroom.
+    pub fn dock_edge_y(&self) -> i32 {
+        let head_px = (crate::dock::shape::pop_headroom(self.cfg) * self.scale).round() as i32;
+        match self.edge {
+            Edge::Bottom => self.window.top + head_px,
+            Edge::Top => self.window.bottom - head_px,
+        }
+    }
+
     /// Anchor for a panel or menu: the widget's centre on the dock's outer edge, screen px.
     pub fn anchor(&self, r: Rect) -> (i32, i32) {
         let (x, _) = self.to_screen(Pt { x: r.cx(), y: 0.0 });
-        let y = match self.edge {
-            Edge::Bottom => self.window.top,
-            Edge::Top => self.window.bottom,
-        };
-        (x, y)
+        (x, self.dock_edge_y())
     }
 
     /// Converts a point in dock DIPs to physical screen pixels (for menus and popups).
