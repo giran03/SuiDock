@@ -6,12 +6,16 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, TimeZone, Timelike};
 
 use super::calendar::{self, CalendarCfg, CalendarPanel, DateDisplay, ImportResult};
-use super::{icon_cell, Btn, Env, Kind, MenuItem, Mods, Widget};
+use super::{icon_cell, reminders, Btn, Env, Kind, MenuItem, Mods, Widget};
 use crate::config::ClockStyle;
 use crate::render::text::{Align, Font};
 use crate::render::{Canvas, Pt, Rect};
 
 const FLIP: Duration = Duration::from_millis(260);
+/// The most the next event may add to the clock's width, DIPs.
+const NEXT_MAX: f32 = 180.0;
+const NEXT_SIZE: f32 = 11.5;
+const NEXT_GAP: f32 = 12.0;
 
 pub struct Clock {
     /// Card texts (hours, minutes) last seen by `notify`, and the ones before them.
@@ -92,6 +96,14 @@ pub fn ms_to_boundary(second: u32, subsec_ms: u32, secs: bool) -> u32 {
     ms.max(1)
 }
 
+/// The next event to name and the width it takes, when that option is on.
+fn next_part(env: &Env) -> Option<(String, f32)> {
+    let cfg = env.cfg.opt::<CalendarCfg>(Kind::Clock.id());
+    let text = reminders::next_on_clock(env.now, cfg.next_event, env.cfg.clock_24h)?;
+    let width = (env.measure(&text, Font::Text, NEXT_SIZE, 500).ceil() + NEXT_GAP).min(NEXT_MAX);
+    Some((text, width))
+}
+
 /// Estimated text width in DIPs (widgets have no measuring context in `width`).
 fn est(chars: usize, size: f32) -> f32 {
     chars as f32 * size * 0.58
@@ -103,6 +115,89 @@ impl Widget for Clock {
     }
 
     fn width(&self, env: &Env, max: f32) -> f32 {
+        let Some((_, extra)) = next_part(env) else { return self.time_width(env, max) };
+        let both = self.time_width(env, max - extra) + extra;
+        // A crowded dock keeps the clock and leaves the event out.
+        if both <= max { both } else { self.time_width(env, max) }
+    }
+
+    fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
+        let next = next_part(env).filter(|(_, extra)| self.time_width(env, r.w - extra) + extra <= r.w + 0.5);
+        let Some((text, extra)) = next else { return self.draw_time(cv, r, env) };
+        let time = Rect::new(r.x, r.y, r.w - extra, r.h);
+        self.draw_time(cv, time, env);
+        cv.text(&text, Rect::new(time.right(), r.y, extra - 4.0, r.h), NEXT_SIZE, 500, env.t.accent, Align::Leading);
+    }
+
+    fn click(&mut self, _at: Pt, _r: Rect, btn: Btn, _mods: Mods, env: &Env) -> bool {
+        match btn {
+            Btn::Left => crate::dock::panel::open(Kind::Clock, Box::new(CalendarPanel::new(env))),
+            Btn::Middle => crate::app::defer(|| crate::sys::open("ms-actioncenter:")),
+            Btn::Right => {}
+        }
+        false
+    }
+
+    fn tooltip(&self, _at: Pt, _r: Rect, env: &Env) -> Option<String> {
+        let mut tip = date_full(&env.now);
+        for line in [next_part(env).map(|n| n.0), self.import_note.clone()].into_iter().flatten() {
+            tip.push('\n');
+            tip.push_str(&line);
+        }
+        Some(tip)
+    }
+
+    fn menu(&self, _env: &Env) -> Vec<MenuItem> {
+        vec![MenuItem::new(0, "Notification center", false), MenuItem::new(2, "Import calendar file\u{2026}", false)]
+    }
+
+    fn menu_pick(&mut self, id: u32, _env: &Env) -> bool {
+        match id {
+            0 => crate::app::defer(|| crate::sys::open("ms-actioncenter:")),
+            2 => crate::app::defer(calendar::pick_and_import),
+            _ => {}
+        }
+        false
+    }
+
+    fn notify(&mut self, n: &super::Note, env: &Env) -> bool {
+        use super::Note;
+        if let Note::Event(crate::events::Event::Data { kind: Kind::Clock, data }) = n {
+            if let Some(r) = data.downcast_ref::<ImportResult>() {
+                self.import_note = Some(calendar::import_note(r));
+                return true;
+            }
+            return data.is::<calendar::Changed>();
+        }
+        if !matches!(n, Note::Tick | Note::Setting | Note::Display | Note::Power) {
+            return false;
+        }
+        let cur = card_parts(&env.now, env.cfg.clock_24h);
+        if cur != self.shown {
+            if env.cfg.clock_style == ClockStyle::Flip && !self.shown.0.is_empty() && matches!(n, Note::Tick) {
+                self.prev = std::mem::replace(&mut self.shown, cur);
+                self.flip_start = Some(Instant::now());
+            } else {
+                self.shown = cur;
+                self.flip_start = None;
+            }
+        }
+        true
+    }
+
+    fn tick_ms(&self, env: &Env) -> Option<u32> {
+        let secs = shows_seconds(env.cfg.clock_style, env.cfg.clock_seconds);
+        Some(ms_to_boundary(env.now.second(), env.now.timestamp_subsec_millis(), secs))
+    }
+
+    fn animating(&self) -> bool {
+        self.flip_progress().is_some()
+    }
+}
+
+impl Clock {
+    /// The width of the clock itself, without the next event.
+    fn time_width(&self, env: &Env, max: f32) -> f32 {
         let secs = shows_seconds(env.cfg.clock_style, env.cfg.clock_seconds);
         let tchars = match (env.cfg.clock_24h, secs) {
             (true, false) => 5,
@@ -141,7 +236,7 @@ impl Widget for Clock {
         }
     }
 
-    fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
+    fn draw_time(&self, cv: &mut Canvas, r: Rect, env: &Env) {
         let t = env.t;
         let now = env.now;
         let secs = shows_seconds(env.cfg.clock_style, env.cfg.clock_seconds);
@@ -229,70 +324,6 @@ impl Widget for Clock {
         }
     }
 
-    fn click(&mut self, _at: Pt, _r: Rect, btn: Btn, _mods: Mods, env: &Env) -> bool {
-        match btn {
-            Btn::Left => crate::dock::panel::open(Kind::Clock, Box::new(CalendarPanel::new(env))),
-            Btn::Middle => crate::app::defer(|| crate::sys::open("ms-actioncenter:")),
-            Btn::Right => {}
-        }
-        false
-    }
-
-    fn tooltip(&self, _at: Pt, _r: Rect, env: &Env) -> Option<String> {
-        Some(match &self.import_note {
-            Some(n) => format!("{}\n{n}", date_full(&env.now)),
-            None => date_full(&env.now),
-        })
-    }
-
-    fn menu(&self, _env: &Env) -> Vec<MenuItem> {
-        vec![MenuItem::new(0, "Notification center", false), MenuItem::new(2, "Import calendar file\u{2026}", false)]
-    }
-
-    fn menu_pick(&mut self, id: u32, _env: &Env) -> bool {
-        match id {
-            0 => crate::app::defer(|| crate::sys::open("ms-actioncenter:")),
-            2 => crate::app::defer(calendar::pick_and_import),
-            _ => {}
-        }
-        false
-    }
-
-    fn notify(&mut self, n: &super::Note, env: &Env) -> bool {
-        use super::Note;
-        if let Note::Event(crate::events::Event::Data { kind: Kind::Clock, data }) = n {
-            if let Some(r) = data.downcast_ref::<ImportResult>() {
-                self.import_note = Some(calendar::import_note(r));
-                return true;
-            }
-        }
-        if !matches!(n, Note::Tick | Note::Setting | Note::Display | Note::Power) {
-            return false;
-        }
-        let cur = card_parts(&env.now, env.cfg.clock_24h);
-        if cur != self.shown {
-            if env.cfg.clock_style == ClockStyle::Flip && !self.shown.0.is_empty() && matches!(n, Note::Tick) {
-                self.prev = std::mem::replace(&mut self.shown, cur);
-                self.flip_start = Some(Instant::now());
-            } else {
-                self.shown = cur;
-                self.flip_start = None;
-            }
-        }
-        true
-    }
-
-    fn tick_ms(&self, env: &Env) -> Option<u32> {
-        let secs = shows_seconds(env.cfg.clock_style, env.cfg.clock_seconds);
-        Some(ms_to_boundary(env.now.second(), env.now.timestamp_subsec_millis(), secs))
-    }
-
-    fn animating(&self) -> bool {
-        self.flip_progress().is_some()
-    }
-}
-
-impl Clock {
     fn draw_flip(&self, cv: &mut Canvas, r: Rect, env: &Env) {
         let t = env.t;
         let new = card_parts(&env.now, env.cfg.clock_24h);

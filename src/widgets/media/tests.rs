@@ -173,6 +173,22 @@ fn wider_art_and_a_visualizer_leave_the_words_their_room() {
 }
 
 #[test]
+fn art_alone_has_the_same_gap_on_both_sides() {
+    let t = crate::theme::DARK;
+    let none = Fields { title: false, artist: false, ..Default::default() };
+    for visualizer in [Visualizer::Off, Visualizer::Bars] {
+        let opts = Opts { fields: none, show_controls: false, visualizer, ..Default::default() };
+        let cfg = config(&opts);
+        let env = env(&t, &cfg);
+        let w = playing(song());
+        let r = Rect::new(10.0, 0.0, w.width(&env, 600.0), env.bar);
+        let parts = w.parts(r, &env, &opts, 1);
+        let last = parts.beside.unwrap_or(parts.art);
+        assert!((parts.art.x - r.x - (r.right() - last.right())).abs() < 0.5, "{visualizer:?}");
+    }
+}
+
+#[test]
 fn a_new_track_marks_a_change_and_drops_the_old_cover() {
     let t = crate::theme::DARK;
     let cfg = config(&Opts::default());

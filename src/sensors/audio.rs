@@ -129,6 +129,10 @@ pub enum MicMsg {
     State { muted: bool },
     DeviceChanged,
     InUse(bool),
+    /// The active microphones, for the popup.
+    Inputs(Vec<OutDevice>),
+    /// Switching the default microphone failed.
+    SwitchFailed,
 }
 
 #[implement(IAudioEndpointVolumeCallback)]
@@ -303,7 +307,7 @@ fn open_meter(wanted: &str) -> Option<IAudioMeterInformation> {
     }
 }
 
-fn device_props(dev: &IMMDevice) -> (String, u32) {
+pub(crate) fn device_props(dev: &IMMDevice) -> (String, u32) {
     let mut name = String::new();
     let mut form = FORM_UNKNOWN;
     unsafe {
@@ -351,15 +355,19 @@ pub fn output_icon(form_factor: u32) -> &'static str {
 }
 
 pub(crate) fn list_outputs() -> Vec<OutDevice> {
+    list_devices(eRender)
+}
+
+fn list_devices(flow: EDataFlow) -> Vec<OutDevice> {
     let mut out = Vec::new();
     unsafe {
         let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return out };
         let default_id = en
-            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .GetDefaultAudioEndpoint(flow, eConsole)
             .ok()
             .and_then(|d| d.GetId().ok())
             .and_then(|p| p.to_string().ok());
-        let Ok(coll) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return out };
+        let Ok(coll) = en.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else { return out };
         for i in 0..coll.GetCount().unwrap_or(0) {
             let Ok(dev) = coll.Item(i) else { continue };
             let Some(id) = dev.GetId().ok().and_then(|p| p.to_string().ok()) else { continue };
@@ -394,6 +402,25 @@ pub fn set_default_output(id: String) {
             events::post_data(Kind::AudioOutput, OutMsg::Failed);
         }
         events::post_data(Kind::AudioOutput, OutMsg::List(list_outputs()));
+    });
+}
+
+/// Like `request_outputs`, for microphones; the result arrives as `MicMsg::Inputs`.
+pub fn request_inputs() {
+    std::thread::spawn(|| {
+        mta();
+        events::post_data(Kind::Microphone, MicMsg::Inputs(list_devices(eCapture)));
+    });
+}
+
+/// Like `set_default_output`, for the microphone.
+pub fn set_default_input(id: String) {
+    std::thread::spawn(move || {
+        mta();
+        if policy_set_default(&id).is_err() {
+            events::post_data(Kind::Microphone, MicMsg::SwitchFailed);
+        }
+        events::post_data(Kind::Microphone, MicMsg::Inputs(list_devices(eCapture)));
     });
 }
 

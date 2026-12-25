@@ -10,6 +10,8 @@ use crate::events::Event;
 use crate::render::text::{Align, Font};
 use crate::render::{Canvas, Pt, Rect};
 use crate::sensors::audio::{self, Audio, CaptureMeter, MicMsg, OutDevice, OutMsg};
+use crate::sensors::mixer::Flow;
+use crate::widgets::mixer::{self, MixerPanel};
 use crate::widgets::{icon_cell, ui, Btn, Env, Kind, MenuItem, Mods, Note, Widget};
 
 const PANEL_W: f32 = 340.0;
@@ -67,10 +69,10 @@ impl Widget for AudioOutput {
         let ic = audio::output_icon(self.form_factor());
         if let Some(lbl) = self.label() {
             let cell = icon_cell(env);
-            cv.icon(ic, r.x + cell / 2.0, r.cy(), env.icon, env.t.text, false);
+            cv.icon(ic, r.x + cell / 2.0, r.cy(), env.icon, env.t.icon(), false);
             cv.text(lbl, Rect::new(r.x + cell, r.y, (r.w - cell - 6.0).max(0.0), r.h), 12.0, 500, env.t.text, Align::Leading);
         } else {
-            icon(cv, r, env, ic, env.t.text, false);
+            icon(cv, r, env, ic, env.t.icon(), false);
         }
     }
 
@@ -144,6 +146,35 @@ impl Widget for AudioOutput {
     }
 }
 
+/// The rows of a device list with the default one ticked: the output switcher's, and the
+/// mixer popups'. `rect` places row `i`; `icon` picks its glyph.
+pub(crate) fn device_rows(
+    cv: &Canvas,
+    list: &[OutDevice],
+    rect: impl Fn(usize) -> Rect,
+    icon: impl Fn(&OutDevice) -> &'static str,
+    hover: Option<usize>,
+    env: &Env,
+) {
+    for (i, d) in list.iter().enumerate() {
+        let rr = rect(i);
+        let row = Rect { w: rr.w - 28.0, ..rr };
+        ui::row(cv, row, Some(icon(d)), &d.name, None, hover == Some(i), env);
+        if d.is_default {
+            cv.icon("check", rr.right() - 16.0, rr.cy(), 18.0, env.t.accent, false);
+        }
+    }
+}
+
+/// Ticks row `i` straight away and gives back its id, for the switch to be asked for.
+pub(crate) fn pick_device(list: &mut [OutDevice], i: usize) -> Option<String> {
+    let id = list.get(i)?.id.clone();
+    for (j, d) in list.iter_mut().enumerate() {
+        d.is_default = j == i;
+    }
+    Some(id)
+}
+
 struct OutputPanel {
     devices: Devices,
     hover: Option<usize>,
@@ -170,14 +201,7 @@ impl Panel for OutputPanel {
         if list.is_empty() {
             ui::caption(cv, Self::row_rect(r, 0).inset(10.0, 0.0), "No output devices", env);
         }
-        for (i, d) in list.iter().enumerate() {
-            let rr = Self::row_rect(r, i);
-            let row = Rect { w: rr.w - 28.0, ..rr };
-            ui::row(cv, row, Some(audio::output_icon(d.form_factor)), &d.name, None, self.hover == Some(i), env);
-            if d.is_default {
-                cv.icon("check", rr.right() - 16.0, rr.cy(), 18.0, env.t.accent, false);
-            }
-        }
+        device_rows(cv, &list, |i| Self::row_rect(r, i), |d| audio::output_icon(d.form_factor), self.hover, env);
     }
 
     fn click(&mut self, at: Pt, r: Rect, btn: Btn, _mods: Mods, _env: &Env) -> Reply {
@@ -185,11 +209,7 @@ impl Panel for OutputPanel {
             return Reply::None;
         }
         let Some(i) = self.hit(r, at) else { return Reply::None };
-        let mut list = self.devices.borrow_mut();
-        let id = list[i].id.clone();
-        for (j, d) in list.iter_mut().enumerate() {
-            d.is_default = j == i;
-        }
+        let Some(id) = pick_device(&mut self.devices.borrow_mut(), i) else { return Reply::None };
         audio::set_default_output(id);
         Reply::Redraw
     }
@@ -202,17 +222,41 @@ impl Panel for OutputPanel {
     }
 }
 
+/// What a left click on the microphone does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MicClick {
+    #[default]
+    Mute,
+    /// Opens the popup with the level, the meter and the microphones.
+    Controls,
+}
+
+impl MicClick {
+    pub const ALL: [MicClick; 2] = [MicClick::Mute, MicClick::Controls];
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|c| *c == self).unwrap_or(0)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct MicOpts {
     pub level_ring: bool,
     pub muted_pill: bool,
+    pub click: MicClick,
 }
 
 impl Default for MicOpts {
     fn default() -> Self {
-        Self { level_ring: true, muted_pill: true }
+        Self { level_ring: true, muted_pill: true, click: MicClick::Mute }
     }
+}
+
+/// Whether a click with `btn` mutes. A middle-click does once the left one opens the popup.
+fn mutes(btn: Btn, click: MicClick) -> bool {
+    matches!((btn, click), (Btn::Left, MicClick::Mute) | (Btn::Middle, MicClick::Controls))
 }
 
 pub struct Microphone {
@@ -233,6 +277,11 @@ impl Microphone {
         if let Some((_, m)) = self.audio.as_ref().and_then(|a| a.state()) {
             self.muted = m;
         }
+    }
+
+    fn open_panel(&self) {
+        let step = crate::widgets::volume::Opts::default().wheel_step;
+        panel::open(Kind::Microphone, Box::new(MixerPanel::open(Flow::Input, step, self.in_use)));
     }
 }
 
@@ -266,7 +315,7 @@ impl Widget for Microphone {
             cv.stroke_circle(r.cx(), r.cy(), rad, t.surface3, 2.0);
             cv.arc(r.cx(), r.cy(), rad, 0.0, self.level.clamp(0.0, 1.0), t.accent, 2.0);
         }
-        let color = if !present { t.text3 } else if self.muted { t.danger } else { t.text };
+        let color = if !present { t.icon_off() } else if self.muted { t.danger } else { t.icon() };
         icon(cv, r, env, if self.muted { "mic_off" } else { "mic" }, color, false);
         if self.in_use {
             cv.fill_circle(r.cx() + env.icon / 2.0 - 1.0, r.cy() - env.icon / 2.0 + 3.0, 3.0, t.accent);
@@ -274,7 +323,11 @@ impl Widget for Microphone {
     }
 
     fn click(&mut self, _at: Pt, _r: Rect, btn: Btn, _mods: Mods, _env: &Env) -> bool {
-        if btn != Btn::Left {
+        if btn == Btn::Left && self.opts.click == MicClick::Controls {
+            self.open_panel();
+            return false;
+        }
+        if !mutes(btn, self.opts.click) {
             return false;
         }
         let Some(a) = &self.audio else { return false };
@@ -346,6 +399,7 @@ impl Widget for Microphone {
                 self.sync();
                 true
             }
+            Some(MicMsg::Inputs(_) | MicMsg::SwitchFailed) => false,
             Some(MicMsg::InUse(b)) => {
                 let changed = self.in_use != *b;
                 self.in_use = *b;
@@ -360,13 +414,37 @@ impl Widget for Microphone {
     }
 
     fn menu(&self, _env: &Env) -> Vec<MenuItem> {
-        vec![MenuItem::new(0, "Open sound settings", false)]
+        vec![MenuItem::new(1, "Microphone controls", false), MenuItem::new(0, "Open sound settings", false)]
     }
 
     fn menu_pick(&mut self, id: u32, _env: &Env) -> bool {
-        if id == 0 {
-            open_settings("ms-settings:sound");
+        match id {
+            0 => open_settings(mixer::SETTINGS),
+            1 => self.open_panel(),
+            _ => {}
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_click_still_mutes_unless_told_to_open_the_controls() {
+        let o: MicOpts = serde_json::from_str(r#"{"level_ring":false}"#).unwrap();
+        assert!(!o.level_ring && o.muted_pill && o.click == MicClick::Mute);
+        assert!(mutes(Btn::Left, o.click) && !mutes(Btn::Middle, o.click) && !mutes(Btn::Right, o.click));
+        assert!(!mutes(Btn::Left, MicClick::Controls) && mutes(Btn::Middle, MicClick::Controls));
+    }
+
+    #[test]
+    fn picking_a_device_moves_the_tick() {
+        let dev = |id: &str, is_default| OutDevice { id: id.into(), name: id.into(), form_factor: 1, is_default };
+        let mut list = vec![dev("a", true), dev("b", false)];
+        assert_eq!(pick_device(&mut list, 1).as_deref(), Some("b"));
+        assert_eq!((list[0].is_default, list[1].is_default), (false, true));
+        assert_eq!(pick_device(&mut list, 2), None);
     }
 }

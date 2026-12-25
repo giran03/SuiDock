@@ -3,7 +3,7 @@
 //! Bar: per connected provider its app's icon (or letters) and up to two windows (its shortest and longest),
 //! drawn in the chosen style, with less detail as room runs out; the `speed` icon alone when nothing is
 //! connected. Panel: every window with its reset countdown, a style picker, and Connect /
-//! Disconnect / Refresh. The numbers come from `crate::limits`, and nothing is read until a provider is
+//! Disconnect / Refresh, and signing in to Claude. The numbers come from `crate::limits`, and nothing is read until a provider is
 //! connected.
 
 
@@ -16,10 +16,12 @@ use super::{icon_cell, Btn, Env, Kind, MenuItem, Mods, Note, Widget};
 use crate::config::Config;
 use crate::dock::panel::{self, Panel, Reply};
 use crate::events::Event;
+use crate::limits::login::{self, Stage};
 use crate::limits::{self, Failure, Level, Opts, Pools, Provider, Snapshot, Urgency, View, Window};
 use crate::render::text::{Align, Font};
 use crate::render::{Canvas, Pt, Rect};
 use crate::theme::Tokens;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_RETURN};
 
 /// Shown for a number SuiDock does not have.
 const UNKNOWN: &str = "\u{2013}";
@@ -94,7 +96,11 @@ fn countdown(secs: i64) -> String {
 fn reset_text(w: &Window, now: i64) -> String {
     match w.resets_at {
         Some(_) if w.expired(now) => "has reset, not read since".into(),
-        Some(t) => format!("resets in {}", countdown(t - now)),
+        Some(t) => {
+            // Only said when use at this pace would not last.
+            let out = w.runs_out(now).map(|at| format!("out {} at this pace \u{b7} ", limits::when(at, now))).unwrap_or_default();
+            format!("{out}resets in {}", countdown(t - now))
+        }
         None => String::new(),
     }
 }
@@ -271,9 +277,7 @@ fn mark_icon(opts: Opts, p: Provider) -> Option<icons::Icon> {
 /// (`env.icon` against the dock's base icon size) from *Customize → Style*.
 fn icon_size(env: &Env) -> f32 {
     let base = (env.bar * 0.46).clamp(14.0, 24.0);
-    let dock = env.cfg.icon_size();
-    let scale = if dock > 0.0 { (env.icon / dock).clamp(0.6, 1.6) } else { 1.0 };
-    (base * scale).round()
+    (base * super::icon_zoom(env)).round()
 }
 
 fn want_icons(opts: Opts, of: impl Iterator<Item = Provider>) {
@@ -287,8 +291,15 @@ fn boxed(opts: Opts) -> bool {
     opts.style.is_dial() || opts.upright()
 }
 
+/// Drawn ahead of the text on the dock: merged strips share one shape there too.
+fn ahead(opts: Opts) -> bool {
+    boxed(opts) || opts.merged
+}
+
 fn graphic_width(env: &Env, opts: Opts) -> f32 {
-    if opts.upright() {
+    if opts.merged && opts.upright() {
+        opts.style.column_width() * 2.0 + 1.0
+    } else if opts.upright() {
         opts.style.column_width()
     } else {
         dial_size(env, opts.style)
@@ -296,6 +307,9 @@ fn graphic_width(env: &Env, opts: Opts) -> f32 {
 }
 
 fn graphic_height(env: &Env, opts: Opts) -> f32 {
+    if opts.merged && !opts.upright() && !opts.style.is_dial() {
+        return (opts.style.strip_height() * 1.5).round();
+    }
     // The textured columns need more room than a plain bar to read.
     if opts.upright() && opts.style != Style::Bars {
         (env.bar * 0.72).clamp(20.0, 36.0)
@@ -304,13 +318,19 @@ fn graphic_height(env: &Env, opts: Opts) -> f32 {
     }
 }
 
-/// Rings nest in one dial; the other dial styles take one per window.
-fn dials(style: Style, c: &Cell) -> usize {
-    if style == Style::Rings {
+/// Rings nest in one dial and merged windows share a shape; otherwise one per window.
+fn dials(opts: Opts, c: &Cell) -> usize {
+    if opts.style == Style::Rings || (opts.merged && c.meters.len() == 2) {
         1
     } else {
         c.meters.len()
     }
+}
+
+/// Whether the meter's window is named on the dock.
+fn names(opts: Opts, m: &Meter) -> bool {
+    // A pool's tag may lead the name, so the window is told by how it ends.
+    if m.label.ends_with("Week") { !opts.no_week_label } else { !opts.no_short_label }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -324,13 +344,24 @@ struct Columns {
 impl Columns {
     fn of(env: &Env, c: &Cell, detail: Detail) -> Columns {
         let width = |s: &str, size, weight| env.measure(s, Font::Text, size, weight).ceil();
-        let label = c.meters.iter().map(|m| width(&m.label, METER_SIZE, 500)).fold(0.0, f32::max);
-        let full = width("100%", METER_SIZE, 600);
         let opts = Opts::of(env.cfg);
+        let label = c.meters.iter().filter(|m| names(opts, m)).map(|m| width(&m.label, METER_SIZE, 500)).fold(0.0, f32::max);
+        let full = if opts.no_percent { 0.0 } else { width("100%", METER_SIZE, 600) };
         let style = opts.style;
-        let (label, bar, pct) = if boxed(opts) {
-            let n = dials(style, c) as f32;
-            let graphic = n * graphic_width(env, opts) + (n - 1.0) * BETWEEN_DIALS;
+        let (label, bar, pct) = if ahead(opts) {
+            let n = dials(opts, c) as f32;
+            // A merged strip lies as long as a bar in a text row would.
+            let each = if opts.merged && !opts.upright() && !style.is_dial() {
+                let base = match detail {
+                    Detail::Full => 34.0,
+                    Detail::Named => 26.0,
+                    Detail::Bars | Detail::Icon => 20.0,
+                };
+                (base * style.strip_stretch()).round()
+            } else {
+                graphic_width(env, opts)
+            };
+            let graphic = n * each + (n - 1.0) * BETWEEN_DIALS;
             match detail {
                 Detail::Full => (label, graphic, full),
                 Detail::Named => (0.0, graphic, full),
@@ -395,8 +426,8 @@ fn cell_rects(env: &Env, cells: &[Cell], r: Rect) -> (Detail, Vec<Rect>) {
 }
 
 /// The color of a percentage in text: the plain one until it is worth a warning.
-fn number_color(pct: Option<u8>, t: &Tokens) -> crate::theme::C {
-    pct.filter(|&p| limits::level(f32::from(p)) != Level::Ok).map_or(t.text, |p| styles::color(p, t))
+fn number_color(pct: Option<u8>, plain: crate::theme::C, t: &Tokens) -> crate::theme::C {
+    pct.filter(|&p| limits::level(f32::from(p)) != Level::Ok).map_or(plain, |p| styles::color(p, t))
 }
 
 /// Resolves effective tokens, replacing `accent` with the playing song's cover color when
@@ -421,8 +452,8 @@ fn draw_cells(cv: &mut Canvas, r: Rect, env: &Env, cells: &[Cell]) {
     let t = &tok;
     let (detail, rects) = cell_rects(env, cells, r);
     if detail == Detail::Icon {
-        let worst = cells.iter().filter(|c| !c.dim).flat_map(|c| &c.meters).filter_map(|m| m.pct).max();
-        cv.icon("speed", r.cx(), r.cy(), env.icon, number_color(worst, t), false);
+        let worst = cells.iter().filter(|c| !c.dim).flat_map(|c| &c.meters).filter_map(|m| m.used).max();
+        cv.icon("speed", r.cx(), r.cy(), env.icon, number_color(worst, t.icon(), t), false);
         return;
     }
     let (style, time) = (opts.style, frame_time(opts));
@@ -436,19 +467,28 @@ fn draw_cells(cv: &mut Canvas, r: Rect, env: &Env, cells: &[Cell]) {
             None => cv.text(mark(c.provider), Rect::new(area.x, area.y, cols.mark + 1.0, area.h), MARK_SIZE, 700, t.text, Align::Leading),
         }
         let mut left = area.x + cols.mark + GAP;
-        if boxed(opts) {
-            let (w, h) = (graphic_width(env, opts), graphic_height(env, opts));
+        if ahead(opts) {
+            let n = dials(opts, c) as f32;
+            let w = (cols.bar - (n - 1.0) * BETWEEN_DIALS) / n;
+            let h = graphic_height(env, opts);
             let square = |i: usize| Rect::new(left + i as f32 * (w + BETWEEN_DIALS), area.cy() - h / 2.0, w, h);
-            if opts.upright() {
+            if opts.merged && c.meters.len() == 2 {
+                let values = [c.meters[0].pct, c.meters[1].pct];
+                styles::merged(cv, square(0), style, opts.upright(), values, opts.remaining, time, t);
+            } else if opts.upright() {
                 for (i, m) in c.meters.iter().enumerate() {
-                    styles::column(cv, square(i), style, m.pct, time, t);
+                    styles::column(cv, square(i), style, m.pct, opts.remaining, time, t);
+                }
+            } else if !style.is_dial() {
+                for (i, m) in c.meters.iter().enumerate() {
+                    styles::strip(cv, square(i), style, m.pct, opts.remaining, time, t);
                 }
             } else if style == Style::Rings {
                 let values: Vec<Option<u8>> = c.meters.iter().map(|m| m.pct).collect();
-                styles::rings(cv, square(0), &values, t);
+                styles::rings(cv, square(0), &values, opts.remaining, t);
             } else {
                 for (i, m) in c.meters.iter().enumerate() {
-                    styles::dial(cv, square(i), style, m.pct, time, t);
+                    styles::dial(cv, square(i), style, m.pct, opts.remaining, time, t);
                 }
             }
             left += cols.bar + GAP;
@@ -458,16 +498,17 @@ fn draw_cells(cv: &mut Canvas, r: Rect, env: &Env, cells: &[Cell]) {
             let row = Rect::new(left, top + i as f32 * METER_ROW, 0.0, METER_ROW);
             let mut x = left;
             if cols.label > 0.0 {
-                cv.text(&m.label, Rect::new(x, row.y, cols.label + 1.0, row.h), METER_SIZE, 500, t.text2, Align::Leading);
+                let name = if names(opts, m) { m.label.as_str() } else { "" };
+                cv.text(name, Rect::new(x, row.y, cols.label + 1.0, row.h), METER_SIZE, 500, t.text2, Align::Leading);
                 x += cols.label + GAP;
             }
-            if !boxed(opts) {
+            if !ahead(opts) {
                 let h = style.strip_height();
-                styles::strip(cv, Rect::new(x, row.cy() - h / 2.0, cols.bar, h), style, m.pct, time, t);
+                styles::strip(cv, Rect::new(x, row.cy() - h / 2.0, cols.bar, h), style, m.pct, opts.remaining, time, t);
                 x += cols.bar + GAP;
             }
             if cols.pct > 0.0 {
-                cv.text(&percent_text(m.pct), Rect::new(x, row.y, cols.pct + 1.0, row.h), METER_SIZE, 600, number_color(m.used, t), Align::Trailing);
+                cv.text(&percent_text(m.pct), Rect::new(x, row.y, cols.pct + 1.0, row.h), METER_SIZE, 600, number_color(m.used, t.text, t), Align::Trailing);
             }
         }
         if c.dim {
@@ -563,6 +604,10 @@ const MENU_REFRESH: u32 = 1;
 const MENU_ANIMATE: u32 = 2;
 const MENU_VERTICAL: u32 = 3;
 const MENU_ICONS: u32 = 4;
+const MENU_MERGED: u32 = 5;
+const MENU_SHORT_LABEL: u32 = 6;
+const MENU_WEEK_LABEL: u32 = 7;
+const MENU_PERCENT: u32 = 8;
 const MENU_STYLES: u32 = 10;
 const MENU_POOLS: u32 = 30;
 
@@ -675,6 +720,10 @@ impl Widget for AiLimits {
         if opts.style.can_stand() {
             items.push(MenuItem::new(MENU_VERTICAL, "Vertical", opts.vertical));
         }
+        items.push(MenuItem::new(MENU_MERGED, "Merged", opts.merged));
+        items.push(MenuItem::new(MENU_SHORT_LABEL, "5h label", !opts.no_short_label));
+        items.push(MenuItem::new(MENU_WEEK_LABEL, "Week label", !opts.no_week_label));
+        items.push(MenuItem::new(MENU_PERCENT, "Percentages", !opts.no_percent));
         items.push(MenuItem::new(MENU_ICONS, "App icons", !opts.letters));
         items.push(MenuItem::new(MENU_ANIMATE, "Animate", !opts.still));
         if opts.antigravity {
@@ -696,6 +745,13 @@ impl Widget for AiLimits {
             MENU_REFRESH => poll(Opts::of(env.cfg), Urgency::Refresh),
             MENU_ANIMATE => crate::app::defer(limits::toggle_motion),
             MENU_ICONS => crate::app::defer(limits::toggle_icons),
+            MENU_SHORT_LABEL => crate::app::defer(limits::toggle_short_label),
+            MENU_WEEK_LABEL => crate::app::defer(limits::toggle_week_label),
+            MENU_PERCENT => crate::app::defer(limits::toggle_percent),
+            MENU_MERGED => {
+                let merged = !Opts::of(env.cfg).merged;
+                crate::app::defer(move || limits::set_merged(merged));
+            }
             MENU_VERTICAL => {
                 let vertical = !Opts::of(env.cfg).vertical;
                 crate::app::defer(move || limits::set_vertical(vertical));
@@ -722,6 +778,10 @@ const LINE: f32 = 16.0;
 const SECTION_HEAD: f32 = 28.0;
 const METER_BLOCK: f32 = 32.0;
 const BUTTON_H: f32 = 26.0;
+const FIELD_H: f32 = 32.0;
+const ICON_BTN: f32 = 26.0;
+/// A provider's two icon buttons in their track.
+const GROUP_W: f32 = 2.0 * ICON_BTN + 2.0;
 const PANEL_DIAL: f32 = 26.0;
 const PANEL_ICON: f32 = 18.0;
 const TILE_H: f32 = 60.0;
@@ -745,11 +805,16 @@ enum Action {
     /// App icons or letters.
     Icons,
     /// Show remaining quota instead of used percentage.
-    Remaining,
+    Remaining(bool),
     /// Connecting every installed tool by itself.
     Auto(bool),
     /// Leaves a connected provider off the dock (true) or puts it back.
     Hide(Provider, bool),
+    /// Signing in to Claude: start, hand over the pasted code, reopen the page, give up.
+    SignIn,
+    SendCode,
+    OpenPage,
+    CancelSignIn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -769,10 +834,20 @@ enum El {
     /// One already wrapped line.
     Text(String, Tone),
     Group(String),
-    Window { label: String, pct: Option<u8>, used: Option<u8>, reset: String, dim: bool },
+    Window { label: String, pct: Option<u8>, used: Option<u8>, reset: Vec<String>, dim: bool },
     Tile { style: Style, selected: bool },
     /// The button that hides a provider from the dock.
     Eye { provider: Provider, hidden: bool },
+    /// The button that disconnects a provider.
+    Unlink(Provider),
+    /// The background that groups icon buttons.
+    Track,
+    /// One choice out of a few: label, what picking it does, and whether it is the one.
+    Choice(Vec<(&'static str, Action, bool)>),
+    /// The switch for connecting by itself, after its label.
+    Switch { label: &'static str, on: bool, action: Action },
+    /// Where the sign-in code is pasted.
+    Field,
     Divider,
 }
 
@@ -811,12 +886,26 @@ fn wrap(text: &str, width: f32, measure: &dyn Fn(&str) -> f32) -> Vec<String> {
     lines
 }
 
-fn connect_note(p: Provider) -> &'static str {
-    match p {
-        Provider::Claude | Provider::Codex => "SuiDock asks the CLI you're signed in to; it never reads your sign-in token.",
-        Provider::Antigravity => "SuiDock asks Antigravity CLI; the desktop app doesn't need to be running.",
+/// A reset note as the lines it takes beside its label: whole if it fits, else a line for
+/// each of its parts, wrapped further where a part is still too long.
+fn reset_lines(text: &str, width: f32, measure: &dyn Fn(&str) -> f32) -> Vec<String> {
+    if measure(text) <= width {
+        return vec![text.to_string()];
+    }
+    text.split(" \u{b7} ").flat_map(|part| wrap(part, width, measure)).collect()
+}
+
+/// Room left of a window's row for its dial or upright strip.
+fn window_indent(opts: Opts) -> f32 {
+    match () {
+        () if opts.upright() => opts.style.column_width() + 11.0,
+        () if opts.style.is_dial() => PANEL_DIAL + 9.0,
+        () => 0.0,
     }
 }
+
+/// Said once while something is left to connect.
+const CONNECT_NOTE: &str = "Each tool's own CLI reports its limits; SuiDock never reads your sign-in.";
 
 fn failure_text(p: Provider, f: &Failure) -> (String, Tone) {
     let command = match p {
@@ -844,6 +933,12 @@ struct Section {
     /// Show remaining quota instead of used percentage.
     remaining: bool,
     view: View,
+    /// Claude's sign-in; idle for the other providers.
+    login: Stage,
+    /// What was last sent is not a whole sign-in code.
+    bad_code: bool,
+    /// Room left of each window's row for its meter.
+    indent: f32,
 }
 
 fn layout(sections: &[Section], now: i64, measure: &dyn Fn(&str, f32, u32) -> f32) -> Layout {
@@ -862,8 +957,6 @@ fn layout(sections: &[Section], now: i64, measure: &dyn Fn(&str, f32, u32) -> f3
 
 fn section(l: &mut Layout, s: &Section, inner: f32, now: i64, measure: &dyn Fn(&str, f32, u32) -> f32) {
     let p = s.provider;
-    let (label, action) = if s.connected { ("Disconnect", Action::Disconnect(p)) } else { ("Connect", Action::Connect(p)) };
-    let bw = measure(label, ui::BODY, 500).ceil() + 26.0;
     let y = l.height;
     let nw = measure(p.name(), ui::BODY, 600).ceil() + 2.0;
     let lead = if s.icon { PANEL_ICON + 7.0 } else { 0.0 };
@@ -871,17 +964,30 @@ fn section(l: &mut Layout, s: &Section, inner: f32, now: i64, measure: &dyn Fn(&
         l.items.push((Rect::new(0.0, y + (SECTION_HEAD - PANEL_ICON) / 2.0, PANEL_ICON, PANEL_ICON), El::Mark(p)));
     }
     l.items.push((Rect::new(lead, y, nw, SECTION_HEAD), El::Name(p)));
-    let plan = s.view.snapshot.as_ref().and_then(|v| v.plan.clone()).filter(|v| s.connected && !v.is_empty());
-    if let Some(plan) = plan {
-        let eye = BUTTON_H + 6.0;
-        l.items.push((Rect::new(lead + nw + 6.0, y, (inner - bw - eye - lead - nw - 14.0).max(0.0), SECTION_HEAD), El::Plan(plan)));
-    }
-    l.items.push((Rect::new(inner - bw, y + (SECTION_HEAD - BUTTON_H) / 2.0, bw, BUTTON_H), El::Button { label, action, primary: !s.connected }));
-    if s.connected {
-        let eye = Rect::new(inner - bw - 6.0 - BUTTON_H, y + (SECTION_HEAD - BUTTON_H) / 2.0, BUTTON_H, BUTTON_H);
-        l.items.push((eye, El::Eye { provider: p, hidden: s.hidden }));
-    }
+    let actions = if s.connected {
+        let track = Rect::new(inner - GROUP_W, y, GROUP_W, SECTION_HEAD);
+        let button = |i: f32| Rect::new(track.x + 1.0 + i * ICON_BTN, y + (SECTION_HEAD - ICON_BTN) / 2.0, ICON_BTN, ICON_BTN);
+        l.items.push((track, El::Track));
+        l.items.push((button(0.0), El::Eye { provider: p, hidden: s.hidden }));
+        l.items.push((button(1.0), El::Unlink(p)));
+        GROUP_W
+    } else {
+        let w = measure("Connect", ui::BODY, 500).ceil() + 26.0;
+        let at = Rect::new(inner - w, y + (SECTION_HEAD - BUTTON_H) / 2.0, w, BUTTON_H);
+        l.items.push((at, El::Button { label: "Connect", action: Action::Connect(p), primary: true }));
+        w
+    };
     l.height += SECTION_HEAD;
+    // Beside the name: the plan and how fresh the numbers are; under it when too long.
+    if let Some(about) = about(s, now) {
+        let x = lead + nw + 6.0;
+        let room = (inner - actions - 6.0 - x).max(0.0);
+        if measure(&about, ui::SMALL, 500) <= room {
+            l.items.push((Rect::new(x, y, room, SECTION_HEAD), El::Plan(about)));
+        } else {
+            l.push(lead, inner - lead, LINE, El::Plan(about));
+        }
+    }
 
     let text = |l: &mut Layout, text: &str, tone: Tone| {
         for line in wrap(text, inner, &|v| measure(v, ui::SMALL, 400)) {
@@ -889,16 +995,17 @@ fn section(l: &mut Layout, s: &Section, inner: f32, now: i64, measure: &dyn Fn(&
         }
     };
     if !s.connected {
-        text(l, connect_note(p), Tone::Faint);
         return;
     }
-    if s.hidden {
-        text(l, "Hidden from the dock.", Tone::Faint);
-    }
     if p == Provider::Antigravity {
+        l.height += 4.0;
         pool_picker(l, s.pools, inner, measure);
     }
     let v = &s.view;
+    let signing_in = matches!(s.login, Stage::Waiting { .. } | Stage::Checking);
+    if p == Provider::Claude && (signing_in || v.failure == Some(Failure::NotSignedIn)) {
+        return sign_in(l, s, inner, measure);
+    }
     if let Some(f) = &v.failure {
         let (message, tone) = failure_text(p, f);
         text(l, &message, tone);
@@ -918,53 +1025,108 @@ fn section(l: &mut Layout, s: &Section, inner: f32, now: i64, measure: &dyn Fn(&
         }
         for w in snap.windows.iter().filter(|w| w.group == g) {
             let (pct, used) = percent_for(w, now, s.remaining);
-            l.push(0.0, inner, METER_BLOCK, El::Window { label: w.span_label(), pct, used, reset: reset_text(w, now), dim });
+            let label = w.span_label();
+            // What is left of the row between the label and the number.
+            let room = inner - s.indent - (measure(&label, ui::SMALL + 0.5, 600).ceil() + 2.0) - 56.0;
+            let reset = reset_lines(&reset_text(w, now), room.max(0.0), &|v| measure(v, ui::SMALL, 400));
+            let h = METER_BLOCK + reset.len().saturating_sub(1) as f32 * LINE;
+            l.push(0.0, inner, h, El::Window { label, pct, used, reset, dim });
         }
     }
     if snap.windows.is_empty() {
         text(l, "No limits reported.", Tone::Faint);
     }
-    let mut updated = format!("Updated {}", age(now - snap.fetched_at));
-    if v.busy {
-        updated.push_str(" \u{b7} reading\u{2026}");
-    } else if dim {
-        updated.push_str(" \u{b7} out of date");
-    }
-    text(l, &updated, Tone::Faint);
 }
 
-/// Under the providers: the switch for showing remaining quota, connecting by itself,
-/// and how long a connection lasts.
-fn auto_switch(l: &mut Layout, on: bool, remaining: bool, measure: &dyn Fn(&str, f32, u32) -> f32) {
+/// "Pro \u{b7} 3 min ago" for a connected provider with numbers, or what it is up to.
+fn about(s: &Section, now: i64) -> Option<String> {
+    let snap = s.view.snapshot.as_ref().filter(|_| s.connected)?;
+    let fresh = if s.view.busy {
+        "reading\u{2026}".to_string()
+    } else if s.view.stale(now) {
+        format!("out of date, {}", age(now - snap.fetched_at))
+    } else {
+        age(now - snap.fetched_at)
+    };
+    Some(match snap.plan.as_deref().filter(|p| !p.is_empty()) {
+        Some(plan) => format!("{plan} \u{b7} {fresh}"),
+        None => fresh,
+    })
+}
+
+/// Claude while it is not signed in: the button, then what the sign-in is waiting for.
+fn sign_in(l: &mut Layout, s: &Section, inner: f32, measure: &dyn Fn(&str, f32, u32) -> f32) {
+    let text = |l: &mut Layout, text: &str, tone: Tone| {
+        for line in wrap(text, inner, &|v| measure(v, ui::SMALL, 400)) {
+            l.push(0.0, inner, LINE, El::Text(line, tone));
+        }
+    };
+    let row = |l: &mut Layout, buttons: &[(&'static str, Action, bool)]| {
+        l.height += 4.0;
+        let n = buttons.len() as f32;
+        let w = (inner - (n - 1.0) * TILE_GAP) / n;
+        for (i, &(label, action, primary)) in buttons.iter().enumerate() {
+            let r = Rect::new(i as f32 * (w + TILE_GAP), l.height, w, BUTTON_H);
+            l.items.push((r, El::Button { label, action, primary }));
+        }
+        l.height += BUTTON_H + 2.0;
+    };
+    let cancel = ("Cancel", Action::CancelSignIn, false);
+    match &s.login {
+        Stage::Waiting { url } => {
+            text(l, "Finish signing in in your browser. If it shows a code, paste it here.", Tone::Plain);
+            l.height += 4.0;
+            l.push(0.0, inner, FIELD_H, El::Field);
+            if s.bad_code {
+                text(l, "That isn't the whole code. Copy all of it.", Tone::Bad);
+            }
+            let send = ("Send code", Action::SendCode, true);
+            match url {
+                Some(_) => row(l, &[send, ("Open page", Action::OpenPage, false), cancel]),
+                None => row(l, &[send, cancel]),
+            }
+        }
+        Stage::Checking => {
+            text(l, "Checking the code\u{2026}", Tone::Faint);
+            row(l, &[cancel]);
+        }
+        Stage::Idle | Stage::Failed(_) => {
+            match &s.login {
+                Stage::Failed(message) => text(l, message, Tone::Bad),
+                _ => text(l, "Not signed in. Signing in opens your browser.", Tone::Plain),
+            }
+            row(l, &[("Sign in", Action::SignIn, true)]);
+        }
+    }
+}
+
+/// Under the providers: used or remaining, and connecting by itself.
+fn footer(l: &mut Layout, auto: bool, remaining: bool, unconnected: bool, measure: &dyn Fn(&str, f32, u32) -> f32) {
     let inner = W - 2.0 * ui::PAD;
     l.height += 8.0;
     l.push(0.0, inner, 1.0, El::Divider);
     l.height += 8.0;
-    let rem_label = if remaining { "Show remaining: on" } else { "Show remaining: off" };
-    l.push(0.0, inner, BUTTON_H, El::Button { label: rem_label, action: Action::Remaining, primary: remaining });
-    l.height += 6.0;
-    let label = if on { "Connect automatically: on" } else { "Connect automatically: off" };
-    l.push(0.0, inner, BUTTON_H, El::Button { label, action: Action::Auto(!on), primary: on });
-    l.height += 4.0;
-    let note = "Connects each tool found on this PC. A connection stays until you disconnect it.";
-    for line in wrap(note, inner, &|v| measure(v, ui::SMALL, 400)) {
-        l.push(0.0, inner, LINE, El::Text(line, Tone::Faint));
+    let choice = vec![("Used", Action::Remaining(false), !remaining), ("Left", Action::Remaining(true), remaining)];
+    l.items.push((Rect::new(0.0, l.height, 108.0, BUTTON_H), El::Choice(choice)));
+    let label = "Auto-connect";
+    let w = measure(label, ui::SMALL, 500).ceil() + 44.0;
+    l.items.push((Rect::new(inner - w, l.height, w, BUTTON_H), El::Switch { label, on: auto, action: Action::Auto(!auto) }));
+    l.height += BUTTON_H;
+    if unconnected {
+        l.height += 6.0;
+        for line in wrap(CONNECT_NOTE, inner, &|v| measure(v, ui::SMALL, 400)) {
+            l.push(0.0, inner, LINE, El::Text(line, Tone::Faint));
+        }
     }
 }
 
 /// The choice of which Antigravity limits go on the dock.
 fn pool_picker(l: &mut Layout, picked: Pools, inner: f32, measure: &dyn Fn(&str, f32, u32) -> f32) {
-    l.push(0.0, inner, LINE, El::Text("Shown on the dock".into(), Tone::Faint));
-    l.height += 2.0;
-    // Each button gets its label's width and an even share of what is left.
-    let widths = Pools::ALL.map(|p| measure(p.name(), ui::BODY, 500).ceil());
-    let spare = ((inner - 2.0 * TILE_GAP - widths.iter().sum::<f32>()) / 3.0).max(0.0);
-    let mut x = 0.0;
-    for (pools, width) in Pools::ALL.into_iter().zip(widths) {
-        let r = Rect::new(x, l.height, width + spare, BUTTON_H);
-        l.items.push((r, El::Button { label: pools.name(), action: Action::Pools(pools), primary: pools == picked }));
-        x += r.w + TILE_GAP;
-    }
+    let label = "On dock";
+    let lw = measure(label, ui::SMALL, 400).ceil() + 2.0;
+    l.items.push((Rect::new(0.0, l.height, lw, BUTTON_H), El::Text(label.into(), Tone::Faint)));
+    let choice = Pools::ALL.map(|p| (p.name(), Action::Pools(p), p == picked)).to_vec();
+    l.items.push((Rect::new(lw + 8.0, l.height, inner - lw - 8.0, BUTTON_H), El::Choice(choice)));
     l.height += BUTTON_H + 6.0;
 }
 
@@ -1014,14 +1176,14 @@ fn body_rect(r: Rect) -> Rect {
 }
 
 fn refresh_rect(r: Rect) -> Rect {
-    Rect::new(r.right() - ui::PAD - 76.0, r.y + 11.0, 76.0, BUTTON_H)
+    Rect::new(r.right() - ui::PAD - ICON_BTN, r.y + 11.0, ICON_BTN, ICON_BTN)
 }
 
-/// Left of Refresh; in its place, in line with the Connect buttons, while there is nothing to refresh.
+/// Left of Refresh; in its place while there is nothing to refresh.
 fn styles_rect(r: Rect, can_refresh: bool) -> Rect {
     let refresh = refresh_rect(r);
     if can_refresh {
-        Rect { x: refresh.x - 70.0, w: 64.0, ..refresh }
+        Rect { x: refresh.x - ICON_BTN, ..refresh }
     } else {
         refresh
     }
@@ -1046,9 +1208,30 @@ fn hit(l: &Layout, at: Pt, r: Rect, offset: f32, can_refresh: bool) -> Option<Ac
     l.items.iter().find_map(|(rect, el)| match el {
         El::Button { action, .. } if on_screen(*rect, body, offset).contains(at) => Some(*action),
         El::Tile { style, .. } if on_screen(*rect, body, offset).contains(at) => Some(Action::Pick(*style)),
+        El::Switch { action, .. } if on_screen(*rect, body, offset).contains(at) => Some(*action),
+        El::Unlink(p) if on_screen(*rect, body, offset).contains(at) => Some(Action::Disconnect(*p)),
+        El::Choice(options) => ui::segmented_hit(on_screen(*rect, body, offset), options.len(), at).map(|i| options[i].1),
         El::Eye { provider, hidden } if on_screen(*rect, body, offset).contains(at) => Some(Action::Hide(*provider, !hidden)),
         _ => None,
     })
+}
+
+/// The label of the icon button under the pointer, and where that button is.
+fn hover_tip(l: &Layout, hovered: Action, picking: bool, r: Rect, offset: f32, can_refresh: bool) -> Option<(Rect, &'static str)> {
+    match hovered {
+        Action::Styles => Some((styles_rect(r, can_refresh), if picking { "Done" } else { "Style" })),
+        Action::Refresh => Some((refresh_rect(r), "Refresh")),
+        _ => l.items.iter().find_map(|(rect, el)| {
+            let label = match el {
+                El::Eye { provider, hidden } if hovered == Action::Hide(*provider, !hidden) => {
+                    if *hidden { "Show on dock" } else { "Hide from dock" }
+                }
+                El::Unlink(p) if hovered == Action::Disconnect(*p) => "Disconnect",
+                _ => return None,
+            };
+            Some((on_screen(*rect, body_rect(r), offset), label))
+        }),
+    }
 }
 
 fn draw_el(cv: &mut Canvas, r: Rect, el: &El, hovered: Option<Action>, env: &Env) {
@@ -1079,24 +1262,24 @@ fn draw_el(cv: &mut Canvas, r: Rect, el: &El, hovered: Option<Action>, env: &Env
             let tok = effective_tokens(opts, env.t);
             let t = &tok;
             let (style, time) = (opts.style, frame_time(opts));
-            let indent = match () {
-                () if opts.upright() => style.column_width() + 11.0,
-                () if style.is_dial() => PANEL_DIAL + 9.0,
-                () => 0.0,
-            };
+            let indent = window_indent(opts);
             let top = if boxed(opts) { 7.0 } else { 2.0 };
             let row = Rect::new(r.x + indent, r.y + top, r.w - indent, 18.0);
             let lw = cv.measure(label, Font::Text, ui::SMALL + 0.5, 600).ceil() + 2.0;
             cv.text(label, Rect { w: lw, ..row }, ui::SMALL + 0.5, 600, t.text, Align::Leading);
-            cv.text(reset, Rect::new(row.x + lw + 8.0, row.y, (row.w - lw - 56.0).max(0.0), row.h), ui::SMALL, 400, t.text3, Align::Leading);
-            cv.text(&percent_text(*pct), Rect::new(row.right() - 44.0, row.y, 44.0, row.h), ui::BODY, 600, number_color(*used, t), Align::Trailing);
+            for (i, line) in reset.iter().enumerate() {
+                let at = Rect::new(row.x + lw + 8.0, row.y + i as f32 * LINE, (row.w - lw - 56.0).max(0.0), row.h);
+                cv.text(line, at, ui::SMALL, 400, t.text3, Align::Leading);
+            }
+            cv.text(&percent_text(*pct), Rect::new(row.right() - 44.0, row.y, 44.0, row.h), ui::BODY, 600, number_color(*used, t.text, t), Align::Trailing);
             if opts.upright() {
-                styles::column(cv, Rect::new(r.x + 1.0, r.y + 3.0, style.column_width() + 1.0, PANEL_DIAL), style, *pct, time, t);
+                styles::column(cv, Rect::new(r.x + 1.0, r.y + 3.0, style.column_width() + 1.0, PANEL_DIAL), style, *pct, opts.remaining, time, t);
             } else if style.is_dial() {
-                styles::dial(cv, Rect::new(r.x, r.y + 3.0, PANEL_DIAL, PANEL_DIAL), style, *pct, time, t);
+                styles::dial(cv, Rect::new(r.x, r.y + 3.0, PANEL_DIAL, PANEL_DIAL), style, *pct, opts.remaining, time, t);
             } else {
                 let h = style.strip_height().max(5.0);
-                styles::strip(cv, Rect::new(r.x, row.bottom() + 1.0, r.w, h), style, *pct, time, t);
+                let below = row.bottom() + reset.len().saturating_sub(1) as f32 * LINE + 1.0;
+                styles::strip(cv, Rect::new(r.x, below, r.w, h), style, *pct, opts.remaining, time, t);
             }
             if *dim {
                 cv.pop_opacity();
@@ -1117,28 +1300,52 @@ fn draw_el(cv: &mut Canvas, r: Rect, el: &El, hovered: Option<Action>, env: &Env
             let icon = if *hidden { "visibility_off" } else { "visibility" };
             ui::icon_button(cv, r, icon, false, hovered == Some(Action::Hide(*provider, !hidden)), env)
         }
+        El::Unlink(p) => ui::icon_button(cv, r, "link_off", false, hovered == Some(Action::Disconnect(*p)), env),
+        El::Track => cv.fill_rrect(r, r.h / 2.0, t.surface2),
+        El::Choice(options) => {
+            let labels: Vec<&str> = options.iter().map(|o| o.0).collect();
+            let pill = options.iter().position(|o| o.2).map(|i| ui::SegPill { pos: i as f32, fill: t.accent, ink: t.on_accent });
+            let over = hovered.and_then(|h| options.iter().position(|o| o.1 == h));
+            ui::segmented(cv, r, &labels, pill, over, env);
+        }
+        El::Switch { label, on, .. } => {
+            cv.text(label, Rect { w: r.w - 40.0, ..r }, ui::SMALL, 500, t.text2, Align::Leading);
+            ui::toggle(cv, r, *on, env);
+        }
         El::Divider => ui::divider(cv, r.x, r.y, r.w, env),
+        // Drawn by the panel, which holds the text.
+        El::Field => {}
     }
 }
 
 /// A style at work on made-up numbers.
 fn sample_of(cv: &Canvas, r: Rect, opts: Opts, time: f32, t: &Tokens) {
     let style = opts.style;
-    if opts.upright() {
+    if opts.merged {
+        let (w, h) = if opts.upright() {
+            (style.column_width() * 2.0 + 1.0, 30.0)
+        } else if style.is_dial() {
+            (30.0, 30.0)
+        } else {
+            (r.w - 24.0, (style.strip_height() * 1.5).round())
+        };
+        let at = Rect::new(r.cx() - w / 2.0, r.cy() - h / 2.0, w, h);
+        styles::merged(cv, at, style, opts.upright(), [Some(78), Some(46)], false, time, t);
+    } else if opts.upright() {
         let w = style.column_width() + 1.0;
         let left = r.cx() - (3.0 * w + 10.0) / 2.0;
         for (i, pct) in [46, 78, 62].into_iter().enumerate() {
-            styles::column(cv, Rect::new(left + i as f32 * (w + 5.0), r.cy() - 15.0, w, 30.0), style, Some(pct), time, t);
+            styles::column(cv, Rect::new(left + i as f32 * (w + 5.0), r.cy() - 15.0, w, 30.0), style, Some(pct), false, time, t);
         }
     } else if style.is_dial() {
         let square = Rect::new(r.cx() - 15.0, r.cy() - 15.0, 30.0, 30.0);
         match style {
-            Style::Rings => styles::rings(cv, square, &[Some(78), Some(46)], t),
-            _ => styles::dial(cv, square, style, Some(64), time, t),
+            Style::Rings => styles::rings(cv, square, &[Some(78), Some(46)], false, t),
+            _ => styles::dial(cv, square, style, Some(64), false, time, t),
         }
     } else {
         let h = style.strip_height().max(5.0);
-        styles::strip(cv, Rect::new(r.x + 12.0, r.cy() - h / 2.0, r.w - 24.0, h), style, Some(64), time, t);
+        styles::strip(cv, Rect::new(r.x + 12.0, r.cy() - h / 2.0, r.w - 24.0, h), style, Some(64), false, time, t);
     }
 }
 
@@ -1154,11 +1361,39 @@ struct LimitsPanel {
     moving: Flag<bool>,
     /// The layout at the last notification, so ticks redraw only on a change.
     shown: Layout,
+    stage: fn() -> Stage,
+    /// The pasted sign-in code.
+    code: ui::TextField,
+    bad_code: bool,
 }
 
 impl LimitsPanel {
     fn new(view: fn(Provider) -> View) -> Self {
-        LimitsPanel { view, hover: None, scroll: ui::Scroll::default(), picking: false, moving: Flag::new(false), shown: Layout::default() }
+        let mut code = ui::TextField::new(false);
+        code.max_len = login::MAX_CODE;
+        LimitsPanel {
+            view,
+            hover: None,
+            scroll: ui::Scroll::default(),
+            picking: false,
+            moving: Flag::new(false),
+            shown: Layout::default(),
+            stage: login::stage,
+            code,
+            bad_code: false,
+        }
+    }
+
+    /// The code field is on show, so typing goes to it.
+    fn asking_code(&self, env: &Env) -> bool {
+        !self.picking && self.layout(env).items.iter().any(|(_, el)| *el == El::Field)
+    }
+
+    fn send_code(&mut self) {
+        self.bad_code = !login::submit(&self.code.text);
+        if !self.bad_code {
+            self.code.set("");
+        }
     }
 
     fn layout(&self, env: &Env) -> Layout {
@@ -1176,11 +1411,14 @@ impl LimitsPanel {
                 pools: opts.pools,
                 remaining: opts.remaining,
                 view: (self.view)(p),
+                login: if p == Provider::Claude { (self.stage)() } else { Stage::Idle },
+                bad_code: self.bad_code,
+                indent: window_indent(opts),
             })
             .collect();
         let measure = |s: &str, size: f32, weight: u32| env.measure(s, Font::Text, size, weight);
         let mut l = layout(&sections, env.now.timestamp(), &measure);
-        auto_switch(&mut l, opts.auto, opts.remaining, &measure);
+        footer(&mut l, opts.auto, opts.remaining, sections.iter().any(|s| !s.connected), &measure);
         l
     }
 
@@ -1227,11 +1465,14 @@ impl LimitsPanel {
                     panel::refresh();
                 })
             }
-            Action::Remaining => {
+            Action::Remaining(remaining) => {
+                if remaining == Opts::of(env.cfg).remaining {
+                    return;
+                }
                 return crate::app::defer(|| {
                     limits::toggle_remaining();
                     panel::refresh();
-                })
+                });
             }
             Action::Auto(on) => {
                 return crate::app::defer(move || {
@@ -1244,6 +1485,26 @@ impl LimitsPanel {
                     limits::set_hidden(p, hidden);
                     panel::refresh();
                 })
+            }
+            Action::SignIn | Action::CancelSignIn => {
+                self.code.set("");
+                self.bad_code = false;
+                if action == Action::SignIn {
+                    login::start();
+                } else {
+                    login::cancel();
+                }
+                return panel::refresh();
+            }
+            Action::SendCode => {
+                self.send_code();
+                return panel::refresh();
+            }
+            Action::OpenPage => {
+                if let Stage::Waiting { url: Some(url) } = (self.stage)() {
+                    crate::app::defer(move || crate::sys::open(&url));
+                }
+                return;
             }
             Action::Connect(p) => (p, true),
             Action::Disconnect(p) => (p, false),
@@ -1267,13 +1528,16 @@ impl Panel for LimitsPanel {
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
         let opts = Opts::of(env.cfg);
         let title = if self.picking { "Style" } else { "AI limits" };
-        ui::title(cv, Rect::new(r.x + ui::PAD, r.y + 12.0, r.w - 2.0 * ui::PAD - 154.0, 24.0), title, env);
-        let (label, over) = (if self.picking { "Done" } else { "Style" }, self.hover == Some(Action::Styles));
+        ui::title(cv, Rect::new(r.x + ui::PAD, r.y + 12.0, r.w - 2.0 * ui::PAD - 64.0, 24.0), title, env);
         let connected = opts.enabled().next().is_some();
-        ui::button(cv, styles_rect(r, connected), label, None, self.picking, over, env);
+        let style = styles_rect(r, connected);
+        let group = if connected { Rect { w: 2.0 * ICON_BTN, ..style } } else { style };
+        cv.fill_rrect(group.inset(-1.0, -1.0), group.h / 2.0 + 1.0, env.t.surface2);
+        let icon = if self.picking { "check" } else { "palette" };
+        ui::icon_button(cv, style, icon, self.picking, self.hover == Some(Action::Styles), env);
         self.moving.set(motion(opts) && (self.picking || (opts.style.moves() && connected)));
         if connected {
-            ui::button(cv, refresh_rect(r), "Refresh", None, false, self.hover == Some(Action::Refresh), env);
+            ui::icon_button(cv, refresh_rect(r), "refresh", false, self.hover == Some(Action::Refresh), env);
         }
         let l = self.layout(env);
         let body = body_rect(r);
@@ -1283,13 +1547,21 @@ impl Panel for LimitsPanel {
         for (rect, el) in &l.items {
             let at = on_screen(*rect, body, offset);
             if at.bottom() >= body.y && at.y <= body.bottom() {
-                draw_el(cv, at, el, self.hover, env);
+                if *el == El::Field {
+                    self.code.draw(cv, at, "Sign-in code (Ctrl+V)", true, env);
+                } else {
+                    draw_el(cv, at, el, self.hover, env);
+                }
             }
         }
         cv.unclip();
         let track = Rect::new(r.right() - 7.0, body.y, 3.0, body.h);
         if let Some(thumb) = self.scroll.thumb_rect(track, l.height, body.h) {
             cv.fill_rrect(thumb, 1.5, env.t.line_strong);
+        }
+        // Last, so it lies over whatever is around the button.
+        if let Some((button, label)) = self.hover.and_then(|h| hover_tip(&l, h, self.picking, r, offset, connected)) {
+            ui::tip(cv, button, label, r, env);
         }
     }
 
@@ -1323,6 +1595,28 @@ impl Panel for LimitsPanel {
         let h = at.and_then(|p| self.hit(p, r, env));
         let changed = h != self.hover;
         self.hover = h;
+        Reply::redraw(changed)
+    }
+
+    fn key(&mut self, vk: u16, mods: Mods, env: &Env) -> Reply {
+        if !self.asking_code(env) {
+            return Reply::None;
+        }
+        if VIRTUAL_KEY(vk) == VK_RETURN {
+            self.send_code();
+            return Reply::Redraw;
+        }
+        let changed = self.code.key(vk, mods);
+        self.bad_code &= !changed;
+        Reply::redraw(changed)
+    }
+
+    fn char(&mut self, c: char, env: &Env) -> Reply {
+        if !self.asking_code(env) {
+            return Reply::None;
+        }
+        let changed = self.code.char(c);
+        self.bad_code &= !changed;
         Reply::redraw(changed)
     }
 
@@ -1567,7 +1861,8 @@ mod tests {
         let r = Rect::new(0.0, 0.0, w.width(&env, 1000.0), env.bar);
         let (_, rects) = cell_rects(&env, &w.cells(&env), r);
         let tip = |i: usize| w.tooltip(Pt { x: rects[i].cx(), y: 10.0 }, r, &env).unwrap();
-        assert_eq!(tip(0), "Claude: 5h 42%, resets in 2h 14m \u{b7} Week 93%, resets in 3d 3h");
+        let pace = limits::when(window("", 10080, 93.0, 270_000).runs_out(NOW).unwrap(), NOW);
+        assert_eq!(tip(0), format!("Claude: 5h 42%, resets in 2h 14m \u{b7} Week 93%, out {pace} at this pace \u{b7} resets in 3d 3h"));
         assert!(tip(1).starts_with("Codex: 30d 78%"), "{}", tip(1));
         let all = summary_tip(Opts::of(&cfg), sample, NOW);
         assert!(all.starts_with("Claude 5h 42% (2h 14m)") && all.contains("Codex 30d 78%"), "{all}");
@@ -1580,6 +1875,41 @@ mod tests {
         assert_eq!(wrap("aaa bbb ccc", 7.0, &measure), ["aaa bbb", "ccc"]);
         assert_eq!(wrap("a b c d e f g", 1.0, &measure), ["a", "b", "c", "d e f g"]);
         assert!(wrap("  ", 5.0, &measure).is_empty());
+    }
+
+    #[test]
+    fn a_long_reset_note_takes_more_lines() {
+        let measure = |s: &str| s.chars().count() as f32;
+        let note = "out at 06:05 at this pace \u{b7} resets in 3d";
+        assert_eq!(reset_lines(note, 80.0, &measure), [note]);
+        assert_eq!(reset_lines(note, 30.0, &measure), ["out at 06:05 at this pace", "resets in 3d"]);
+        assert_eq!(reset_lines(note, 14.0, &measure), ["out at 06:05", "at this pace", "resets in 3d"]);
+    }
+
+    #[test]
+    fn every_icon_button_is_named_on_hover() {
+        let cfg = config(true, false, false);
+        let t = crate::theme::DARK;
+        let env = env(&t, &cfg);
+        let p = LimitsPanel::new(sample);
+        let (w, h) = p.size(&env);
+        let r = Rect::new(0.0, 0.0, w, h);
+        let l = p.layout(&env);
+        let tip = |action| hover_tip(&l, action, false, r, 0.0, true).map(|(button, label)| (ui::tip_rect(button, 90.0, r), label));
+        for (action, want) in [
+            (Action::Styles, "Style"),
+            (Action::Refresh, "Refresh"),
+            (Action::Hide(Provider::Claude, true), "Hide from dock"),
+            (Action::Disconnect(Provider::Claude), "Disconnect"),
+        ] {
+            let (at, label) = tip(action).expect(want);
+            assert_eq!(label, want);
+            assert!(at.x >= r.x && at.right() <= r.right() && at.y >= r.y && at.bottom() <= r.bottom(), "{want}");
+        }
+        // Buttons with their name on them need none.
+        assert!(tip(Action::Connect(Provider::Codex)).is_none() && tip(Action::Auto(true)).is_none());
+        let low = ui::tip_rect(Rect::new(280.0, r.bottom() - 30.0, 26.0, 26.0), 90.0, r);
+        assert!(low.bottom() < r.bottom() - 30.0);
     }
 
     #[test]
@@ -1596,12 +1926,21 @@ mod tests {
             let mut actions = Vec::new();
             for (rect, el) in &l.items {
                 assert!(rect.x >= -0.01 && rect.right() <= body.w + 0.01, "{el:?}");
-                if let El::Button { action, .. } = el {
-                    // Scrolled just far enough for the button to be in view.
-                    let offset = (rect.bottom() - body.h).max(0.0);
-                    let at = on_screen(*rect, body, offset);
-                    assert_eq!(hit(&l, Pt { x: at.cx(), y: at.cy() }, r, offset, true), Some(*action));
-                    actions.push(*action);
+                // Scrolled just far enough for the control to be in view.
+                let offset = (rect.bottom() - body.h).max(0.0);
+                let at = on_screen(*rect, body, offset);
+                let spots: Vec<(f32, Action)> = match el {
+                    El::Button { action, .. } | El::Switch { action, .. } => vec![(at.cx(), *action)],
+                    El::Unlink(p) => vec![(at.cx(), Action::Disconnect(*p))],
+                    El::Choice(options) => {
+                        let w = (at.w - 4.0) / options.len() as f32;
+                        options.iter().enumerate().map(|(i, o)| (at.x + 2.0 + (i as f32 + 0.5) * w, o.1)).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                for (x, action) in spots {
+                    assert_eq!(hit(&l, Pt { x, y: at.cy() }, r, offset, true), Some(action));
+                    actions.push(action);
                 }
             }
             let opts = Opts::of(&cfg);
@@ -1609,7 +1948,7 @@ mod tests {
             if opts.antigravity {
                 wanted.extend(Pools::ALL.map(Action::Pools));
             }
-            wanted.push(Action::Remaining);
+            wanted.extend([Action::Remaining(false), Action::Remaining(true)]);
             wanted.push(Action::Auto(true));
             assert_eq!(actions, wanted);
             let refresh = refresh_rect(r);
@@ -1641,7 +1980,45 @@ mod tests {
         let panel = LimitsPanel::new(troubled);
         let text = lines(&panel);
         assert!(text.contains("The read took too long") && text.contains("codex login") && text.contains("Reading"), "{text}");
-        assert!(text.contains("Updated 3 min ago"), "old numbers stay under an error: {text}");
+        assert!(panel.layout(&env).items.iter().any(|(_, el)| *el == El::Plan("Pro \u{b7} 3 min ago".into())), "old numbers stay under an error");
+    }
+
+    #[test]
+    fn claude_can_be_signed_in_from_the_panel() {
+        fn signed_out(p: Provider) -> View {
+            match p {
+                Provider::Claude => View { failure: Some(Failure::NotSignedIn), ..View::default() },
+                _ => sample(p),
+            }
+        }
+        let cfg = config(true, false, false);
+        let t = crate::theme::DARK;
+        let env = env(&t, &cfg);
+        let mut p = LimitsPanel::new(signed_out);
+        let buttons = |p: &LimitsPanel| -> Vec<Action> {
+            let claude = [Action::SignIn, Action::SendCode, Action::OpenPage, Action::CancelSignIn];
+            p.layout(&env).items.iter().filter_map(|(_, el)| match el {
+                El::Button { action, .. } if claude.contains(action) => Some(*action),
+                _ => None,
+            })
+            .collect()
+        };
+        p.stage = || Stage::Idle;
+        assert_eq!(buttons(&p), [Action::SignIn]);
+        assert!(!p.asking_code(&env));
+        p.stage = || Stage::Waiting { url: None };
+        assert_eq!(buttons(&p), [Action::SendCode, Action::CancelSignIn]);
+        p.stage = || Stage::Waiting { url: Some("https://claude.ai/x".into()) };
+        assert_eq!(buttons(&p), [Action::SendCode, Action::OpenPage, Action::CancelSignIn]);
+        assert!(p.asking_code(&env));
+        p.stage = || Stage::Checking;
+        assert_eq!(buttons(&p), [Action::CancelSignIn]);
+        p.stage = || Stage::Failed("no".into());
+        assert_eq!(buttons(&p), [Action::SignIn]);
+        // Signed in, there is nothing to offer, whatever an earlier attempt said.
+        let mut signed_in = LimitsPanel::new(sample);
+        signed_in.stage = p.stage;
+        assert!(buttons(&signed_in).is_empty());
     }
 
     #[test]
@@ -1663,7 +2040,7 @@ mod tests {
         let r = Rect::new(0.0, 0.0, w, h);
         let at = styles_rect(r, false);
         assert_eq!(at.right(), body_rect(r).right(), "in line with the Connect buttons");
-        assert!(styles_rect(r, true).right() < refresh_rect(r).x);
+        assert!(styles_rect(r, true).right() <= refresh_rect(r).x);
         assert_eq!(p.hit(Pt { x: at.cx(), y: at.cy() }, r, &env), Some(Action::Styles));
         p.picking = true;
         let (w, h) = p.size(&env);
@@ -1821,6 +2198,33 @@ mod tests {
                 let p = LimitsPanel::new(sample);
                 let (w, h) = p.size(&env);
                 save(&format!("bothpanel-{theme}"), w, h, &|cv| {
+                    cv.fill_rect(Rect::new(0.0, 0.0, w, h), t.surface_solid);
+                    p.draw(cv, Rect::new(0.0, 0.0, w, h), &env);
+                });
+            }
+            for (name, stage) in [
+                ("button", (|| Stage::Idle) as fn() -> Stage),
+                ("waiting", || Stage::Waiting { url: Some(String::new()) }),
+                ("failed", || Stage::Failed("Sign-in timed out. Try again.".into())),
+            ] {
+                let cfg = config(true, false, false);
+                let env = Env { cfg: &cfg, ..env };
+                let mut p = LimitsPanel::new(|_| View { failure: Some(Failure::NotSignedIn), ..View::default() });
+                p.stage = stage;
+                p.bad_code = name == "waiting";
+                let (w, h) = p.size(&env);
+                save(&format!("signin-{theme}-{name}"), w, h, &|cv| {
+                    cv.fill_rect(Rect::new(0.0, 0.0, w, h), t.surface_solid);
+                    p.draw(cv, Rect::new(0.0, 0.0, w, h), &env);
+                });
+            }
+            {
+                let cfg = config(true, true, true);
+                let env = Env { cfg: &cfg, ..env };
+                let mut p = LimitsPanel::new(sample);
+                p.hover = Some(Action::Hide(Provider::Claude, true));
+                let (w, h) = p.size(&env);
+                save(&format!("panel-{theme}-tip"), w, h, &|cv| {
                     cv.fill_rect(Rect::new(0.0, 0.0, w, h), t.surface_solid);
                     p.draw(cv, Rect::new(0.0, 0.0, w, h), &env);
                 });

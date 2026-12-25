@@ -13,7 +13,8 @@ pub fn load<T: serde::de::DeserializeOwned + Default>(name: &str) -> T {
 }
 
 #[allow(dead_code)]
-pub fn save<T: serde::Serialize>(name: &str, value: &T) {
+/// False when nothing could be written.
+pub fn save<T: serde::Serialize>(name: &str, value: &T) -> bool {
     let _ = std::fs::create_dir_all(crate::config::data_dir().join("store"));
-    crate::config::save_json(&path(name), value);
+    crate::config::save_json(&path(name), value)
 }

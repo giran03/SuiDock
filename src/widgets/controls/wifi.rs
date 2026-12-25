@@ -70,6 +70,8 @@ struct Shared {
     joining: Option<String>,
     /// The name that could not be joined.
     failed: Option<String>,
+    /// Windows does not show networks to apps.
+    refused: bool,
 }
 
 impl Shared {
@@ -174,15 +176,15 @@ impl Widget for WifiWidget {
         }
         let t = env.t;
         let on = self.sh.borrow().on();
-        let color = if on { t.text } else { t.text3 };
+        let (ink, color) = if on { (t.icon(), t.text) } else { (t.icon_off(), t.text3) };
         let name = self.glyph();
         match self.label() {
             Some(lbl) => {
                 let cell = icon_cell(env);
-                cv.icon(name, r.x + cell / 2.0, r.cy(), env.icon, color, false);
+                cv.icon(name, r.x + cell / 2.0, r.cy(), env.icon, ink, false);
                 cv.text(&lbl, Rect::new(r.x + cell, r.y, (r.w - cell - 6.0).max(0.0), r.h), 12.0, 500, color, Align::Leading);
             }
-            None => icon(cv, r, env, name, color, false),
+            None => icon(cv, r, env, name, ink, false),
         }
     }
 
@@ -255,7 +257,20 @@ impl Widget for WifiWidget {
                 match data.downcast_ref::<WlanMsg>() {
                     Some(WlanMsg::List(list)) => {
                         let changed = self.sh.borrow().nets != *list;
-                        self.sh.borrow_mut().nets = list.clone();
+                        let mut s = self.sh.borrow_mut();
+                        s.nets = list.clone();
+                        let changed = std::mem::take(&mut s.refused) || changed;
+                        drop(s);
+                        if changed {
+                            panel::refresh();
+                        }
+                        changed
+                    }
+                    Some(WlanMsg::Refused) => {
+                        let mut s = self.sh.borrow_mut();
+                        s.nets.clear();
+                        let changed = !std::mem::replace(&mut s.refused, true);
+                        drop(s);
                         if changed {
                             panel::refresh();
                         }
@@ -328,7 +343,9 @@ const HEAD_H: f32 = 34.0;
 const ROW_H: f32 = 46.0;
 const VIEW_MAX: f32 = ROW_H * 7.0;
 const EMPTY_H: f32 = 64.0;
-const FOOT_H: f32 = 44.0;
+const REFUSED_H: f32 = 104.0;
+/// Where Windows lets desktop apps use the location, which its network list needs.
+const LOCATION: &str = "ms-settings:privacy-location";
 const EXTRA_BUTTONS: f32 = 48.0;
 const EXTRA_PASSWORD: f32 = 96.0;
 const BTN_H: f32 = 32.0;
@@ -340,6 +357,8 @@ enum Hit {
     Toggle,
     Refresh,
     Settings,
+    /// The header's button to Windows settings.
+    Gear,
     Airplane,
     Row(usize),
     Connect,
@@ -348,13 +367,14 @@ enum Hit {
     Cancel,
     Eye,
     Field,
+    Location,
 }
 
 struct Geo {
     toggle: Rect,
     refresh: Rect,
     view: Rect,
-    foot: Rect,
+    settings: Rect,
     air: Rect,
     content_h: f32,
 }
@@ -368,13 +388,15 @@ struct WifiPanel {
     show_pw: bool,
     /// The last Connect had a key that could not work.
     bad_key: bool,
+    /// Forget was clicked once: it loses the password, so it asks for a second click.
+    forgetting: bool,
     scroll: ui::Scroll,
     hover: Option<Hit>,
 }
 
 impl WifiPanel {
     fn new(sh: Sh, opts: WifiOpts) -> Self {
-        WifiPanel { sh, opts, sel: None, pw: ui::TextField::new(false), show_pw: false, bad_key: false, scroll: ui::Scroll::default(), hover: None }
+        WifiPanel { sh, opts, sel: None, pw: ui::TextField::new(false), show_pw: false, bad_key: false, forgetting: false, scroll: ui::Scroll::default(), hover: None }
     }
 
     fn extra_h(&self, n: &Network) -> f32 {
@@ -393,11 +415,26 @@ impl WifiPanel {
 
     fn view_h(&self) -> f32 {
         let c = self.content_h();
-        if c <= 0.0 { EMPTY_H } else { c.min(VIEW_MAX) }
+        if c > 0.0 {
+            c.min(VIEW_MAX)
+        } else if self.refused() {
+            REFUSED_H
+        } else {
+            EMPTY_H
+        }
+    }
+
+    fn refused(&self) -> bool {
+        let s = self.sh.borrow();
+        s.refused && s.on()
+    }
+
+    fn location_rect(view: Rect) -> Rect {
+        Rect::new(view.cx() - 100.0, view.bottom() - BTN_H - 8.0, 200.0, BTN_H)
     }
 
     fn size_h(&self) -> f32 {
-        ui::PAD + HEAD_H + 6.0 + self.view_h() + 6.0 + FOOT_H + ui::PAD
+        ui::PAD + HEAD_H + 6.0 + self.view_h() + ui::PAD
     }
 
     fn geo(&self, r: Rect) -> Geo {
@@ -407,9 +444,9 @@ impl WifiPanel {
         let toggle = Rect::new(r.right() - ui::PAD - 36.0, head_y, 36.0, HEAD_H);
         let refresh = Rect::new(toggle.x - 8.0 - 32.0, head_y + 1.0, 32.0, 32.0);
         let view = Rect::new(x, head_y + HEAD_H + 6.0, w, self.view_h());
-        let foot = Rect::new(x, view.bottom() + 6.0, w, FOOT_H);
-        let air = Rect::new(foot.right() - 36.0, foot.y + 6.0, 36.0, 32.0);
-        Geo { toggle, refresh, view, foot, air, content_h: self.content_h() }
+        let settings = Rect::new(refresh.x - 2.0 - 32.0, refresh.y, 32.0, 32.0);
+        let air = Rect::new(settings.x - 2.0 - 32.0, refresh.y, 32.0, 32.0);
+        Geo { toggle, refresh, view, settings, air, content_h: self.content_h() }
     }
 
     /// Rows with their rects (scrolled) and the open row's extra area.
@@ -468,12 +505,14 @@ impl WifiPanel {
         if self.opts.airplane_button && g.air.contains(at) {
             return Some(Hit::Airplane);
         }
-        let foot_link = Rect { w: g.foot.w - if self.opts.airplane_button { 44.0 } else { 0.0 }, y: g.foot.y + 6.0, h: 32.0, ..g.foot };
-        if foot_link.contains(at) {
-            return Some(Hit::Settings);
+        if g.settings.contains(at) {
+            return Some(Hit::Gear);
         }
         if !g.view.contains(at) {
             return None;
+        }
+        if self.refused() {
+            return Self::location_rect(g.view).contains(at).then_some(Hit::Location);
         }
         let sh = self.sh.borrow();
         for (i, row, ex) in self.rows(&g) {
@@ -499,13 +538,15 @@ impl WifiPanel {
         self.pw.set("");
         self.show_pw = false;
         self.bad_key = false;
+        self.forgetting = false;
         let (c, v) = (self.content_h(), self.view_h());
         self.scroll.clamp(c, v);
     }
 
     fn connect(&mut self) -> Reply {
         let Some(net) = self.selected() else { return Reply::None };
-        if self.sh.borrow().joining.is_some() {
+        // Enter gets here for every kind of row, also one without a Connect button.
+        if net.connected || !net.joinable() || self.sh.borrow().joining.is_some() {
             return Reply::None;
         }
         let password = if net.needs_password() {
@@ -537,7 +578,12 @@ impl WifiPanel {
             return ("Connecting…".into(), false);
         }
         if s.failed.as_deref() == Some(n.ssid.as_str()) {
-            return ("Couldn't connect".into(), true);
+            let hint = match (n.known, n.auth) {
+                (_, Auth::Open) => "Couldn't connect",
+                (true, _) => "Couldn't connect. Wrong password?",
+                (false, _) => "Couldn't connect. Check the password",
+            };
+            return (hint.into(), true);
         }
         let text = match (n.connected, n.known, n.auth) {
             (true, _, Auth::Open) => "Connected, open",
@@ -595,7 +641,7 @@ impl WifiPanel {
                 Hit::Eye => ui::icon_button(cv, rc, if self.show_pw { "visibility_off" } else { "visibility" }, false, hov, env),
                 Hit::Connect => ui::button(cv, rc, "Connect", None, true, hov, env),
                 Hit::Disconnect => ui::button(cv, rc, "Disconnect", None, false, hov, env),
-                Hit::Forget => ui::button(cv, rc, "Forget", None, false, hov, env),
+                Hit::Forget => ui::button(cv, rc, if self.forgetting { "Sure?" } else { "Forget" }, None, false, hov, env),
                 Hit::Cancel => ui::button(cv, rc, "Cancel", None, false, hov, env),
                 Hit::Settings => ui::button(cv, rc, "Open Windows settings", None, false, hov, env),
                 _ => {}
@@ -629,7 +675,12 @@ impl Panel for WifiPanel {
         }
         ui::toggle(cv, g.toggle, on, env);
 
-        if !on || self.sh.borrow().nets.is_empty() {
+        if self.refused() {
+            let text = Rect { h: REFUSED_H - BTN_H - 16.0, ..g.view };
+            cv.text("Windows hides the networks from apps", Rect { h: text.h / 2.0, ..text }, ui::BODY, 500, t.text2, Align::Center);
+            cv.text("Allow location access for desktop apps", Rect { y: text.cy(), h: text.h / 2.0, ..text }, ui::SMALL, 400, t.text3, Align::Center);
+            ui::button(cv, Self::location_rect(g.view), "Location settings", None, true, self.hover == Some(Hit::Location), env);
+        } else if !on || self.sh.borrow().nets.is_empty() {
             let msg = if airplane {
                 "Airplane mode is on"
             } else if !on {
@@ -660,11 +711,19 @@ impl Panel for WifiPanel {
             }
         }
 
-        ui::divider(cv, g.foot.x, g.foot.y, g.foot.w, env);
-        let link_w = g.foot.w - if self.opts.airplane_button { 44.0 } else { 0.0 };
-        ui::row(cv, Rect::new(g.foot.x, g.foot.y + 6.0, link_w, 32.0), Some("settings"), "More Wi-Fi settings", None, self.hover == Some(Hit::Settings), env);
+        ui::icon_button(cv, g.settings, "settings", false, self.hover == Some(Hit::Gear), env);
         if self.opts.airplane_button {
             ui::icon_button(cv, g.air, "airplanemode_active", airplane, self.hover == Some(Hit::Airplane), env);
+        }
+        // Last, so it lies over the list.
+        let tip = match self.hover {
+            Some(Hit::Gear) => Some((g.settings, "Wi-Fi settings")),
+            Some(Hit::Airplane) => Some((g.air, if airplane { "Airplane mode off" } else { "Airplane mode" })),
+            Some(Hit::Refresh) if on => Some((g.refresh, "Refresh")),
+            _ => None,
+        };
+        if let Some((button, label)) = tip {
+            ui::tip(cv, button, label, r, env);
         }
     }
 
@@ -680,8 +739,12 @@ impl Panel for WifiPanel {
                 self.select(None);
             }
             Hit::Refresh => wlan::scan(),
-            Hit::Settings => {
+            Hit::Settings | Hit::Gear => {
                 app::defer(|| crate::sys::open(SETTINGS));
+                return Reply::Close;
+            }
+            Hit::Location => {
+                app::defer(|| crate::sys::open(LOCATION));
                 return Reply::Close;
             }
             Hit::Airplane => radios::toggle_airplane(),
@@ -695,6 +758,7 @@ impl Panel for WifiPanel {
                 wlan::disconnect();
                 self.select(None);
             }
+            Hit::Forget if !self.forgetting => self.forgetting = true,
             Hit::Forget => {
                 if let Some(n) = self.selected() {
                     wlan::forget(n.profile);
@@ -810,6 +874,18 @@ mod tests {
         let ex = Rect::new(0.0, 0.0, 300.0, EXTRA_BUTTONS);
         let hits: Vec<Hit> = p.acts(&n, ex).into_iter().map(|(h, _)| h).collect();
         assert_eq!(hits, vec![Hit::Connect, Hit::Forget]);
+    }
+
+    #[test]
+    fn enter_only_joins_what_has_a_connect_button() {
+        let nets = vec![net("here", Auth::Wpa2Psk, true, true), net("work", Auth::Other, false, false)];
+        let sh: Sh = Rc::new(RefCell::new(Shared { nets, ..Default::default() }));
+        let mut p = WifiPanel::new(sh.clone(), WifiOpts::default());
+        for name in ["here", "work"] {
+            p.select(Some(name.into()));
+            assert_eq!(p.connect(), Reply::None);
+            assert!(sh.borrow().joining.is_none());
+        }
     }
 
     #[test]

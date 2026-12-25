@@ -11,7 +11,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use windows::core::{GUID, PCWSTR};
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE, WIN32_ERROR};
 use windows::Win32::NetworkManagement::WiFi::*;
 
 use crate::events;
@@ -61,6 +61,8 @@ impl Network {
 #[derive(Clone, Debug)]
 pub enum WlanMsg {
     List(Vec<Network>),
+    /// Windows does not let apps see networks (location access is off).
+    Refused,
     /// A connect attempt ended: joined or not.
     Joined { ssid: String, ok: bool },
 }
@@ -114,7 +116,19 @@ pub fn forget(profile: String) {
     send(Cmd::Forget(profile));
 }
 
-fn publish(list: Vec<Network>) {
+/// Reads the networks and tells the widget.
+fn publish() {
+    let list = match read() {
+        Ok(list) => list,
+        Err(ERROR_ACCESS_DENIED) => {
+            if let Ok(mut g) = LAST.lock() {
+                *g = None;
+            }
+            events::post_data(Kind::Wifi, WlanMsg::Refused);
+            return;
+        }
+        Err(_) => Vec::new(),
+    };
     if let Ok(mut g) = LAST.lock() {
         *g = Some(list.clone());
     }
@@ -134,33 +148,33 @@ fn run(rx: Receiver<Cmd>) {
                 Cmd::Scan if scanned => {}
                 Cmd::List => {
                     listed = true;
-                    publish(read());
+                    publish();
                 }
                 Cmd::Scan => {
                     scanned = true;
-                    publish(read());
+                    publish();
                     scan_now();
                     std::thread::sleep(Duration::from_millis(2200));
-                    publish(read());
+                    publish();
                 }
                 Cmd::Connect { net, password } => {
                     let ok = join(&net, password.as_deref());
                     events::post_data(Kind::Wifi, WlanMsg::Joined { ssid: net.ssid.clone(), ok });
-                    publish(read());
+                    publish();
                 }
                 Cmd::Disconnect => {
                     with_interface(|h, guid| unsafe {
                         WlanDisconnect(h, guid, None);
                     });
                     std::thread::sleep(Duration::from_millis(400));
-                    publish(read());
+                    publish();
                 }
                 Cmd::Forget(profile) => {
                     let name = wide(&profile);
                     with_interface(|h, guid| unsafe {
                         WlanDeleteProfile(h, guid, PCWSTR(name.as_ptr()), None);
                     });
-                    publish(read());
+                    publish();
                 }
             }
         }
@@ -239,13 +253,18 @@ fn auth_of(secured: bool, algo: DOT11_AUTH_ALGORITHM) -> Auth {
     }
 }
 
-/// Reads the visible networks: one row per name, strongest signal, connected first.
-fn read() -> Vec<Network> {
-    let Some(c) = Client::open() else { return Vec::new() };
-    let Some(guid) = c.interface() else { return Vec::new() };
+/// Reads the visible networks: one row per name, strongest signal, connected first. The
+/// error is Windows' own, for the network list only.
+fn read() -> Result<Vec<Network>, WIN32_ERROR> {
+    let Some(c) = Client::open() else { return Ok(Vec::new()) };
+    let Some(guid) = c.interface() else { return Ok(Vec::new()) };
     let mut out: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
-    if unsafe { WlanGetAvailableNetworkList(c.0, &guid, 0, None, &mut out) } != 0 || out.is_null() {
-        return Vec::new();
+    let err = unsafe { WlanGetAvailableNetworkList(c.0, &guid, 0, None, &mut out) };
+    if err != 0 {
+        return Err(WIN32_ERROR(err));
+    }
+    if out.is_null() {
+        return Ok(Vec::new());
     }
     let raw: Vec<Network> = unsafe {
         let n = (*out).dwNumberOfItems as usize;
@@ -269,7 +288,7 @@ fn read() -> Vec<Network> {
             .collect()
     };
     unsafe { WlanFreeMemory(out as _) };
-    tidy(raw)
+    Ok(tidy(raw))
 }
 
 /// Hidden names dropped, doubles merged, connected first, then by signal.
@@ -369,7 +388,7 @@ fn join(net: &Network, password: Option<&str>) -> bool {
 fn wait_connected(ssid: &str) -> bool {
     for _ in 0..12 {
         std::thread::sleep(Duration::from_millis(800));
-        if read().iter().any(|n| n.ssid == ssid && n.connected) {
+        if read().unwrap_or_default().iter().any(|n| n.ssid == ssid && n.connected) {
             return true;
         }
     }
@@ -388,7 +407,7 @@ mod tests {
     #[test]
     #[ignore]
     fn wlan_reads_the_networks_around() {
-        for n in read() {
+        for n in read().unwrap() {
             println!("{} {}% {:?} known={} connected={}", n.ssid, n.signal, n.auth, n.known, n.connected);
         }
     }

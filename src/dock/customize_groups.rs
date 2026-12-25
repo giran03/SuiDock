@@ -42,7 +42,7 @@ impl Chip {
 
     /// True when `query`, in lower case, is in what the chip says.
     pub fn matches(&self, query: &str) -> bool {
-        super::text_matches(&self.label, query) || super::text_matches(&self.about, query)
+        super::text_matches(&self.label, query) || super::text_matches(self.about, query)
     }
 }
 

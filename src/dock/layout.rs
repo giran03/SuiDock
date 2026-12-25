@@ -806,7 +806,7 @@ mod tests {
     use windows::Win32::Foundation::{HWND, RECT};
 
     fn slot(k: Kind) -> Slot {
-        Slot { w: widgets::create(k), rect: Rect::default(), inner: Rect::default(), nat_w: 0.0, visible: true }
+        Slot { w: widgets::create(k), rect: Rect::default(), inner: Rect::default(), nat_w: 0.0, visible: true, ink: Default::default() }
     }
 
     #[test]

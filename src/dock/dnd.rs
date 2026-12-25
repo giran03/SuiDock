@@ -150,7 +150,7 @@ pub fn move_widget_target(cfg: &mut Config, inline_id: Option<&str>, kind: Kind,
 
 /// True when the screen point `at` is on the dock occupying `window` (its shown rectangle) or
 /// just past its inner edge. Never reaches a neighbouring monitor.
-fn reaches(at: (i32, i32), window: RECT, monitor: RECT, edge: Edge, scale: f32) -> bool {
+pub(super) fn reaches(at: (i32, i32), window: RECT, monitor: RECT, edge: Edge, scale: f32) -> bool {
     let reach = (REACH * scale) as i32;
     let (top, bottom) = match edge {
         Edge::Bottom => (window.top - reach, monitor.bottom),
@@ -345,7 +345,7 @@ pub enum Verdict {
 }
 
 impl Verdict {
-    fn text(self) -> &'static str {
+    pub(super) fn text(self) -> &'static str {
         match self {
             Verdict::Away => "Drag onto the dock",
             Verdict::Add => "Release to add",
@@ -554,22 +554,6 @@ pub fn end_ghost(a: &mut App) {
     }
 }
 
-/// The card for a drag along dock `dock`, which previews the drop itself.
-pub(super) fn ghost_for(dock: isize, kind: Kind, verdict: Verdict) {
-    app::defer(move || {
-        app::with(|a| {
-            let Some(at) = cursor() else { return };
-            let Some(d) = std::iter::once(&a.dock).chain(a.extra.iter()).find(|d| d.hwnd.0 as isize == dock) else { return };
-            // Released or cancelled since this was queued.
-            if d.drag.is_none_or(|g| !g.active) {
-                return;
-            }
-            let (over, scale) = (Some((d.window, a.cfg.edge)), d.scale);
-            show_ghost(a, kind, verdict, at, over, scale);
-        });
-    });
-}
-
 /// A widget dragged out of Customize is wherever the pointer is now. Call deferred.
 pub fn drag_over(a: &mut App, kind: Kind) {
     let Some(at) = cursor() else { return };
@@ -714,7 +698,7 @@ mod tests {
 
     #[test]
     fn motion_comes_to_rest_on_the_layout() {
-        let slot = |k, x| Slot { w: widgets::create(k), rect: Rect::new(x, 0.0, 40.0, 40.0), inner: Rect::new(x, 0.0, 40.0, 40.0), nat_w: 40.0, visible: true };
+        let slot = |k, x| Slot { w: widgets::create(k), rect: Rect::new(x, 0.0, 40.0, 40.0), inner: Rect::new(x, 0.0, 40.0, 40.0), nat_w: 40.0, visible: true, ink: Default::default() };
         let mut zones = [vec![slot(Kind::Start, 10.0)], Vec::new(), Vec::new()];
         let mut capsules = vec![(Rect::new(4.0, 0.0, 52.0, 40.0), 0)];
         let mut m = Motion::from(&zones, &capsules);

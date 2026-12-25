@@ -78,6 +78,9 @@ impl Pixels {
 
 thread_local! {
     static WIC: Option<IWICImagingFactory> = unsafe {
+        // Tests end threads with no main one to keep COM loaded until the factory is let go.
+        #[cfg(test)]
+        let _ = windows::Win32::System::Com::CoIncrementMTAUsage();
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()
     };

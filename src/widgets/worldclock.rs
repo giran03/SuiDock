@@ -1,7 +1,8 @@
 //! World clocks. The user list `{label, tz}` lives in `cfg.opt("world_clock")`, where `tz` is
 //! a Windows time zone id ("Tokyo Standard Time"). Conversion uses the OS (no tz database
 //! crate): `EnumDynamicTimeZoneInformation` lists the zones on a worker thread at attach,
-//! `SystemTimeToTzSpecificLocalTimeEx` converts. The bar shows up to two "TOK 18:42" items;
+//! `SystemTimeToTzSpecificLocalTimeEx` converts. The bar shows up to two "TOK 18:42" items,
+//! or cycles through every clock one at a time;
 //! the panel lists all of them with the offset against local time and has an add row that
 //! filters the Windows zone list by display name.
 
@@ -23,7 +24,7 @@ use crate::render::text::{Align, Font};
 use crate::render::{Canvas, Pt, Rect};
 
 pub fn create(kind: Kind) -> Box<dyn Widget> {
-    Box::new(WorldClock { kind, zones: None })
+    Box::new(WorldClock { kind, zones: None, step: 0, held: None })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,11 +34,42 @@ pub struct Entry {
     pub tz: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorldCfg {
     pub zones: Vec<Entry>,
     pub show_offset: bool,
+    /// One clock at a time, moving through all of them.
+    pub cycle: bool,
+    pub cycle_secs: u32,
+}
+
+impl Default for WorldCfg {
+    fn default() -> Self {
+        WorldCfg { zones: Vec::new(), show_offset: false, cycle: false, cycle_secs: 10 }
+    }
+}
+
+/// The intervals the settings offer, in seconds.
+pub const CYCLE_SECS: [u32; 4] = [5, 10, 30, 60];
+/// How long one clock takes to slide out for the next.
+const SLIDE_MS: u64 = 300;
+
+impl WorldCfg {
+    fn interval_ms(&self) -> u64 {
+        u64::from(self.cycle_secs.clamp(2, 3600)) * 1000
+    }
+}
+
+/// The clock showing at `now_ms`, `step` turns of the wheel past where time alone puts it.
+fn cycle_index(now_ms: u64, interval_ms: u64, step: i64, n: usize) -> usize {
+    ((now_ms / interval_ms) as i64 + step).rem_euclid(n.max(1) as i64) as usize
+}
+
+/// "+1d" or "-1d" when it is another day there.
+fn day_shift(there: NaiveDate, here: NaiveDate) -> Option<String> {
+    let d = (there - here).num_days();
+    (d != 0).then(|| format!("{d:+}d"))
 }
 
 #[derive(Clone)]
@@ -153,6 +185,12 @@ fn fmt_clock(t: &NaiveDateTime, h24: bool) -> String {
     t.format(if h24 { "%H:%M" } else { "%-I:%M %p" }).to_string()
 }
 
+/// Whole minutes between two wall clocks. Rounded: `there` has no milliseconds, so
+/// cutting the difference short would show +1 h as "+0:59 h".
+fn offset_minutes(there: NaiveDateTime, here: NaiveDateTime) -> i64 {
+    ((there - here).num_milliseconds() as f64 / 60_000.0).round() as i64
+}
+
 /// One resolved row.
 struct Row {
     label: String,
@@ -168,7 +206,7 @@ fn resolve(entries: &[Entry], zones: &[ZoneInfo], now: DateTime<Local>) -> Vec<O
         .map(|e| {
             let z = zones.iter().find(|z| z.id.eq_ignore_ascii_case(&e.tz))?;
             let time = time_in(z, utc)?;
-            let offset = (time - here).num_minutes();
+            let offset = offset_minutes(time, here);
             Some(Row { label: e.label.clone(), time, offset })
         })
         .collect()
@@ -179,7 +217,13 @@ fn resolve(entries: &[Entry], zones: &[ZoneInfo], now: DateTime<Local>) -> Vec<O
 pub struct WorldClock {
     kind: Kind,
     zones: Option<Rc<Vec<ZoneInfo>>>,
+    /// Cycling: wheel turns away from the time-given clock.
+    step: i64,
+    /// Cycling: the clock held still while the pointer is over the widget.
+    held: Option<usize>,
 }
+
+const ICON: f32 = 15.0;
 
 impl WorldClock {
     fn items(&self, env: &Env) -> Vec<String> {
@@ -199,6 +243,64 @@ impl WorldClock {
     }
 }
 
+impl WorldClock {
+    /// Every clock, when the widget shows one at a time and there is one to show.
+    fn cycling(&self, env: &Env) -> Option<(WorldCfg, Vec<Row>)> {
+        let cfg = env.cfg.opt::<WorldCfg>(self.kind.id());
+        if !cfg.cycle {
+            return None;
+        }
+        let rows: Vec<Row> = resolve(&cfg.zones, self.zones.as_ref()?, env.now).into_iter().flatten().collect();
+        (!rows.is_empty()).then_some((cfg, rows))
+    }
+
+    fn shown(&self, cfg: &WorldCfg, n: usize, now: DateTime<Local>) -> usize {
+        self.held.filter(|i| *i < n).unwrap_or_else(|| cycle_index(now.timestamp_millis().max(0) as u64, cfg.interval_ms(), self.step, n))
+    }
+
+    /// How far into a slide the widget is, None when it holds still.
+    fn slide(&self, cfg: &WorldCfg, n: usize, now: DateTime<Local>) -> Option<f32> {
+        let into = now.timestamp_millis().max(0) as u64 % cfg.interval_ms();
+        (n > 1 && self.held.is_none() && into < SLIDE_MS).then(|| into as f32 / SLIDE_MS as f32)
+    }
+
+    /// The name line and the time line of one clock. A low bar puts both on one line.
+    fn lines(cfg: &WorldCfg, row: &Row, env: &Env) -> (String, String) {
+        let mut name = row.label.clone();
+        if cfg.show_offset {
+            name = format!("{name} {}", fmt_offset(row.offset));
+        }
+        if let Some(d) = day_shift(row.time.date(), env.now.date_naive()) {
+            name = format!("{name} {d}");
+        }
+        (name, fmt_clock(&row.time, env.cfg.clock_24h))
+    }
+
+    fn one_width(cfg: &WorldCfg, row: &Row, env: &Env) -> f32 {
+        let (name, time) = Self::lines(cfg, row, env);
+        let text = if env.bar >= 40.0 {
+            env.measure(&name, Font::Text, 10.5, 500).max(env.measure(&time, Font::Text, 13.0, 600))
+        } else {
+            env.measure(&format!("{name}  {time}"), Font::Text, 12.5, 600)
+        };
+        (5.0 + ICON + 6.0 + text + 7.0).ceil()
+    }
+
+    fn draw_one(cv: &mut Canvas, r: Rect, cfg: &WorldCfg, row: &Row, env: &Env) {
+        let (name, time) = Self::lines(cfg, row, env);
+        let icon = if is_day(row.time.hour()) { "wb_sunny" } else { "bedtime" };
+        cv.icon(icon, r.x + 5.0 + ICON / 2.0, r.cy(), ICON, env.t.icon2(), false);
+        let x = r.x + 5.0 + ICON + 6.0;
+        let w = (r.right() - x).max(0.0);
+        if env.bar >= 40.0 {
+            cv.text(&name, Rect::new(x, r.cy() - 15.0, w, 14.0), 10.5, 500, env.t.text2, Align::Leading);
+            cv.text(&time, Rect::new(x, r.cy() - 1.0, w, 17.0), 13.0, 600, env.t.text, Align::Leading);
+        } else {
+            cv.text(&format!("{name}  {time}"), Rect::new(x, r.y, w, r.h), 12.5, 600, env.t.text, Align::Leading);
+        }
+    }
+}
+
 impl Widget for WorldClock {
     fn kind(&self) -> Kind {
         self.kind
@@ -209,7 +311,11 @@ impl Widget for WorldClock {
         std::thread::spawn(move || events::post_data(kind, ZoneList(enumerate_zones())));
     }
 
-    fn width(&self, env: &Env, _max: f32) -> f32 {
+    fn width(&self, env: &Env, max: f32) -> f32 {
+        // As wide as the widest clock, so the dock holds still while they change.
+        if let Some((cfg, rows)) = self.cycling(env) {
+            return rows.iter().map(|r| Self::one_width(&cfg, r, env)).fold(0.0, f32::max).min(max);
+        }
         let items = self.items(env);
         if items.is_empty() {
             return icon_cell(env);
@@ -219,9 +325,24 @@ impl Widget for WorldClock {
     }
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
+        if let Some((cfg, rows)) = self.cycling(env) {
+            let i = self.shown(&cfg, rows.len(), env.now);
+            let Some(p) = self.slide(&cfg, rows.len(), env.now) else {
+                Self::draw_one(cv, r, &cfg, &rows[i], env);
+                return;
+            };
+            // The last one leaves upward as the next rises into its place.
+            let p = 1.0 - (1.0 - p).powi(3);
+            let last = &rows[(i + rows.len() - 1) % rows.len()];
+            cv.clip(r);
+            Self::draw_one(cv, Rect { y: r.y - p * r.h, ..r }, &cfg, last, env);
+            Self::draw_one(cv, Rect { y: r.y + (1.0 - p) * r.h, ..r }, &cfg, &rows[i], env);
+            cv.unclip();
+            return;
+        }
         let items = self.items(env);
         if items.is_empty() {
-            cv.icon("public", r.cx(), r.cy(), env.icon, env.t.text2, false);
+            cv.icon("public", r.cx(), r.cy(), env.icon, env.t.icon2(), false);
             return;
         }
         let mut x = r.x + 5.0;
@@ -238,6 +359,38 @@ impl Widget for WorldClock {
             panel::open(self.kind, Box::new(p));
         }
         false
+    }
+
+    fn wheel(&mut self, delta: f32, _at: Pt, _r: Rect, env: &Env) -> bool {
+        let Some((cfg, rows)) = self.cycling(env) else { return false };
+        // Toward the user is the next clock.
+        let by = if delta < 0.0 { 1 } else { -1 };
+        let next = (self.shown(&cfg, rows.len(), env.now) as i64 + by).rem_euclid(rows.len() as i64) as usize;
+        self.held = Some(next);
+        true
+    }
+
+    fn hover(&mut self, at: Option<Pt>, _r: Rect, env: &Env) -> bool {
+        let Some((cfg, rows)) = self.cycling(env) else {
+            self.held = None;
+            return false;
+        };
+        if at.is_some() {
+            if self.held.is_none() {
+                self.held = Some(self.shown(&cfg, rows.len(), env.now));
+            }
+            return false;
+        }
+        // Carry on from the clock that was showing.
+        let Some(held) = self.held.take() else { return false };
+        let base = cycle_index(env.now.timestamp_millis().max(0) as u64, cfg.interval_ms(), 0, rows.len());
+        self.step = held as i64 - base as i64;
+        false
+    }
+
+    fn frame_ms(&self, env: &Env) -> Option<u32> {
+        let (cfg, rows) = self.cycling(env)?;
+        self.slide(&cfg, rows.len(), env.now).map(|_| 16)
     }
 
     fn tooltip(&self, _at: Pt, _r: Rect, env: &Env) -> Option<String> {
@@ -262,20 +415,27 @@ impl Widget for WorldClock {
     }
 
     fn tick_ms(&self, env: &Env) -> Option<u32> {
-        (!env.cfg.opt::<WorldCfg>(self.kind.id()).zones.is_empty()).then(|| ms_to_boundary(env.now.second(), env.now.timestamp_subsec_millis(), false))
+        let cfg = env.cfg.opt::<WorldCfg>(self.kind.id());
+        let minute = ms_to_boundary(env.now.second(), env.now.timestamp_subsec_millis(), false);
+        let next = cfg.interval_ms() - env.now.timestamp_millis().max(0) as u64 % cfg.interval_ms();
+        (!cfg.zones.is_empty()).then(|| if cfg.cycle && cfg.zones.len() > 1 { minute.min(next as u32) } else { minute })
     }
 
     fn menu(&self, env: &Env) -> Vec<MenuItem> {
         let cfg = env.cfg.opt::<WorldCfg>(self.kind.id());
-        vec![MenuItem::new(1, "Show UTC offset", cfg.show_offset)]
+        vec![MenuItem::new(1, "Show UTC offset", cfg.show_offset), MenuItem::new(2, "Cycle through clocks", cfg.cycle)]
     }
 
     fn menu_pick(&mut self, id: u32, _env: &Env) -> bool {
-        if id == 1 {
+        if id == 1 || id == 2 {
             let kind_id = self.kind.id();
             crate::app::update_config(move |c| {
                 let mut v: WorldCfg = c.opt(kind_id);
-                v.show_offset = !v.show_offset;
+                if id == 1 {
+                    v.show_offset = !v.show_offset;
+                } else {
+                    v.cycle = !v.cycle;
+                }
                 c.set_opt(kind_id, &v);
             });
         }
@@ -289,6 +449,8 @@ const W: f32 = 340.0;
 const TOP: f32 = 44.0;
 const MATCH_H: f32 = 30.0;
 const MAX_MATCHES: usize = 5;
+/// More would not fit on a small screen.
+const MAX_CLOCKS: usize = 12;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Hit {
@@ -310,7 +472,25 @@ impl WorldPanel {
     }
 
     fn matches(&self) -> Vec<usize> {
+        if self.full() {
+            return Vec::new();
+        }
         self.zones.as_ref().map(|z| filter_zones(z, &self.field.text, MAX_MATCHES)).unwrap_or_default()
+    }
+
+    fn full(&self) -> bool {
+        self.entries.len() >= MAX_CLOCKS
+    }
+
+    /// Said under the field when what was typed leads nowhere.
+    fn dead_end(&self) -> Option<&'static str> {
+        if self.zones.is_none() || self.field.text.trim().is_empty() {
+            None
+        } else if self.full() {
+            Some("Remove a clock to add another")
+        } else {
+            self.matches().is_empty().then_some("No matching time zone")
+        }
     }
 
     fn list_h(&self) -> f32 {
@@ -352,6 +532,11 @@ impl WorldPanel {
         });
     }
 
+    fn add_match(&mut self, i: usize) -> bool {
+        let zone = self.matches().get(i).and_then(|zi| self.zones.as_ref().map(|z| z[*zi].clone()));
+        zone.map(|z| self.add(&z)).is_some()
+    }
+
     fn add(&mut self, zone: &ZoneInfo) {
         if !self.entries.iter().any(|e| e.tz == zone.id) {
             self.entries.push(Entry { label: city_from_display(&zone.display), tz: zone.id.clone() });
@@ -363,7 +548,8 @@ impl WorldPanel {
 
 impl Panel for WorldPanel {
     fn size(&self, _env: &Env) -> (f32, f32) {
-        let m = self.matches().len() as f32 * MATCH_H + if self.matches().is_empty() { 0.0 } else { 6.0 };
+        let lines = self.matches().len() + usize::from(self.dead_end().is_some());
+        let m = lines as f32 * MATCH_H + if lines == 0 { 0.0 } else { 6.0 };
         (W, TOP + self.list_h() + 10.0 + 34.0 + m + 14.0)
     }
 
@@ -396,6 +582,10 @@ impl Panel for WorldPanel {
         let f = self.field_rect(r);
         let placeholder = if self.zones.is_some() { "Add a time zone (e.g. tokyo)" } else { "Loading time zones\u{2026}" };
         self.field.draw(cv, f, placeholder, true, env);
+        if let Some(why) = self.dead_end() {
+            let line = self.match_rect(r, 0);
+            cv.text(why, line, ui::SMALL + 0.5, 400, t.text3, Align::Center);
+        }
         if let Some(z) = &self.zones {
             for (i, zi) in self.matches().into_iter().enumerate() {
                 let mr = self.match_rect(r, i);
@@ -403,6 +593,10 @@ impl Panel for WorldPanel {
                 cv.icon("add", mr.x + 14.0, mr.cy(), 16.0, t.accent, false);
                 cv.text(&z[zi].display, Rect::new(mr.x + 28.0, mr.y, mr.w - 34.0, mr.h), ui::SMALL + 0.5, 400, t.text, Align::Leading);
             }
+        }
+        // Last, so it lies over the list.
+        if let Some(Hit::Delete(i)) = self.hover {
+            ui::tip(cv, self.delete_rect(r, i), "Remove", r, env);
         }
     }
 
@@ -416,10 +610,7 @@ impl Panel for WorldPanel {
                 self.persist();
             }
             Some(Hit::Match(i)) => {
-                let zone = self.matches().get(i).and_then(|zi| self.zones.as_ref().map(|z| z[*zi].clone()));
-                if let Some(z) = zone {
-                    self.add(&z);
-                }
+                self.add_match(i);
             }
             None => return Reply::None,
         }
@@ -434,6 +625,9 @@ impl Panel for WorldPanel {
     }
 
     fn key(&mut self, vk: u16, mods: Mods, _env: &Env) -> Reply {
+        if vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN.0 {
+            return Reply::redraw(self.add_match(0));
+        }
         Reply::redraw(self.field.key(vk, mods))
     }
 
@@ -488,6 +682,14 @@ mod tests {
     }
 
     #[test]
+    fn a_leftover_fraction_of_a_second_does_not_cost_a_minute() {
+        let here = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap().and_hms_milli_opt(13, 0, 0, 700).unwrap();
+        let there = here.date().and_hms_opt(14, 0, 0).unwrap();
+        assert_eq!(offset_minutes(there, here), 60);
+        assert_eq!(offset_minutes(here.date().and_hms_opt(12, 0, 0).unwrap(), here), -60);
+    }
+
+    #[test]
     fn offsets() {
         assert_eq!(fmt_offset(0), "same time");
         assert_eq!(fmt_offset(480), "+8 h");
@@ -510,6 +712,47 @@ mod tests {
     }
 
     #[test]
+    fn cycling_visits_every_clock_in_turn() {
+        let at: Vec<usize> = (0..4).map(|t| cycle_index(t * 10_000, 10_000, 0, 3)).collect();
+        assert_eq!(at, vec![0, 1, 2, 0]);
+        assert_eq!(cycle_index(0, 10_000, -1, 3), 2);
+        assert_eq!(cycle_index(5_000, 10_000, 0, 0), 0);
+        let day = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        assert_eq!(day_shift(day.succ_opt().unwrap(), day), Some("+1d".into()));
+        assert_eq!(day_shift(day.pred_opt().unwrap(), day), Some("-1d".into()));
+        assert_eq!(day_shift(day, day), None);
+    }
+
+    /// `SUIDOCK_FRAMES=<dir> cargo test world_cycle_snapshots -- --ignored`
+    #[test]
+    #[ignore]
+    fn world_cycle_snapshots() {
+        let Some(dir) = std::env::var_os("SUIDOCK_FRAMES") else { return };
+        let gpu = crate::render::Gpu::new(false).unwrap();
+        let mut cfg = crate::config::Config::default();
+        let zones = [("Tokyo", "Tokyo Standard Time"), ("London", "GMT Standard Time"), ("New York", "Eastern Standard Time")];
+        let entries = zones.map(|(l, z)| Entry { label: l.into(), tz: z.into() }).to_vec();
+        cfg.set_opt(Kind::WorldClock.id(), &WorldCfg { zones: entries, show_offset: true, cycle: true, cycle_secs: 10 });
+        let env = crate::widgets::focus::test_env(&crate::theme::DARK, &cfg);
+        let w = WorldClock { kind: Kind::WorldClock, zones: Some(Rc::new(enumerate_zones())), step: 0, held: None };
+        let target = crate::dock::pulse::render_check::Target::new(&gpu, 1000, 128, 2.0);
+        target.paint(&gpu, None, &|_| {
+            let mut cv = Canvas::new(&gpu, 2.0);
+            cv.fill_rect(Rect::new(0.0, 0.0, 500.0, 64.0), env.t.surface_solid);
+            let (cfg, rows) = w.cycling(&env).unwrap();
+            let mut x = 10.0;
+            for row in &rows {
+                let r = Rect::new(x, 8.0, w.width(&env, 300.0), env.bar - 8.0);
+                cv.stroke_rrect(r, 8.0, env.t.line, 1.0);
+                WorldClock::draw_one(&mut cv, r, &cfg, row, &env);
+                x = r.right() + 12.0;
+            }
+        });
+        std::fs::write(std::path::Path::new(&dir).join("world_1000x128.bgra"), target.pixels(&gpu)).unwrap();
+        std::mem::forget(gpu);
+    }
+
+    #[test]
     fn world_cfg_defaults_and_serde() {
         let def = WorldCfg::default();
         assert!(def.zones.is_empty());
@@ -519,7 +762,10 @@ mod tests {
         assert_eq!(partial.zones.len(), 1);
         assert!(!partial.show_offset);
 
-        let custom = WorldCfg { zones: vec![Entry { label: "Tokyo".into(), tz: "Tokyo Standard Time".into() }], show_offset: true };
+        assert!(!partial.cycle);
+        assert_eq!(partial.cycle_secs, 10);
+
+        let custom = WorldCfg { zones: vec![Entry { label: "Tokyo".into(), tz: "Tokyo Standard Time".into() }], show_offset: true, cycle: true, cycle_secs: 30 };
         let back: WorldCfg = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
         assert_eq!(back, custom);
     }

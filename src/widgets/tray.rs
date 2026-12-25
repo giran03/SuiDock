@@ -12,9 +12,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 
 use super::{icon_cell, ui, Btn, Env, Kind, MenuItem, Mods, Note, Widget};
 use crate::app;
+use crate::bar::app_pins::{self, AppRef};
 use crate::config::Edge;
 use crate::dock::menu;
 use crate::dock::panel::{self, Panel, Reply};
+use crate::dock::sprite;
 use crate::events::Event;
 use crate::theme;
 use crate::render::text::Align;
@@ -27,6 +29,9 @@ const M_INTERCEPT: u32 = 1;
 const PM_PIN: u32 = 1;
 const PM_APP_MENU: u32 = 2;
 const PM_DOCK_PIN: u32 = 3;
+/// In both menus of a tray icon.
+const BAR_PIN: u32 = 20;
+const BAR_UNPIN: u32 = 21;
 
 const DP_UNPIN: u32 = 1;
 const DP_LEFT: u32 = 2;
@@ -302,7 +307,8 @@ fn drop_dest(own: Kind, target: Option<(Kind, Pt, Rect)>, env: &Env) -> Option<D
     let slot = if kind == own { cells.floor() } else { cells.round() } as usize;
     match kind {
         Kind::TrayPins => Some(Dest::Outside(slot)),
-        Kind::Tray if at.x >= r.right() - icon_cell(env) => Some(Dest::Hide),
+        // On the chevron: in beside it, the last place of the tray bar (see `drop_icon`).
+        Kind::Tray if at.x >= r.right() - icon_cell(env) => Some(Dest::Bar(usize::MAX)),
         Kind::Tray => Some(Dest::Bar(slot)),
         _ => None,
     }
@@ -312,40 +318,65 @@ fn dest_hint(own: Kind, dest: Dest) -> Option<&'static str> {
     match (own, dest) {
         (Kind::TrayPins, Dest::Outside(_)) | (Kind::Tray, Dest::Bar(_)) => None,
         (_, Dest::Outside(_)) => Some("Pin outside tray"),
-        (_, Dest::Bar(_)) => Some("Move to tray bar"),
+        (_, Dest::Bar(_)) => Some("Move left of the chevron"),
         (_, Dest::Hide) => Some("Unpin"),
     }
 }
 
-/// Draws a row of icons, with the dragged one under the pointer and the others making room
-/// while it is over the row.
-fn draw_row(cv: &mut Canvas, icons: &[TrayIcon], r: Rect, drag: Option<&IconDrag>, env: &Env) {
+/// Where the dragged icon is in `icons`, and where it would go in this row. `tail` is what
+/// follows the icons and counts as their end: the tray bar's chevron.
+fn row_move(icons: &[TrayIcon], r: Rect, d: &IconDrag, tail: f32, env: &Env) -> Option<(usize, usize, bool)> {
+    let from = icons.iter().position(|ic| tray::pin_matches(&d.key, ic))?;
+    let cell = bar_cell_size(env);
+    let over = Rect::new(r.x, r.y, cell * icons.len() as f32 + tail, r.h).contains(d.at);
+    let to = if over { (((d.at.x - r.x) / cell) as usize).min(icons.len() - 1) } else { from };
+    Some((from, to, over))
+}
+
+/// The picked-up icon, larger, centred in `r`.
+fn draw_dragged(cv: &mut Canvas, icons: &[TrayIcon], r: Rect, drag: Option<&IconDrag>, env: &Env) {
+    let Some(d) = drag else { return };
+    if let Some(ic) = icons.iter().find(|ic| tray::pin_matches(&d.key, ic)) {
+        draw_icon(cv, ic, r.cx(), r.cy(), bar_icon_size(env) * 1.15, env);
+    }
+}
+
+/// The middle of the cell the dragged icon takes if let go over `target`.
+fn row_home(own: Kind, icons: &[TrayIcon], r: Rect, drag: Option<&IconDrag>, env: &Env, target: Option<(Kind, Pt, Rect)>) -> Option<Pt> {
+    let tail = if own == Kind::Tray { icon_cell(env) } else { 0.0 };
+    let (from, to, over) = row_move(icons, r, drag?, tail, env)?;
+    let i = if over {
+        to
+    } else if drop_dest(own, target, env).is_some() {
+        return None;
+    } else {
+        from
+    };
+    Some(Pt { x: r.x + bar_cell_size(env) * (i as f32 + 0.5), y: r.cy() })
+}
+
+/// Draws a row of icons. The dragged one is left out (its picture is under the pointer) and
+/// the others make room for it while it is over the row.
+fn draw_row(cv: &mut Canvas, icons: &[TrayIcon], r: Rect, drag: Option<&IconDrag>, tail: f32, env: &Env) {
     let cell = bar_cell_size(env);
     let size = bar_icon_size(env);
     let center = |i: usize| r.x + cell * (i as f32 + 0.5);
-    let dragged = drag.filter(|d| d.active).and_then(|d| Some(d).zip(icons.iter().position(|ic| tray::pin_matches(&d.key, ic))));
-    let Some((d, from)) = dragged else {
+    let carried = |ic: &TrayIcon| tray::pin_key(ic).is_some_and(|k| sprite::carries(env.hwnd, 't', &k));
+    let Some((from, to, _)) = drag.filter(|d| d.active).and_then(|d| row_move(icons, r, d, tail, env)) else {
         for (i, ic) in icons.iter().enumerate() {
-            draw_icon(cv, ic, center(i), r.cy(), size, env);
+            // Still on its way back.
+            if !carried(ic) {
+                draw_icon(cv, ic, center(i), r.cy(), size, env);
+            }
         }
         return;
     };
-    let over = Rect::new(r.x, r.y, cell * icons.len() as f32, r.h).contains(d.at);
-    let to = if over { (((d.at.x - r.x) / cell) as usize).min(icons.len() - 1) } else { from };
     let mut order: Vec<usize> = (0..icons.len()).filter(|&i| i != from).collect();
     order.insert(to, from);
     for (pos, &i) in order.iter().enumerate() {
         if i != from {
             draw_icon(cv, &icons[i], center(pos), r.cy(), size, env);
         }
-    }
-    if over {
-        let x = d.at.x.clamp(center(0), center(icons.len() - 1));
-        draw_icon(cv, &icons[from], x, r.cy(), size * 1.12, env);
-    } else {
-        cv.push_opacity(0.35);
-        draw_icon(cv, &icons[from], center(from), r.cy(), size, env);
-        cv.pop_opacity();
     }
 }
 
@@ -536,7 +567,7 @@ fn classify(st: &St, id: IconId) -> Click {
 fn bar_icon_size(env: &Env) -> f32 {
     let o = opts(env);
     if o.custom_style {
-        o.clamped_bar_icon_size()
+        o.clamped_bar_icon_size() * super::icon_zoom(env)
     } else {
         (env.icon * 0.78).clamp(13.0, 28.0)
     }
@@ -562,7 +593,7 @@ fn draw_bar_pill(cv: &mut Canvas, r: Rect, env: &Env) {
 fn draw_icon(cv: &Canvas, ic: &TrayIcon, cx: f32, cy: f32, size: f32, env: &Env) {
     match &ic.pixels {
         Some(px) => cv.image(&ic.image_key(), px, Rect::new(cx - size / 2.0, cy - size / 2.0, size, size), 0.0),
-        None => cv.icon("apps", cx, cy, size * 0.85, env.t.text3, false),
+        None => cv.icon("apps", cx, cy, size * 0.85, env.t.icon3(), false),
     }
 }
 
@@ -618,9 +649,9 @@ impl Widget for Tray {
         draw_bar_pill(cv, r, env);
         let cell = Self::cell(env);
         let shown = self.shown(env, r.w);
-        draw_row(cv, &shown, r, self.drag.as_ref(), env);
+        draw_row(cv, &shown, r, self.drag.as_ref(), icon_cell(env), env);
         let cx = r.x + shown.len() as f32 * cell + icon_cell(env) / 2.0;
-        cv.icon(self.chevron(env), cx, r.cy(), env.icon, env.t.text2, false);
+        cv.icon(self.chevron(env), cx, r.cy(), env.icon, env.t.icon2(), false);
     }
 
     fn press(&mut self, at: Option<Pt>, r: Rect, env: &Env) -> bool {
@@ -635,6 +666,23 @@ impl Widget for Tray {
 
     fn dragging(&self) -> bool {
         self.drag.as_ref().is_some_and(|d| d.active)
+    }
+
+    fn drag_item(&self) -> Option<String> {
+        self.drag.as_ref().filter(|d| d.active).map(|d| d.key.clone())
+    }
+
+    fn draw_item(&self, cv: &mut Canvas, r: Rect, env: &Env) {
+        draw_dragged(cv, &tray::icons(), r, self.drag.as_ref(), env);
+    }
+
+    fn item_home(&self, r: Rect, env: &Env, target: Option<(Kind, Pt, Rect)>) -> Option<Pt> {
+        row_home(Kind::Tray, &self.shown(env, r.w), r, self.drag.as_ref(), env, target)
+    }
+
+    fn drag_off(&mut self) -> bool {
+        // Off every cell, so the row closes up as it was.
+        self.drag.as_mut().is_some_and(|d| d.moved(Pt { x: -1.0e6, y: -1.0e6 }))
     }
 
     fn drop_hint(&self, target: Option<(Kind, Pt, Rect)>, env: &Env) -> Option<&'static str> {
@@ -697,8 +745,7 @@ impl Widget for Tray {
 
     fn tooltip(&self, at: Pt, r: Rect, env: &Env) -> Option<String> {
         match self.hit(at, r, env) {
-            Some(ic) if !ic.tip.is_empty() => Some(ic.tip),
-            Some(_) => None,
+            Some(ic) => pin_tip(&ic),
             None => Some("Show tray icons".into()),
         }
     }
@@ -777,7 +824,7 @@ impl Widget for TrayPins {
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
         draw_bar_pill(cv, r, env);
-        draw_row(cv, &self.shown(env, r.w), r, self.drag.as_ref(), env);
+        draw_row(cv, &self.shown(env, r.w), r, self.drag.as_ref(), 0.0, env);
     }
 
     fn host_kinds(&mut self, kinds: &[Kind]) {
@@ -796,6 +843,23 @@ impl Widget for TrayPins {
 
     fn dragging(&self) -> bool {
         self.drag.as_ref().is_some_and(|d| d.active)
+    }
+
+    fn drag_item(&self) -> Option<String> {
+        self.drag.as_ref().filter(|d| d.active).map(|d| d.key.clone())
+    }
+
+    fn draw_item(&self, cv: &mut Canvas, r: Rect, env: &Env) {
+        draw_dragged(cv, &tray::icons(), r, self.drag.as_ref(), env);
+    }
+
+    fn item_home(&self, r: Rect, env: &Env, target: Option<(Kind, Pt, Rect)>) -> Option<Pt> {
+        row_home(Kind::TrayPins, &self.shown(env, r.w), r, self.drag.as_ref(), env, target)
+    }
+
+    fn drag_off(&mut self) -> bool {
+        // Off every cell, so the row closes up as it was.
+        self.drag.as_mut().is_some_and(|d| d.moved(Pt { x: -1.0e6, y: -1.0e6 }))
     }
 
     fn drop_hint(&self, target: Option<(Kind, Pt, Rect)>, env: &Env) -> Option<&'static str> {
@@ -845,7 +909,7 @@ impl Widget for TrayPins {
     }
 
     fn tooltip(&self, at: Pt, r: Rect, env: &Env) -> Option<String> {
-        self.hit(at, r, env).filter(|ic| !ic.tip.is_empty()).map(|ic| ic.tip)
+        self.hit(at, r, env).and_then(|ic| pin_tip(&ic))
     }
 
     fn notify(&mut self, n: &Note, _env: &Env) -> bool {
@@ -1190,6 +1254,39 @@ fn ensure_tray_pins_widget() {
     });
 }
 
+/// The app behind a tray icon, for the Command Bar's pins. Icons of Windows itself (sound,
+/// network, security) have no app of their own to open.
+fn icon_app(ic: &TrayIcon) -> Option<AppRef> {
+    let windows = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+    if in_folder(&ic.exe, &windows) {
+        return None;
+    }
+    AppRef::new(&crate::sensors::mixer::program_name(&ic.exe), "", &ic.exe, "")
+}
+
+fn in_folder(file: &str, folder: &str) -> bool {
+    let folder = format!("{}\\", folder.trim_end_matches('\\').to_lowercase());
+    file.to_lowercase().starts_with(&folder)
+}
+
+fn bar_pin_item(menu: &mut menu::Context, app: Option<&AppRef>) {
+    match app {
+        Some(a) if app_pins::is_pinned(a) => menu.item(BAR_UNPIN, "keep_off", "Unpin from Command Bar"),
+        Some(_) => menu.item(BAR_PIN, "search", "Pin to Command Bar"),
+        None => {}
+    }
+}
+
+/// True when `cmd` was the Command Bar entry.
+fn run_bar_pin(cmd: u32, app: Option<&AppRef>) -> bool {
+    match (cmd, app) {
+        (BAR_PIN, Some(a)) => app_pins::pin(a),
+        (BAR_UNPIN, Some(a)) => app_pins::unpin(a),
+        _ => return false,
+    }
+    true
+}
+
 fn show_menu(_st: St, ic: TrayIcon, screen: (i32, i32)) {
     let key = tray::pin_key(&ic);
     let prefs = load_prefs();
@@ -1207,10 +1304,18 @@ fn show_menu(_st: St, ic: TrayIcon, screen: (i32, i32)) {
         } else {
             menu.item(PM_PIN, "keep", "Pin to tray bar");
         }
+    }
+    let app = icon_app(&ic);
+    bar_pin_item(&mut menu, app.as_ref());
+    if key.is_some() || app.is_some() {
         menu.sep();
     }
     menu.item(PM_APP_MENU, "more_horiz", "App menu");
-    menu.open(screen, move |cmd| run_menu(ic, key, cmd, screen));
+    menu.open(screen, move |cmd| {
+        if !run_bar_pin(cmd, app.as_ref()) {
+            run_menu(ic, key, cmd, screen);
+        }
+    });
 }
 
 fn run_menu(ic: TrayIcon, key: Option<String>, cmd: u32, screen: (i32, i32)) {
@@ -1247,6 +1352,11 @@ fn run_menu(ic: TrayIcon, key: Option<String>, cmd: u32, screen: (i32, i32)) {
     }
 }
 
+/// The last place an icon can be dropped into among `others` and still show, `max` at most.
+fn last_place(max: usize, others: usize) -> usize {
+    others.min(max.saturating_sub(1))
+}
+
 /// Applies the drop of the icon `key`, dragged out of the `own` widget onto `target`.
 fn drop_icon(key: &str, own: Kind, target: Option<(Kind, Pt, Rect)>, has_tray: bool, env: &Env) {
     let (Some(dest), Some((kind, _, r))) = (drop_dest(own, target, env), target) else { return };
@@ -1266,6 +1376,11 @@ fn drop_icon(key: &str, own: Kind, target: Option<(Kind, Pt, Rect)>, has_tray: b
         }
     };
     let shown: Vec<String> = row.iter().filter(|k| !k.eq_ignore_ascii_case(key)).cloned().collect();
+    // Within what the bar shows, so the icon is seen; the one it pushes out stays pinned.
+    let dest = match dest {
+        Dest::Bar(at) => Dest::Bar(at.min(last_place(opts(env).clamped_max_bar_pins(), shown.len()))),
+        other => other,
+    };
     // Dropped back where it was: leave the pins as they are.
     let from = row.iter().position(|k| k.eq_ignore_ascii_case(key));
     if let (true, Some(from), Dest::Outside(at) | Dest::Bar(at)) = (kind == own, from, dest) {
@@ -1325,6 +1440,16 @@ fn icon_title(ic: &TrayIcon) -> String {
     }
 }
 
+/// What hovering a pinned icon says: its tooltip on one line, and how to reach its menu.
+fn pin_tip(ic: &TrayIcon) -> Option<String> {
+    let tip = ic.tip.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+    if tray::pin_key(ic).is_none() {
+        return Some(tip).filter(|t| !t.is_empty());
+    }
+    let name = if tip.is_empty() { icon_title(ic) } else { tip };
+    Some(format!("{name}{}Shift+right-click for pin options", crate::dock::HINT_SEP))
+}
+
 /// The Shift+right-click menu of a pinned icon on the dock.
 fn show_pin_menu(ic: TrayIcon, row: Row, screen: (i32, i32)) {
     let Some(key) = tray::pin_key(&ic) else { return };
@@ -1344,11 +1469,17 @@ fn show_pin_menu(ic: TrayIcon, row: Row, screen: (i32, i32)) {
     } else if row.has_tray {
         menu.item(DP_TO_TRAY, "expand_less", "Move to tray bar");
     }
+    let app = icon_app(&ic);
+    bar_pin_item(&mut menu, app.as_ref());
     menu.sep();
     menu.item(DP_APP_MENU, "more_horiz", "App menu");
     menu.item(DP_SETTINGS, "tune", "Tray settings...");
     menu.customize_dock();
-    menu.open(screen, move |cmd| run_pin_menu(ic, key, row, cmd, screen));
+    menu.open(screen, move |cmd| {
+        if !run_bar_pin(cmd, app.as_ref()) {
+            run_pin_menu(ic, key, row, cmd, screen);
+        }
+    });
 }
 
 fn run_pin_menu(ic: TrayIcon, key: String, row: Row, cmd: u32, screen: (i32, i32)) {
@@ -1395,6 +1526,14 @@ fn run_pin_menu(ic: TrayIcon, key: String, row: Row, cmd: u32, screen: (i32, i32
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_icon_dropped_on_the_chevron_stays_in_view() {
+        // A full bar of three: it takes the last place, not one past it.
+        assert_eq!(last_place(3, 3), 2);
+        assert_eq!(last_place(6, 2), 2);
+        assert_eq!(last_place(0, 0), 0);
+    }
+
     fn icon(exe: &str, uid: u32) -> TrayIcon {
         TrayIcon { exe: exe.into(), uid, ..Default::default() }
     }
@@ -1407,6 +1546,14 @@ mod tests {
         assert_eq!(got, vec!["c.exe", "a.exe"]);
         assert_eq!(pinned_icons(&pins, &icons, 1).len(), 1);
         assert!(is_pinned(&pins, &icons[0]) && !is_pinned(&pins, &icons[1]));
+    }
+
+    #[test]
+    fn windows_own_icons_have_no_app_to_pin() {
+        assert!(in_folder(r"c:\windows\explorer.exe", r"C:\Windows"));
+        assert!(!in_folder(r"c:\windowsapps\a.exe", r"C:\Windows\"));
+        assert_eq!(icon_app(&icon("", 1)).map(|a| a.file), None);
+        assert_eq!(icon_app(&icon(r"d:\apps\tool.exe", 1)).map(|a| a.name), Some("Tool".into()));
     }
 
     #[test]

@@ -149,6 +149,12 @@ pub fn minimal_region(capsules: &[(Rect, usize)], out: [bool; 3], width: f32, he
     parts
 }
 
+/// How strongly widgets show on a capsule that is `open` (0 = a minimal dock's line, 1 = all
+/// the way out): they fade in over the last part of the way, and cost nothing before it.
+pub fn widget_fade(open: f32) -> f32 {
+    ((open - 0.6) / 0.4).clamp(0.0, 1.0)
+}
+
 /// `from` at 0, `to` at 1.
 pub fn morph(from: Rect, to: Rect, t: f32) -> Rect {
     let mix = |a: f32, b: f32| a + (b - a) * t;

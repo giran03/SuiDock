@@ -9,8 +9,8 @@ use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    GWL_EXSTYLE, GWL_STYLE, WS_CAPTION, WS_EX_TRANSPARENT, WS_MAXIMIZE, WS_THICKFRAME,
+    GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, WS_CAPTION, WS_EX_TRANSPARENT, WS_MAXIMIZE, WS_THICKFRAME,
 };
 
 thread_local! {
@@ -218,6 +218,35 @@ pub fn is_borderless_over(hwnd: HWND, dock: RECT) -> bool {
             cloaked(hwnd),
             false,
         )
+    }
+}
+
+/// Whether the app window `front` lies over the dock window `dock`, at `rect`, and is above
+/// it. Frameless windows are not counted: the dock makes way for those.
+pub fn covers(front: HWND, dock: HWND, rect: RECT) -> bool {
+    if front.0.is_null() || is_shell_or_desktop(front) || cloaked(front) {
+        return false;
+    }
+    unsafe {
+        let mut r = RECT::default();
+        if !has_frame(GetWindowLongPtrW(front, GWL_STYLE) as u32)
+            || !IsWindowVisible(front).as_bool()
+            || IsIconic(front).as_bool()
+            || GetWindowRect(front, &mut r).is_err()
+            || !overlaps(r, rect)
+        {
+            return false;
+        }
+        // Walk up from the dock: meeting `front` there means it is drawn over the dock.
+        let mut above = GetWindow(dock, GW_HWNDPREV);
+        for _ in 0..1000 {
+            match above {
+                Ok(w) if w == front => return true,
+                Ok(w) => above = GetWindow(w, GW_HWNDPREV),
+                Err(_) => break,
+            }
+        }
+        false
     }
 }
 

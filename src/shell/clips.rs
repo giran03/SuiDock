@@ -5,6 +5,7 @@
 //! Ignore`, `CanIncludeInClipboardHistory == 0`).
 
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use windows::core::{w, PCWSTR};
@@ -18,9 +19,12 @@ use crate::events;
 use crate::render::image::{self, Pixels};
 use crate::widgets::Kind;
 
-pub const MAX_ITEMS: usize = 50;
+/// The most the "Items to keep" setting offers.
+pub const MAX_ITEMS: usize = 100;
 const MAX_TEXT: usize = 20_000;
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+/// All copied images together. The oldest unpinned ones go first.
+const MAX_IMAGES_TOTAL: usize = 96 * 1024 * 1024;
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
 const BMP_HEADER: usize = 14;
@@ -34,7 +38,7 @@ pub struct Clip {
     #[serde(skip)]
     pub thumb: Option<Pixels>,
     #[serde(skip)]
-    pub dib: Option<Vec<u8>>,
+    pub dib: Option<Arc<Vec<u8>>>,
     #[serde(default)]
     pub pinned: bool,
 }
@@ -107,7 +111,7 @@ impl ClipRing {
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.items.insert(0, Clip { id, text: None, image: Some((w, h)), thumb, dib: Some(dib), pinned: false });
+        self.items.insert(0, Clip { id, text: None, image: Some((w, h)), thumb, dib: Some(Arc::new(dib)), pinned: false });
         self.trim();
         true
     }
@@ -124,6 +128,14 @@ impl ClipRing {
         self.items.len() != before
     }
 
+    /// Puts removed entries back where they were (newest first).
+    pub fn restore(&mut self, removed: Vec<Clip>) {
+        let known: Vec<u64> = self.items.iter().map(|c| c.id).collect();
+        self.items.extend(removed.into_iter().filter(|c| !known.contains(&c.id)));
+        self.items.sort_by_key(|c| std::cmp::Reverse(c.id));
+        self.trim();
+    }
+
     pub fn clear_unpinned(&mut self) {
         self.items.retain(|c| c.pinned);
     }
@@ -137,6 +149,14 @@ impl ClipRing {
                 unpinned += 1;
                 unpinned <= self.cap
             }
+        });
+        // Newest first, so what no longer fits is the oldest. The one just copied always stays.
+        let mut bytes = 0usize;
+        let mut first = true;
+        self.items.retain(|c| {
+            let Some(dib) = &c.dib else { return true };
+            bytes += dib.len();
+            c.pinned || std::mem::take(&mut first) || bytes <= MAX_IMAGES_TOTAL
         });
     }
 }
@@ -164,7 +184,9 @@ impl Drop for Handle {
     }
 }
 
-pub fn acquire(persist: bool) -> Handle {
+/// `clear` is "Clear on exit". A history with unpinned entries is then from a SuiDock that
+/// could not clear it (it crashed), so they are dropped here.
+pub fn acquire(persist: bool, clear: bool) -> Handle {
     HOST.with(|h| {
         let mut slot = h.borrow_mut();
         if let Some(host) = slot.as_mut() {
@@ -179,8 +201,16 @@ pub fn acquire(persist: bool) -> Handle {
             ring.next_id = saved.next_id.max(1);
             ring.items = saved.items.into_iter().filter(|c| c.text.is_some()).collect();
             ring.trim();
+        } else {
+            // Left by an older version, or moved aside as unreadable.
+            forget_saved();
         }
-        *slot = Some(Host { hwnd, users: 1, persist, ignore_seq: None, ring });
+        let mut host = Host { hwnd, users: 1, persist, ignore_seq: None, ring };
+        if clear && host.ring.items.iter().any(|c| !c.pinned) {
+            host.ring.clear_unpinned();
+            save_ring(&host);
+        }
+        *slot = Some(host);
     });
     Handle
 }
@@ -215,6 +245,8 @@ pub fn set_persist(persist: bool) {
     HOST.with(|h| {
         if let Some(host) = h.borrow_mut().as_mut() {
             set_persist_inner(host, persist);
+        } else if !persist {
+            forget_saved();
         }
     });
 }
@@ -227,7 +259,28 @@ fn set_persist_inner(host: &mut Host, persist: bool) {
     if persist {
         save_ring(host);
     } else {
-        let _ = std::fs::remove_file(crate::store::path(STORE_FILE));
+        forget_saved();
+    }
+}
+
+/// Deletes the saved history: switched off means no copied text stays on disk.
+fn forget_saved() {
+    // A test must not reach the history of whoever runs it.
+    if !cfg!(test) {
+        forget_in(&crate::config::data_dir().join("store"));
+    }
+}
+
+/// The file itself, a half-written one, and copies moved aside as unreadable.
+fn forget_in(store: &std::path::Path) {
+    for e in std::fs::read_dir(store).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let rest = name.to_str().and_then(|n| n.strip_prefix(STORE_FILE));
+        if rest.is_some_and(|r| r.is_empty() || r == ".tmp" || r.starts_with(".unreadable-")) {
+            if let Err(e) = std::fs::remove_file(e.path()) {
+                crate::log(&format!("{STORE_FILE} not deleted: {e}"));
+            }
+        }
     }
 }
 
@@ -241,6 +294,22 @@ fn save_ring(host: &Host) {
 
 pub fn snapshot() -> Vec<Clip> {
     HOST.with(|h| h.borrow().as_ref().map(|host| host.ring.items.clone()).unwrap_or_default())
+}
+
+/// How many entries there are, without copying them.
+pub fn count() -> usize {
+    HOST.with(|h| h.borrow().as_ref().map_or(0, |host| host.ring.items.len()))
+}
+
+/// Undoes a removal.
+pub fn restore(removed: Vec<Clip>) {
+    HOST.with(|h| {
+        if let Some(host) = h.borrow_mut().as_mut() {
+            host.ring.restore(removed);
+            save_ring(host);
+            events::post_data(Kind::Clipboard, Changed);
+        }
+    });
 }
 
 pub fn toggle_pin(id: u64) {
@@ -287,6 +356,9 @@ pub fn copy_clip(id: u64) {
     } else {
         false
     };
+    if !ok {
+        crate::widgets::ui::alert_dialog("Clipboard", "This could not be copied: another app is using the clipboard. Try again.", "warning");
+    }
     if ok {
         let seq = unsafe { GetClipboardSequenceNumber() };
         HOST.with(|h| {
@@ -297,10 +369,20 @@ pub fn copy_clip(id: u64) {
     }
 }
 
+/// Opens the clipboard, waiting a moment for another app that has it open.
+fn open_clipboard(hwnd: HWND) -> bool {
+    (0..5).any(|i| {
+        if i > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        unsafe { OpenClipboard(Some(hwnd)) }.is_ok()
+    })
+}
+
 fn write_text(hwnd: HWND, s: &str) -> bool {
     let wide: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
-        if OpenClipboard(Some(hwnd)).is_err() {
+        if !open_clipboard(hwnd) {
             return false;
         }
         let _ = EmptyClipboard();
@@ -323,7 +405,7 @@ fn write_text(hwnd: HWND, s: &str) -> bool {
 
 fn write_dib(hwnd: HWND, dib: &[u8]) -> bool {
     unsafe {
-        if OpenClipboard(Some(hwnd)).is_err() {
+        if !open_clipboard(hwnd) {
             return false;
         }
         let _ = EmptyClipboard();
@@ -434,7 +516,7 @@ fn read_clipboard(hwnd: HWND) -> Option<Captured> {
                 return None;
             }
         }
-        if OpenClipboard(Some(hwnd)).is_err() {
+        if !open_clipboard(hwnd) {
             return None;
         }
         let _open = CloseOnDrop;
@@ -521,6 +603,49 @@ mod tests {
         assert!(r.items[0].pinned);
         r.clear_unpinned();
         assert_eq!(r.items.len(), 1);
+    }
+
+    #[test]
+    fn copied_images_share_a_limit_and_the_newest_always_stays() {
+        let mut r = ClipRing::new(MAX_ITEMS);
+        let third = MAX_IMAGES_TOTAL / 3 + 1;
+        for _ in 0..4 {
+            assert!(r.push_image(1, 1, vec![0; third], None));
+        }
+        assert_eq!(r.items.len(), 2);
+        assert_eq!(r.items[0].id, 4);
+        r.push_text("text costs nothing");
+        r.push_image(1, 1, vec![0; MAX_IMAGES_TOTAL + 1], None);
+        assert_eq!(r.items.iter().filter(|c| c.dib.is_some()).count(), 1);
+        assert!(r.items.iter().any(|c| c.text.is_some()));
+    }
+
+    #[test]
+    fn no_copy_of_the_saved_history_stays() {
+        let dir = std::env::temp_dir().join(format!("suidock-clips-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["clips.json", "clips.json.tmp", "clips.json.unreadable-20260101-000000", "todos.json", "clips.json.mine"] {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        forget_in(&dir);
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["clips.json.mine", "todos.json"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn removed_entries_come_back_in_their_place() {
+        let mut r = ClipRing::new(10);
+        for t in ["a", "b", "c"] {
+            r.push_text(t);
+        }
+        let gone = vec![r.items[1].clone()];
+        r.remove(gone[0].id);
+        r.restore(gone.clone());
+        r.restore(gone);
+        let texts: Vec<_> = r.items.iter().filter_map(|c| c.text.as_deref()).collect();
+        assert_eq!(texts, ["c", "b", "a"]);
     }
 
     #[test]

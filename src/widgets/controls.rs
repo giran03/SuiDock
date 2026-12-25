@@ -2,6 +2,7 @@
 //! disturb, keyboard language, touch keyboard, audio output and microphone. Each widget is
 //! independent; sensors live in `sensors/{radios,display,input,audio}.rs`.
 
+pub mod bluetooth;
 pub mod brightness;
 mod radio;
 pub mod sound;
@@ -24,7 +25,8 @@ pub struct ControlOpts {
 pub fn create(kind: Kind) -> Box<dyn Widget> {
     match kind {
         Kind::Wifi => Box::new(wifi::WifiWidget::new()),
-        Kind::Bluetooth | Kind::Airplane | Kind::Hotspot => Box::new(radio::RadioWidget::new(kind)),
+        Kind::Bluetooth => Box::new(bluetooth::BluetoothWidget::new()),
+        Kind::Airplane | Kind::Hotspot => Box::new(radio::RadioWidget::new(kind)),
         Kind::Brightness => Box::new(brightness::Brightness::new()),
         Kind::ThemeToggle => Box::new(system::ThemeToggle::new()),
         Kind::Dnd => Box::new(system::Dnd::new()),

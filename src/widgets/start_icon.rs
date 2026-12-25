@@ -1,5 +1,7 @@
 //! The Start button's icon: one of the preset symbols, or the user's own picture, still or
-//! animated. A picked file is copied into the data folder, and the settings keep only that
+//! animated. The picture half also serves the virtual desktops widget.
+//!
+//! A picked file is copied into the data folder, and the settings keep only that
 //! copy's name, so that imported settings cannot point SuiDock at other files.
 
 use std::io::Read;
@@ -24,7 +26,15 @@ pub const PRESETS: [&str; 12] =
 /// Longest side the frames are kept at, pixels: enough for a large dock at 200%.
 const ICON_PX: u32 = 128;
 const FOLDER: &str = "icons";
-const PREFIX: &str = "start-";
+
+/// The file name prefix of `kind`'s pictures, so each widget replaces only its own.
+fn prefix(kind: Kind) -> &'static str {
+    match kind {
+        Kind::VirtualDesktops => "vdesk-",
+        Kind::Temperature => "temp-",
+        _ => "start-",
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -49,13 +59,13 @@ impl Opts {
     }
 
     pub fn image_name(&self) -> Option<&str> {
-        Some(self.image.as_str()).filter(|n| valid_name(n))
+        Some(self.image.as_str()).filter(|n| valid_name(prefix(Kind::Start), n))
     }
 }
 
 /// Only names that `import` makes: no folders, and nothing outside the icons folder.
-fn valid_name(name: &str) -> bool {
-    let Some((hash, ext)) = name.strip_prefix(PREFIX).and_then(|n| n.split_once('.')) else { return false };
+fn valid_name(prefix: &str, name: &str) -> bool {
+    let Some((hash, ext)) = name.strip_prefix(prefix).and_then(|n| n.split_once('.')) else { return false };
     hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && ["png", "jpg", "gif", "bmp", "webp", "ico", "tif"].contains(&ext)
 }
 
@@ -71,6 +81,7 @@ pub enum State {
 }
 
 struct Loaded {
+    kind: Kind,
     name: String,
     state: State,
     since: Instant,
@@ -80,10 +91,10 @@ struct Loaded {
 #[derive(Debug)]
 pub struct Decoded;
 
-/// The picture in use. Every dock shows the same one, in step.
-static CURRENT: Mutex<Option<Loaded>> = Mutex::new(None);
+/// The pictures in use, one a widget. Every dock shows the same one, in step.
+static CURRENT: Mutex<Vec<Loaded>> = Mutex::new(Vec::new());
 
-fn current() -> std::sync::MutexGuard<'static, Option<Loaded>> {
+fn current() -> std::sync::MutexGuard<'static, Vec<Loaded>> {
     CURRENT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -99,13 +110,14 @@ fn read_limited(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 /// The state of the picture `name`, starting to decode it on a worker when it is new.
-pub fn state(name: &str) -> (State, Instant) {
+pub fn state(kind: Kind, name: &str) -> (State, Instant) {
     let mut current = current();
-    if let Some(l) = current.as_ref().filter(|l| l.name == name) {
+    if let Some(l) = current.iter().find(|l| l.name == name) {
         return (l.state.clone(), l.since);
     }
     let since = Instant::now();
-    *current = Some(Loaded { name: name.into(), state: State::Loading, since });
+    current.retain(|l| l.kind != kind);
+    current.push(Loaded { kind, name: name.into(), state: State::Loading, since });
     drop(current);
     let name = name.to_string();
     std::thread::spawn(move || {
@@ -113,51 +125,61 @@ pub fn state(name: &str) -> (State, Instant) {
         let state = match loaded {
             Ok(a) => State::Ready(Arc::new(a)),
             Err(e) => {
-                crate::log(&format!("start icon: {e}"));
+                crate::log(&format!("widget picture: {e}"));
                 State::Failed(e)
             }
         };
-        if let Some(l) = self::current().as_mut().filter(|l| l.name == name) {
+        if let Some(l) = self::current().iter_mut().find(|l| l.name == name) {
             l.state = state;
             l.since = Instant::now();
         }
-        crate::events::post_data(Kind::Start, Decoded);
+        crate::events::post_data(kind, Decoded);
     });
     (State::Loading, since)
 }
 
-/// Frees the decoded picture from memory when switching back to a preset icon.
-pub fn clear_cache() {
-    *current() = None;
+/// Frees `kind`'s decoded picture from memory when switching back to a preset icon.
+pub fn clear_cache(kind: Kind) {
+    current().retain(|l| l.kind != kind);
 }
 
 /// Ms until the button's picture shows its next frame; None when it holds still.
 pub fn next_frame_ms(opts: &Opts) -> Option<u32> {
-    let name = opts.image_name().filter(|_| opts.animate)?;
-    let (State::Ready(a), since) = state(name) else { return None };
+    frame_ms(Kind::Start, opts.image_name().filter(|_| opts.animate)?)
+}
+
+/// Ms until `name` shows its next frame; None when it holds still.
+pub fn frame_ms(kind: Kind, name: &str) -> Option<u32> {
+    let (State::Ready(a), since) = state(kind, name) else { return None };
     (a.animated() && crate::sys::animations_enabled()).then(|| a.at(since.elapsed().as_millis() as u64).1)
 }
 
 /// Draws the button's icon in `r`: the picture when there is one ready, else the preset.
 pub fn draw(cv: &mut Canvas, r: Rect, opts: &Opts, env: &Env) {
-    if let Some(name) = opts.image_name() {
-        if let (State::Ready(a), since) = state(name) {
-            let playing = opts.animate && a.animated() && crate::sys::animations_enabled();
-            let index = if playing { a.at(since.elapsed().as_millis() as u64).0 } else { 0 };
-            if let Some(frame) = a.frames.get(index) {
-                // A picture has no built-in margin as a symbol does, so it is drawn a bit larger.
-                let side = (env.icon * 1.3).min(r.h - 8.0).min(r.w - 4.0);
-                if side > 0.0 {
-                    let px = &frame.pixels;
-                    let scale = side / px.w.max(px.h).max(1) as f32;
-                    let (w, h) = (px.w as f32 * scale, px.h as f32 * scale);
-                    cv.image_frame(name, index as u64, px, Rect::new(r.cx() - w / 2.0, r.cy() - h / 2.0, w, h), 0.0);
-                    return;
-                }
-            }
-        }
+    let drawn = opts.image_name().is_some_and(|name| draw_picture(cv, r, Kind::Start, name, opts.animate, env));
+    if !drawn {
+        cv.icon(opts.preset(), r.cx(), r.cy(), env.icon, env.t.icon(), true);
     }
-    cv.icon(opts.preset(), r.cx(), r.cy(), env.icon, env.t.text, true);
+}
+
+/// `name` when it is a picture `pick` made for `kind`.
+pub fn picture_name(kind: Kind, name: &str) -> Option<&str> {
+    Some(name).filter(|n| valid_name(prefix(kind), n))
+}
+
+/// Draws `kind`'s picture centred in `r`; false while there is none to draw.
+pub fn draw_picture(cv: &mut Canvas, r: Rect, kind: Kind, name: &str, animate: bool, env: &Env) -> bool {
+    let (State::Ready(a), since) = state(kind, name) else { return false };
+    let playing = animate && a.animated() && crate::sys::animations_enabled();
+    let index = if playing { a.at(since.elapsed().as_millis() as u64).0 } else { 0 };
+    // A picture has no built-in margin as a symbol does, so it is drawn a bit larger.
+    let side = (env.icon * 1.3).min(r.h - 8.0).min(r.w - 4.0);
+    let Some(frame) = a.frames.get(index).filter(|_| side > 0.0) else { return false };
+    let px = &frame.pixels;
+    let scale = side / px.w.max(px.h).max(1) as f32;
+    let (w, h) = (px.w as f32 * scale, px.h as f32 * scale);
+    cv.image_frame(name, index as u64, px, Rect::new(r.cx() - w / 2.0, r.cy() - h / 2.0, w, h), 0.0);
+    true
 }
 
 /// FNV-1a, to give each picture its own file name.
@@ -166,21 +188,21 @@ fn hash(bytes: &[u8]) -> u64 {
 }
 
 /// Checks the picture at `path` and copies it into `dir`; returns the copy's name.
-fn import(path: &Path, dir: &Path) -> Result<String, String> {
+fn import(path: &Path, dir: &Path, prefix: &str) -> Result<String, String> {
     let bytes = read_limited(path)?;
     let info = animation::probe(&bytes)?;
-    let name = format!("{PREFIX}{:016x}.{}", hash(&bytes), info.ext);
+    let name = format!("{prefix}{:016x}.{}", hash(&bytes), info.ext);
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     std::fs::write(dir.join(&name), bytes).map_err(|e| e.to_string())?;
     Ok(name)
 }
 
 /// Removes the copies of earlier pictures.
-fn remove_others(dir: &Path, keep: &str) {
+fn remove_others(dir: &Path, prefix: &str, keep: &str) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if name.to_str().is_some_and(|n| n != keep && valid_name(n)) {
+        if name.to_str().is_some_and(|n| n != keep && valid_name(prefix, n)) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -203,24 +225,47 @@ fn pick_file() -> Option<PathBuf> {
     }
 }
 
-/// Asks for a picture and puts it on the button. Call through `app::defer`: the dialog pumps
-/// messages.
-pub fn pick() {
+/// Asks for a picture and keeps a copy of it as `kind`'s. `apply` stores its name.
+fn pick_for(kind: Kind, title: &str, apply: fn(&mut crate::config::Config, String)) {
     let Some(path) = pick_file() else { return };
     let dir = folder();
-    match import(&path, &dir) {
+    match import(&path, &dir, prefix(kind)) {
         Ok(name) => {
             // Decode afresh even when the same picture is picked again after a failure.
-            *current() = None;
-            remove_others(&dir, &name);
-            app::update_config(move |c| {
-                let mut o: Opts = c.opt(Kind::Start.id());
-                o.image = name;
-                c.set_opt(Kind::Start.id(), &o);
-            });
+            clear_cache(kind);
+            remove_others(&dir, prefix(kind), &name);
+            app::update_config(move |c| apply(c, name));
         }
-        Err(e) => ui::alert_dialog("Start icon", &format!("Could not use this image: {e}"), "warning"),
+        Err(e) => ui::alert_dialog(title, &format!("Could not use this image: {e}"), "warning"),
     }
+}
+
+/// Puts a picked picture on the Start button. Call through `app::defer`: the dialog pumps
+/// messages.
+pub fn pick() {
+    pick_for(Kind::Start, "Start icon", |c, name| {
+        let mut o: Opts = c.opt(Kind::Start.id());
+        o.image = name;
+        c.set_opt(Kind::Start.id(), &o);
+    });
+}
+
+/// The same, for the temperature widget.
+pub fn pick_temperature() {
+    pick_for(Kind::Temperature, "Temperature icon", |c, name| {
+        let mut o: super::monitors::Opts = c.opt(Kind::Temperature.id());
+        o.temp_image = name;
+        c.set_opt(Kind::Temperature.id(), &o);
+    });
+}
+
+/// The same, for the virtual desktops widget.
+pub fn pick_desktops() {
+    pick_for(Kind::VirtualDesktops, "Virtual desktops icon", |c, name| {
+        let mut o: super::vdesktop::Opts = c.opt(Kind::VirtualDesktops.id());
+        o.image = name;
+        c.set_opt(Kind::VirtualDesktops.id(), &o);
+    });
 }
 
 #[cfg(test)]
@@ -229,7 +274,7 @@ mod tests {
 
     #[test]
     fn only_copies_made_here_can_be_named() {
-        assert!(valid_name("start-0123456789abcdef.gif"));
+        assert!(valid_name("start-", "start-0123456789abcdef.gif"));
         for bad in [
             "",
             "photo.gif",
@@ -241,7 +286,12 @@ mod tests {
             "start-../../../../abcd.gif",
             "start-0123456789abcdef.gif:stream",
         ] {
-            assert!(!valid_name(bad), "{bad}");
+            assert!(!valid_name("start-", bad), "{bad}");
+        }
+        // One widget's picture is not the other's to use or remove.
+        assert!(valid_name("vdesk-", "vdesk-0123456789abcdef.png"));
+        for bad in ["start-0123456789abcdef.png", "vdesk-../../x.png"] {
+            assert!(!valid_name("vdesk-", bad), "{bad}");
         }
         let o = Opts { image: "..\\secret.png".into(), icon: "nope".into(), ..Default::default() };
         assert_eq!((o.image_name(), o.preset()), (None, "grid_view"));
@@ -261,7 +311,7 @@ mod tests {
         let source = dir.join("not-a-picture.gif");
         std::fs::write(&source, b"hello").unwrap();
         let copies = dir.join("copies");
-        assert!(import(&source, &copies).is_err());
+        assert!(import(&source, &copies, "start-").is_err());
         assert!(!copies.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }

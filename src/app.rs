@@ -32,19 +32,22 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static DEFERRED: RefCell<Vec<Box<dyn FnOnce()>>> = const { RefCell::new(Vec::new()) };
     static GPU_RECOVERY_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Said once: a slider would repeat it at every step.
+    static SAVE_WARNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LAST_GPU_RECOVERY: RefCell<Option<std::time::Instant>> = const { RefCell::new(None) };
 }
 
 pub fn start(cfg: Config) -> Result<()> {
     let rx = events::init();
     let started = std::time::Instant::now();
-    let gpu = Gpu::new(cfg.renderer == crate::config::Renderer::Cpu)?;
+    let gpu = new_gpu(cfg.renderer == crate::config::Renderer::Cpu)?;
     let t_gpu = started.elapsed().as_millis();
 
     shell::taskbar::hide();
     let dock = Dock::create(&gpu, &cfg, crate::sys::primary_monitor(), true)?;
     let t_dock = started.elapsed().as_millis();
     events::set_target(dock.hwnd);
+    crate::widgets::battery_watch::start(dock.hwnd);
     let hwnd = dock.hwnd;
     let window = crate::dock::panel::Host::standalone();
     APP.with(|a| *a.borrow_mut() = Some(App { gpu, cfg, dock, extra: Vec::new(), window, ghost: None, update: Default::default(), rx }));
@@ -78,7 +81,9 @@ pub fn shutdown() {
     let app = APP.with(|a| a.borrow_mut().take());
     if let Some(mut app) = app {
         crate::dock::dnd::end_ghost(&mut app);
+            crate::dock::sprite::end();
         app.window.destroy();
+        crate::alerts::drop_window();
         for d in app.extra.iter_mut() {
             d.destroy();
         }
@@ -154,12 +159,29 @@ pub fn run_deferred() {
 pub fn update_config(f: impl FnOnce(&mut Config) + 'static) {
     defer(move || {
         with(|a| {
+            let allowed = crate::settings_io::consents(&a.cfg);
             f(&mut a.cfg);
             a.cfg = std::mem::take(&mut a.cfg).sanitized();
+            let now = crate::settings_io::consents(&a.cfg);
+            if allowed.iter().zip(now).any(|(was, is)| *was && !is) {
+                config::save_last_good(&a.cfg);
+            }
+            if !a.cfg.opt::<crate::widgets::clips::ClipsCfg>(crate::widgets::Kind::Clipboard.id()).persist && allowed[crate::settings_io::SAVED_CLIPS] {
+                // Also without a clipboard widget: a reset or an import may just have removed it.
+                shell::clips::set_persist(false);
+            }
             crate::update::set_mode(a.cfg.update_mode);
-            config::save(&a.cfg);
+            if !config::save(&a.cfg) && !SAVE_WARNED.replace(true) {
+                crate::widgets::ui::alert_dialog(
+                    "Settings",
+                    "Your change could not be saved, so it is lost when SuiDock closes. Check that the disk is not full or write-protected.",
+                    "warning",
+                );
+            }
             a.dock.reconfigure(&a.gpu, &a.cfg);
             a.dock.sync_bar_hotkeys(&a.cfg);
+            // A setting may change when something is due.
+            crate::schedule::poke();
             for d in a.extra.iter_mut() {
                 d.reconfigure(&a.gpu, &a.cfg);
             }
@@ -192,6 +214,7 @@ pub fn sync_monitors() {
                 d.destroy();
                 // It may have been the dock a drag started on.
                 crate::dock::dnd::end_ghost(a);
+                crate::dock::sprite::end();
             }
         }
         for m in wanted {
@@ -223,6 +246,42 @@ pub fn redraw() {
     events::wake(crate::dock::WM_APP_FRAME);
 }
 
+/// A GPU device. A driver that is resetting (or not up yet at sign-in) refuses for a moment,
+/// so this tries a few times before giving up.
+fn new_gpu(cpu: bool) -> Result<Gpu> {
+    let mut tries = 1;
+    loop {
+        match Gpu::new(cpu) {
+            Err(e) if tries < GPU_TRIES => {
+                crate::log(&format!("gpu not ready: {e}; trying again"));
+                std::thread::sleep(GPU_RETRY_WAIT);
+                tries += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+const GPU_TRIES: u32 = 5;
+const GPU_RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// Moves every window to a new device. An error leaves some on the old one, which must not
+/// be drawn to with the new: the caller restarts the process.
+fn rebuild_on_new_gpu(a: &mut App) -> Result<()> {
+    a.gpu = new_gpu(a.cfg.renderer == crate::config::Renderer::Cpu)?;
+    crate::alerts::drop_window();
+    // The drag card's surface belongs to the old device.
+    crate::dock::dnd::end_ghost(a);
+    crate::dock::sprite::end();
+    for d in std::iter::once(&mut a.dock).chain(a.extra.iter_mut()) {
+        d.rebuild_gpu(&a.gpu, &a.cfg)?;
+    }
+    a.window.drop_gpu_resources();
+    crate::alerts::refresh_if_any();
+    a.service_window();
+    Ok(())
+}
+
 /// Rebuilds the shared D3D11/Direct2D/DirectComposition device and every window surface after
 /// a GPU device loss/reset, coalesced and rate-limited so rapid errors cannot spin-loop.
 pub fn recover_gpu() {
@@ -237,23 +296,11 @@ pub fn recover_gpu() {
         GPU_RECOVERY_PENDING.set(false);
         LAST_GPU_RECOVERY.with(|l| *l.borrow_mut() = Some(std::time::Instant::now()));
         crate::render::canvas::clear_bitmaps();
-        with(|a| match Gpu::new(a.cfg.renderer == crate::config::Renderer::Cpu) {
-            Ok(gpu) => {
-                a.gpu = gpu;
-                if let Err(e) = a.dock.rebuild_gpu(&a.gpu, &a.cfg) {
-                    crate::log(&format!("gpu rebuild primary: {e}"));
-                }
-                for d in a.extra.iter_mut() {
-                    if let Err(e) = d.rebuild_gpu(&a.gpu, &a.cfg) {
-                        crate::log(&format!("gpu rebuild extra: {e}"));
-                    }
-                }
-                a.window.drop_gpu_resources();
-                a.service_window();
-                crate::log("gpu device recovered");
-            }
-            Err(e) => crate::log(&format!("gpu recovery failed: {e}")),
-        });
+        match with(rebuild_on_new_gpu) {
+            Some(Ok(())) => crate::log("gpu device recovered"),
+            Some(Err(e)) => shell::guard::restart_after_fault(&format!("gpu recovery failed: {e}")),
+            None => {}
+        }
     });
 }
 

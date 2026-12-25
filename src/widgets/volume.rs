@@ -6,12 +6,33 @@ use crate::app;
 use crate::events::Event;
 use crate::render::text::Align;
 use crate::render::{Canvas, Pt, Rect};
+use crate::dock::panel;
 use crate::sensors::audio::Audio;
+use crate::sensors::mixer::Flow;
+use crate::widgets::mixer::MixerPanel;
 
 const BAR_W: f32 = 26.0;
 const BAR_V_W: f32 = 4.0;
 const SIDE_PAD: f32 = 10.0;
 const ICON_BAR_GAP: f32 = 7.0;
+
+/// What a left click on the speaker does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VolumeClick {
+    #[default]
+    Mute,
+    /// Opens the volume mixer.
+    Mixer,
+}
+
+impl VolumeClick {
+    pub const ALL: [VolumeClick; 2] = [VolumeClick::Mute, VolumeClick::Mixer];
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|c| *c == self).unwrap_or(0)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -23,11 +44,12 @@ pub struct Opts {
     pub vertical_bar: bool,
     #[serde(default)]
     pub ring: bool,
+    pub click: VolumeClick,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Self { show_percent: false, wheel_step: 4, middle_mute: true, show_bar: true, vertical_bar: false, ring: false }
+        Self { show_percent: false, wheel_step: 4, middle_mute: true, show_bar: true, vertical_bar: false, ring: false, click: VolumeClick::Mute }
     }
 }
 
@@ -48,6 +70,10 @@ impl Volume {
             self.level = l;
             self.muted = m;
         }
+    }
+
+    fn open_mixer(&self) {
+        panel::open(Kind::Volume, Box::new(MixerPanel::open(Flow::Output, self.opts.wheel_step, false)));
     }
 
     fn save_opts(&self) {
@@ -115,7 +141,7 @@ impl Widget for Volume {
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
         let t = env.t;
         let shown = if self.muted { 0.0 } else { self.level };
-        let ic = if self.muted { t.text2 } else { t.text };
+        let (ic, ink) = if self.muted { (t.icon2(), t.text2) } else { (t.icon(), t.text) };
         if !self.opts.show_bar && !self.opts.show_percent {
             cv.icon(icon_for(self.level, self.muted), r.cx(), r.cy(), env.icon, ic, false);
             return;
@@ -132,7 +158,7 @@ impl Widget for Volume {
             if self.opts.show_percent {
                 let pct = format!("{}%", (self.level * 100.0).round() as u32);
                 let tx = r.x + cell + 4.0;
-                cv.text(&pct, Rect::new(tx, r.y, (r.right() - tx - 4.0).max(0.0), r.h), 12.0, 600, ic, Align::Leading);
+                cv.text(&pct, Rect::new(tx, r.y, (r.right() - tx - 4.0).max(0.0), r.h), 12.0, 600, ink, Align::Leading);
             }
             return;
         }
@@ -161,28 +187,25 @@ impl Widget for Volume {
         }
         if self.opts.show_percent {
             let pct = format!("{}%", (self.level * 100.0).round() as u32);
-            cv.text(&pct, Rect::new(text_x, r.y, (r.right() - text_x - SIDE_PAD * 0.5).max(0.0), r.h), 12.0, 600, ic, Align::Leading);
+            cv.text(&pct, Rect::new(text_x, r.y, (r.right() - text_x - SIDE_PAD * 0.5).max(0.0), r.h), 12.0, 600, ink, Align::Leading);
         }
     }
 
     fn click(&mut self, _at: Pt, _r: Rect, btn: Btn, _mods: Mods, _env: &Env) -> bool {
         match btn {
-            Btn::Left => {
-                self.muted = !self.muted;
-                if let Some(a) = &self.audio {
-                    a.set_muted(self.muted);
-                }
-                true
+            Btn::Left if self.opts.click == VolumeClick::Mixer => {
+                self.open_mixer();
+                return false;
             }
-            Btn::Middle if self.opts.middle_mute => {
-                self.muted = !self.muted;
-                if let Some(a) = &self.audio {
-                    a.set_muted(self.muted);
-                }
-                true
-            }
-            _ => false,
+            Btn::Left => {}
+            Btn::Middle if self.opts.middle_mute => {}
+            _ => return false,
         }
+        self.muted = !self.muted;
+        if let Some(a) = &self.audio {
+            a.set_muted(self.muted);
+        }
+        true
     }
 
     fn wheel(&mut self, delta: f32, _at: Pt, _r: Rect, _env: &Env) -> bool {
@@ -232,6 +255,8 @@ impl Widget for Volume {
 
     fn menu(&self, _env: &Env) -> Vec<MenuItem> {
         vec![
+            MenuItem::new(1, "Volume mixer", false),
+            MenuItem::separator(),
             MenuItem::new(0, "Show percentage", self.opts.show_percent),
             MenuItem::new(3, "Show level bar", self.opts.show_bar),
         ]
@@ -241,6 +266,10 @@ impl Widget for Volume {
         match id {
             0 => self.opts.show_percent = !self.opts.show_percent,
             3 => self.opts.show_bar = !self.opts.show_bar,
+            1 => {
+                self.open_mixer();
+                return false;
+            }
             _ => return false,
         }
         self.save_opts();
@@ -279,6 +308,9 @@ mod tests {
         assert_eq!(o.wheel_step, 4);
         assert!(o.middle_mute);
         assert!(o.show_bar);
+        assert_eq!(o.click, VolumeClick::Mute);
+        let old: Opts = serde_json::from_str(r#"{"wheel_step":10,"middle_mute":false}"#).unwrap();
+        assert_eq!(old.click, VolumeClick::Mute);
 
         let custom = Opts { show_percent: true, wheel_step: 10, middle_mute: false, show_bar: false, vertical_bar: true, ..Opts::default() };
         let json = serde_json::to_string(&custom).unwrap();

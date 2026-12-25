@@ -2,8 +2,9 @@
 //! stems per minute, idle minutes not counted). They hold a ref-counted handle on the sensor,
 //! so the WinEvent hook only exists while one of them is in the dock.
 //!
-//! ScreenTime bar: `hourglass_top` + today's total; panel: top apps with progress bars and a
-//! 7-day strip. Timeline bar: a thin 24 h strip coloured by category; panel: larger strip,
+//! ScreenTime bar: today's total in one of the `reading` looks; panel: top apps with progress
+//! bars and a 7-day strip. Timeline bar: the day by category as a strip, hour columns, a dial
+//! or a breakdown; panel: larger strip,
 //! legend, and per-app category (click an app to cycle it). The exe -> category map is
 //! user-editable in `cfg.opt("timeline")` and has sensible defaults.
 //!
@@ -20,6 +21,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
 
 use super::clock::ms_to_boundary;
 use super::focus::{self, Session};
+use super::reading::{self, Look};
 use super::ui;
 use super::{Btn, Env, Kind, Mods, Note, Widget};
 use crate::dock::panel::{self, Panel, Reply};
@@ -79,11 +81,117 @@ impl Cat {
     }
 }
 
-/// User options: exe stem -> category name, overriding the built-in defaults.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimelineStyle {
+    /// The day as one strip.
+    #[default]
+    Strip,
+    /// A column per hour, as tall as the minutes used.
+    Hours,
+    /// The day round a 24 hour dial.
+    Ring,
+    /// The share of each category.
+    Breakdown,
+}
+
+pub const TIMELINE_STYLES: [TimelineStyle; 4] = [TimelineStyle::Strip, TimelineStyle::Hours, TimelineStyle::Ring, TimelineStyle::Breakdown];
+/// Widths and thicknesses of the strip, DIPs.
+pub const LENGTHS: [f32; 3] = [80.0, 120.0, 180.0];
+pub const THICKNESS: [f32; 3] = [4.0, 8.0, 14.0];
+
+/// The Day timeline's options. `categories` maps an exe stem to a category name, overriding
+/// the built-in defaults.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TimelineCfg {
     pub categories: BTreeMap<String, String>,
+    pub style: TimelineStyle,
+    /// Everything in the accent color instead of a color per category.
+    pub mono: bool,
+    /// Index into [`LENGTHS`] and [`THICKNESS`].
+    pub length: u8,
+    pub thickness: u8,
+    /// From the first use to now instead of midnight to midnight.
+    pub active_only: bool,
+    pub now_marker: bool,
+    pub focus_bands: bool,
+    pub show_total: bool,
+}
+
+impl Default for TimelineCfg {
+    fn default() -> Self {
+        Self {
+            categories: BTreeMap::new(),
+            style: TimelineStyle::Strip,
+            mono: false,
+            length: 1,
+            thickness: 1,
+            active_only: false,
+            now_marker: true,
+            focus_bands: true,
+            show_total: false,
+        }
+    }
+}
+
+impl TimelineCfg {
+    fn length(&self) -> f32 {
+        LENGTHS[usize::from(self.length).min(LENGTHS.len() - 1)]
+    }
+
+    fn thickness(&self) -> f32 {
+        THICKNESS[usize::from(self.thickness).min(THICKNESS.len() - 1)]
+    }
+
+    fn color(&self, cat: Cat, t: &Tokens) -> C {
+        match (self.mono, cat) {
+            (false, _) => cat.color(t),
+            (true, Cat::Other) => t.accent.a(0.45),
+            (true, _) => t.accent,
+        }
+    }
+}
+
+/// Screen time's options.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScreenOpts {
+    pub look: Look,
+    pub format: TimeFormat,
+    /// Minutes a day to stay under; 0 for no limit.
+    pub limit: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeFormat {
+    /// "3 h 12 m".
+    #[default]
+    Long,
+    /// "3:12".
+    Clock,
+    /// "3.2 h".
+    Hours,
+}
+
+pub const FORMATS: [TimeFormat; 3] = [TimeFormat::Long, TimeFormat::Clock, TimeFormat::Hours];
+pub const SCREEN_ICONS: [&str; 4] = ["hourglass_top", "monitoring", "visibility", "devices"];
+/// What the ring fills toward when no limit is set.
+const RING_MINUTES: u32 = 480;
+
+impl ScreenOpts {
+    fn text(&self, minutes: u32) -> String {
+        match self.format {
+            TimeFormat::Long => fmt_duration(minutes),
+            TimeFormat::Clock => format!("{}:{:02}", minutes / 60, minutes % 60),
+            TimeFormat::Hours => format!("{:.1} h", minutes as f32 / 60.0),
+        }
+    }
+
+    fn over(&self, minutes: u32) -> bool {
+        self.limit > 0 && minutes > self.limit
+    }
 }
 
 pub fn default_category(exe: &str) -> Cat {
@@ -243,13 +351,16 @@ impl Widget for ScreenTime {
     }
 
     fn width(&self, env: &Env, _max: f32) -> f32 {
-        10.0 + env.icon + 6.0 + env.measure(&fmt_duration(self.total), Font::Text, 13.0, 600) + 10.0
+        let o = env.cfg.opt::<ScreenOpts>(Kind::ScreenTime.id());
+        o.look.width(env, &o.text(self.total), "Screen time")
     }
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
-        cv.icon("hourglass_top", r.x + 10.0 + env.icon / 2.0, r.cy(), env.icon, env.t.text2, false);
-        let x = r.x + 10.0 + env.icon + 6.0;
-        cv.text(&fmt_duration(self.total), Rect::new(x, r.y, r.right() - x, r.h), 13.0, 600, env.t.text, Align::Leading);
+        let o = env.cfg.opt::<ScreenOpts>(Kind::ScreenTime.id());
+        let full = if o.limit > 0 { o.limit } else { RING_MINUTES };
+        let icon = SCREEN_ICONS[usize::from(o.look.icon).min(SCREEN_ICONS.len() - 1)];
+        let read = reading::Reading { icon, text: &o.text(self.total), label: "Screen time", frac: self.total as f32 / full as f32, over: o.over(self.total) };
+        o.look.draw(cv, r, env, &read);
     }
 
     fn click(&mut self, _at: Pt, _r: Rect, btn: Btn, _mods: Mods, env: &Env) -> bool {
@@ -259,8 +370,14 @@ impl Widget for ScreenTime {
         false
     }
 
-    fn tooltip(&self, _at: Pt, _r: Rect, _env: &Env) -> Option<String> {
-        Some(format!("Screen time today: {}", fmt_duration(self.total)))
+    fn tooltip(&self, _at: Pt, _r: Rect, env: &Env) -> Option<String> {
+        let o = env.cfg.opt::<ScreenOpts>(Kind::ScreenTime.id());
+        let mut s = format!("Screen time today: {}", fmt_duration(self.total));
+        if o.limit > 0 {
+            let word = if o.over(self.total) { "over" } else { "of" };
+            s.push_str(&format!(" \u{b7} {word} your {} limit", fmt_duration(o.limit)));
+        }
+        Some(s)
     }
 
     fn notify(&mut self, n: &Note, env: &Env) -> bool {
@@ -403,34 +520,144 @@ pub struct Timeline {
     pomo: Vec<Session>,
 }
 
-const STRIP_W: f32 = 120.0;
-
 pub fn pomo_minutes(sessions: &[Session]) -> u32 {
     sessions.iter().map(|s| s.end.saturating_sub(s.start) as u32).sum()
 }
 
-fn draw_strip(cv: &Canvas, r: Rect, day: &DayData, pomo: &[Session], map: &BTreeMap<String, String>, now_min: Option<u32>, env: &Env) {
+/// How a strip is drawn: the minutes of the day it spans and what goes on it.
+struct StripLook<'a> {
+    cfg: &'a TimelineCfg,
+    from: u32,
+    to: u32,
+}
+
+/// The minutes of the day on show: all of it, or from the first use to now in whole hours.
+fn span(cfg: &TimelineCfg, runs: &[Run], now_min: u32) -> (u32, u32) {
+    match runs.first() {
+        Some(first) if cfg.active_only => {
+            let from = u32::from(first.s) / 60 * 60;
+            (from, (now_min / 60 * 60 + 60).clamp(from + 60, 1440))
+        }
+        _ => (0, 1440),
+    }
+}
+
+fn draw_strip(cv: &Canvas, r: Rect, day: &DayData, pomo: &[Session], look: &StripLook, now_min: Option<u32>, env: &Env) {
     let t = env.t;
+    let span = (look.to - look.from).max(1) as f32;
+    let x_of = |minute: f32| r.x + r.w * (minute - look.from as f32) / span;
     cv.fill_rrect(r, r.h / 2.0, t.surface3);
     cv.clip(r);
-    for seg in segments(&day.runs, map) {
-        let x = r.x + r.w * seg.s as f32 / 1440.0;
-        let w = (r.w * (seg.e - seg.s) as f32 / 1440.0).max(1.0);
-        cv.fill_rect(Rect::new(x, r.y, w, r.h), seg.cat.color(t));
+    for seg in segments(&day.runs, &look.cfg.categories) {
+        let w = (r.w * (seg.e - seg.s) as f32 / span).max(1.0);
+        cv.fill_rect(Rect::new(x_of(seg.s as f32), r.y, w, r.h), look.cfg.color(seg.cat, t));
     }
     let ph = (r.h * 0.35).max(2.5).min(r.h);
     for s in pomo {
         if s.end <= s.start {
             continue;
         }
-        let x = r.x + r.w * s.start as f32 / 1440.0;
-        let w = (r.w * (s.end - s.start) as f32 / 1440.0).max(2.0);
-        cv.fill_rect(Rect::new(x, r.y, w, ph), t.accent_strong);
+        let w = (r.w * (s.end - s.start) as f32 / span).max(2.0);
+        cv.fill_rect(Rect::new(x_of(s.start as f32), r.y, w, ph), t.accent_strong);
     }
     cv.unclip();
     if let Some(now_min) = now_min {
-        let nx = r.x + r.w * now_min as f32 / 1440.0;
-        cv.fill_rect(Rect::new(nx - 0.5, r.y - 2.0, 1.5, r.h + 4.0), t.text);
+        cv.fill_rect(Rect::new(x_of(now_min as f32) - 0.5, r.y - 2.0, 1.5, r.h + 4.0), t.text);
+    }
+}
+
+/// Minutes used in each category, per hour of the day.
+fn hour_minutes(runs: &[Run], map: &BTreeMap<String, String>) -> [[u32; 5]; 24] {
+    let mut hours = [[0u32; 5]; 24];
+    for r in runs {
+        let cat = category_of(&r.app, map) as usize;
+        for m in r.s..r.s + r.n {
+            if let Some(hour) = hours.get_mut(usize::from(m) / 60) {
+                hour[cat] += 1;
+            }
+        }
+    }
+    hours
+}
+
+fn draw_hours(cv: &Canvas, r: Rect, day: &DayData, pomo: &[Session], look: &StripLook, now_min: Option<u32>, env: &Env) {
+    let t = env.t;
+    let hours = hour_minutes(&day.runs, &look.cfg.categories);
+    let (first, last) = (look.from / 60, look.to.div_ceil(60));
+    let step = r.w / (last - first).max(1) as f32;
+    let w = (step - 1.0).max(1.5);
+    for h in first..last {
+        let x = r.x + (h - first) as f32 * step;
+        cv.fill_rrect(Rect::new(x, r.bottom() - 2.0, w, 2.0), 1.0, t.surface3);
+        let mut base = r.bottom();
+        for cat in Cat::ALL {
+            let mins = hours[h as usize % 24][cat as usize];
+            if mins > 0 {
+                let height = (r.h * mins as f32 / 60.0).max(1.5).min(base - r.y);
+                base -= height;
+                cv.fill_rect(Rect::new(x, base, w, height), look.cfg.color(cat, t));
+            }
+        }
+        if pomo.iter().any(|s| u32::from(s.start) < (h + 1) * 60 && u32::from(s.end) > h * 60) {
+            cv.fill_circle(x + w / 2.0, r.y - 3.0, 1.5, t.accent_strong);
+        }
+    }
+    if let Some(now_min) = now_min {
+        let x = r.x + (now_min.saturating_sub(look.from)) as f32 / 60.0 * step;
+        cv.fill_rect(Rect::new(x - 0.5, r.y - 2.0, 1.5, r.h + 4.0), t.text.a(0.6));
+    }
+}
+
+/// The day round a dial, midnight at the top.
+#[allow(clippy::too_many_arguments)]
+fn draw_dial(cv: &Canvas, (cx, cy): (f32, f32), d: f32, day: &DayData, pomo: &[Session], look: &StripLook, now_min: Option<u32>, env: &Env) {
+    let t = env.t;
+    let width = (d * 0.16).max(3.0);
+    let rad = d / 2.0 - width / 2.0;
+    let turn = |minute: u32| minute as f32 / 1440.0;
+    cv.stroke_circle(cx, cy, rad, t.surface3, width);
+    for seg in segments(&day.runs, &look.cfg.categories) {
+        cv.arc(cx, cy, rad, turn(seg.s.into()), turn((seg.e - seg.s).into()).max(0.004), look.cfg.color(seg.cat, t), width);
+    }
+    for s in pomo.iter().filter(|s| s.end > s.start) {
+        cv.arc(cx, cy, rad - width, turn(s.start.into()), turn((s.end - s.start).into()).max(0.004), t.accent_strong, 2.0);
+    }
+    if let Some(now_min) = now_min {
+        let a = turn(now_min) * std::f32::consts::TAU;
+        cv.fill_circle(cx + rad * a.sin(), cy - rad * a.cos(), width * 0.55, t.text);
+    }
+}
+
+/// A bar split by the share of each category.
+fn draw_breakdown(cv: &Canvas, r: Rect, day: &DayData, cfg: &TimelineCfg, env: &Env) {
+    let t = env.t;
+    let minutes = cat_minutes(day, &cfg.categories);
+    let total: u32 = minutes.iter().sum();
+    cv.fill_rrect(r, r.h / 2.0, t.surface3);
+    if total == 0 {
+        return;
+    }
+    cv.clip(r);
+    let mut x = r.x;
+    for cat in Cat::ALL {
+        let w = r.w * minutes[cat as usize] as f32 / total as f32;
+        if w > 0.0 {
+            // A hairline keeps neighbors apart when they share the accent.
+            cv.fill_rect(Rect::new(x, r.y, (w - 1.0).max(1.0), r.h), cfg.color(cat, t));
+            x += w;
+        }
+    }
+    cv.unclip();
+}
+
+fn dial_size(env: &Env) -> f32 {
+    (env.bar - 10.0).max(22.0)
+}
+
+impl Timeline {
+    /// The room the total takes after the graphic, when it is shown.
+    fn total_width(&self, o: &TimelineCfg, env: &Env) -> f32 {
+        if o.show_total { env.measure(&fmt_duration(self.day.total()), Font::Text, 13.0, 600) + 8.0 } else { 0.0 }
     }
 }
 
@@ -449,14 +676,45 @@ impl Widget for Timeline {
         self.pomo = focus::today_sessions(env.now.date_naive());
     }
 
-    fn width(&self, _env: &Env, _max: f32) -> f32 {
-        STRIP_W + 20.0
+    fn width(&self, env: &Env, _max: f32) -> f32 {
+        let o = env.cfg.opt::<TimelineCfg>(Kind::Timeline.id());
+        let graphic = if o.style == TimelineStyle::Ring { dial_size(env) } else { o.length() };
+        graphic + 20.0 + self.total_width(&o, env)
     }
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
-        let map = env.cfg.opt::<TimelineCfg>(Kind::Timeline.id()).categories;
-        let strip = Rect::new(r.x + 10.0, r.cy() - 4.0, STRIP_W, 8.0);
-        draw_strip(cv, strip, &self.day, &self.pomo, &map, Some(now_minute(env)), env);
+        let o = env.cfg.opt::<TimelineCfg>(Kind::Timeline.id());
+        let now = now_minute(env);
+        let marker = o.now_marker.then_some(now);
+        let pomo: &[Session] = if o.focus_bands { &self.pomo } else { &[] };
+        let (from, to) = span(&o, &self.day.runs, now);
+        let look = StripLook { cfg: &o, from, to };
+        let (x, len, h) = (r.x + 10.0, o.length(), o.thickness());
+        let strip = Rect::new(x, r.cy() - h / 2.0, len, h);
+        let end = match o.style {
+            TimelineStyle::Strip => {
+                draw_strip(cv, strip, &self.day, pomo, &look, marker, env);
+                strip.right()
+            }
+            TimelineStyle::Hours => {
+                let tall = (env.bar - 18.0).max(14.0);
+                draw_hours(cv, Rect::new(x, r.cy() - tall / 2.0, len, tall), &self.day, pomo, &look, marker, env);
+                x + len
+            }
+            TimelineStyle::Ring => {
+                let d = dial_size(env);
+                draw_dial(cv, (x + d / 2.0, r.cy()), d, &self.day, pomo, &look, marker, env);
+                x + d
+            }
+            TimelineStyle::Breakdown => {
+                draw_breakdown(cv, strip, &self.day, &o, env);
+                strip.right()
+            }
+        };
+        if o.show_total {
+            let text = fmt_duration(self.day.total());
+            cv.text(&text, Rect::new(end + 8.0, r.y, r.right() - end - 8.0, r.h), 13.0, 600, env.t.text, Align::Leading);
+        }
     }
 
     fn click(&mut self, _at: Pt, _r: Rect, btn: Btn, _mods: Mods, env: &Env) -> bool {
@@ -575,7 +833,8 @@ impl Panel for TimelinePanel {
         self.nav.draw(cv, r, env);
         let is_today = self.nav.shown(env.now.date_naive()) == env.now.date_naive();
         let strip = Rect::new(x, r.y + TL_TOP, w, 22.0);
-        draw_strip(cv, strip, &self.day, &self.pomo, &self.map, is_today.then(|| now_minute(env)), env);
+        let cfg = TimelineCfg { categories: self.map.clone(), ..Default::default() };
+        draw_strip(cv, strip, &self.day, &self.pomo, &StripLook { cfg: &cfg, from: 0, to: 1440 }, is_today.then(|| now_minute(env)), env);
         for h in [0u32, 6, 12, 18, 24] {
             let lx = x + w * h as f32 / 24.0;
             let (rect, align) = match h {
@@ -633,7 +892,11 @@ impl Panel for TimelinePanel {
         let next = category_of(&app, &self.map).next();
         self.map.insert(app, next.name().to_string());
         let map = self.map.clone();
-        crate::app::update_config(move |c| c.set_opt(Kind::Timeline.id(), &TimelineCfg { categories: map }));
+        crate::app::update_config(move |c| {
+            let mut o: TimelineCfg = c.opt(Kind::Timeline.id());
+            o.categories = map;
+            c.set_opt(Kind::Timeline.id(), &o);
+        });
         Reply::Redraw
     }
 

@@ -35,10 +35,10 @@ impl Widget for Search {
             let p = r.inset(3.0, (r.h - (env.bar - 16.0)).max(0.0) / 2.0);
             cv.fill_rrect(p, p.h / 2.0, t.surface2);
             cv.stroke_rrect(p.inset(0.5, 0.5), p.h / 2.0, t.line, 1.0);
-            cv.icon("search", p.x + 8.0 + env.icon * 0.4, p.cy(), env.icon * 0.8, t.text2, false);
+            cv.icon("search", p.x + 8.0 + env.icon * 0.4, p.cy(), env.icon * 0.8, t.icon2(), false);
             cv.text("Search", Rect::new(p.x + env.icon + 12.0, p.y, p.w - env.icon - 14.0, p.h), 13.0, 400, t.text3, Align::Leading);
         } else {
-            cv.icon("search", r.cx(), r.cy(), env.icon, t.text, false);
+            cv.icon("search", r.cx(), r.cy(), env.icon, t.icon(), false);
         }
     }
 

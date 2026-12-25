@@ -43,7 +43,7 @@ fn set_peek(hwnd: HWND, on: bool) {
 }
 
 /// Presses the keys in order, then releases them in reverse.
-pub(super) fn send_keys(keys: &[VIRTUAL_KEY]) {
+pub(crate) fn send_keys(keys: &[VIRTUAL_KEY]) {
     let ev = |vk: VIRTUAL_KEY, up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -96,8 +96,10 @@ impl Widget for ShowDesktop {
         14.0
     }
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
-        let line = Rect::new(r.cx() - 1.5, r.y + 8.0, 3.0, (r.h - 16.0).max(4.0));
-        cv.fill_rrect(line, 1.5, if self.peeking { env.t.accent } else { env.t.text3 });
+        let k = super::icon_zoom(env);
+        let (w, h) = (3.0 * k, ((r.h - 16.0) * k).min(r.h - 8.0).max(4.0));
+        let line = Rect::new(r.cx() - w / 2.0, r.cy() - h / 2.0, w, h);
+        cv.fill_rrect(line, w / 2.0, if self.peeking { env.t.accent } else { env.t.icon3() });
     }
     fn click(&mut self, _at: Pt, _r: Rect, btn: Btn, _mods: Mods, env: &Env) -> bool {
         if btn != Btn::Left {
@@ -198,7 +200,7 @@ impl Widget for Notifications {
         icon_cell(env)
     }
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
-        cv.icon("notifications", r.cx(), r.cy(), env.icon, env.t.text, false);
+        cv.icon("notifications", r.cx(), r.cy(), env.icon, env.t.icon(), false);
     }
     fn click(&mut self, _at: Pt, _r: Rect, btn: Btn, _mods: Mods, _env: &Env) -> bool {
         if btn != Btn::Left {
@@ -232,7 +234,7 @@ impl Widget for Update {
     }
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
         let waiting = env.cfg.waiting_update().is_some();
-        cv.icon("download", r.cx(), r.cy(), env.icon, if waiting { env.t.accent } else { env.t.text3 }, false);
+        cv.icon("download", r.cx(), r.cy(), env.icon, if waiting { env.t.icon() } else { env.t.icon3() }, false);
         if waiting {
             let d = 7.0;
             cv.fill_rrect(Rect::new(r.cx() + env.icon * 0.5 - d * 0.5, r.cy() - env.icon * 0.5 - d * 0.5, d, d), d * 0.5, env.t.danger);

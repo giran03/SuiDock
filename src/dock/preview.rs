@@ -97,3 +97,108 @@ impl Dock {
         Shown::Drawn
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dock::widget_look::{BackdropStyle, Look, LookColor};
+
+    /// Every fine-tuning value changes the backdrops it is offered for.
+    #[test]
+    #[ignore]
+    fn backdrops_follow_their_fine_tuning() {
+        let gpu = crate::render::Gpu::new(false).unwrap();
+        let t = theme::DARK;
+        let draw = |look: &Look| {
+            let target = crate::dock::pulse::render_check::Target::new(&gpu, 200, 104, 2.0);
+            target.paint(&gpu, None, &|_| {
+                let mut cv = Canvas::new(&gpu, 2.0);
+                cv.fill_rect(Rect::new(0.0, 0.0, 100.0, 52.0), t.surface_solid);
+                widget_look::draw_backdrop(&mut cv, Rect::new(0.0, 0.0, 100.0, 52.0), look, &t);
+            });
+            target.pixels(&gpu)
+        };
+        use BackdropStyle::{GlassChip, Outline, Pill, Tile, Underline};
+        for style in [Pill, Tile, Outline, Underline, GlassChip] {
+            let base = Look { backdrop: Some(style), ..Default::default() };
+            let plain = draw(&base);
+            // The values the sliders start from are the ones drawn.
+            let s = base.backdrop_shape(44.0, &t);
+            let same = Look { backdrop_opacity: Some(s.opacity), backdrop_radius: Some(s.radius), backdrop_border: Some(s.border), ..base.clone() };
+            assert!(draw(&same) == plain, "{style:?} starts elsewhere");
+            assert!(draw(&Look { backdrop_opacity: Some(0.5), ..base.clone() }) != plain, "{style:?} opacity");
+            assert!(draw(&Look { backdrop_border: Some(4.0), ..base.clone() }) != plain, "{style:?} border");
+            if style != Underline {
+                assert!(draw(&Look { backdrop_radius: Some(3.0), ..base.clone() }) != plain, "{style:?} radius");
+            }
+        }
+        std::mem::forget(gpu);
+    }
+
+    /// How each widget follows the shared style: `cargo test style_audit -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn style_audit() {
+        let gpu = crate::render::Gpu::new(false).unwrap();
+        let dir = std::env::var_os("SUIDOCK_FRAMES").map(std::path::PathBuf::from);
+        let t = theme::DARK;
+        let (w, h) = (420.0f32, 64.0f32);
+        let ic = || Some(LookColor::Custom("#ff40ff".into()));
+        let tc = || Some(LookColor::Custom("#40ff40".into()));
+        let looks: [(&str, Look); 6] = [
+            ("base", Look::default()),
+            ("icon", Look { icon_color: ic(), ..Default::default() }),
+            ("text", Look { text_color: tc(), ..Default::default() }),
+            ("both", Look { icon_color: ic(), text_color: tc(), ..Default::default() }),
+            ("big", Look { icon_scale: Some(1.6), ..Default::default() }),
+            ("small", Look { icon_scale: Some(0.6), ..Default::default() }),
+        ];
+        println!("{:16} {:>5} | {:>24} | {:>24} | {:>24} | big changed", "kind", "width", "icon: pink green white", "text: pink green white", "both: pink green white");
+        for kind in Kind::ALL {
+            let live = crate::widgets::create(kind);
+            let mut line = String::new();
+            let mut base = Vec::new();
+            for (n, (name, look)) in looks.iter().enumerate() {
+                let mut cfg = Config::default();
+                cfg.set_look(kind, look.clone());
+                let env = crate::widgets::focus::test_env(&t, &cfg);
+                let sample = live.preview_sample(&env);
+                let wd = sample.as_deref().unwrap_or(live.as_ref());
+                let tok = widget_look::effective_tokens(&t, cfg.look_ref(kind));
+                let senv = Env { t: &tok, icon: widget_look::effective_icon(env.icon, cfg.look_ref(kind)), ..env };
+                let width = wd.width(&senv, w);
+                if n == 0 {
+                    line = format!("{:16} {:5.0}", kind.id(), width);
+                }
+                let (wp, hp) = ((w * 2.0) as u32, (h * 2.0) as u32);
+                let target = crate::dock::pulse::render_check::Target::new(&gpu, wp, hp, 2.0);
+                target.paint(&gpu, None, &|_| {
+                    let mut cv = Canvas::new(&gpu, 2.0);
+                    cv.fill_rect(Rect::new(0.0, 0.0, w, h), t.surface_solid);
+                    if width > 0.0 {
+                        draw_on_bar(&mut cv, wd, width, Rect::new(0.0, 0.0, w, h), &env);
+                    }
+                });
+                let px = target.pixels(&gpu);
+                if let Some(dir) = &dir {
+                    std::fs::write(dir.join(format!("{:02}-{}-{n}{name}_{wp}x{hp}.bgra", kind as u32, kind.id())), &px).unwrap();
+                }
+                let count = |f: &dyn Fn(i32, i32, i32) -> bool| px.chunks(4).filter(|p| f(p[2] as i32, p[1] as i32, p[0] as i32)).count();
+                match *name {
+                    "base" => base = px,
+                    "big" | "small" => line += &format!(" | {}", px.iter().zip(&base).filter(|(a, b)| a != b).count()),
+                    _ => {
+                        line += &format!(
+                            " | {:8}{:8}{:8}",
+                            count(&|r, g, b| r > g + 60 && b > g + 60),
+                            count(&|r, g, b| g > r + 60 && g > b + 60),
+                            count(&|r, g, b| r.min(g).min(b) > 140 && r.max(g).max(b) - r.min(g).min(b) < 30)
+                        );
+                    }
+                }
+            }
+            println!("{line}");
+        }
+        std::mem::forget(gpu);
+    }
+}

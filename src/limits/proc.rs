@@ -10,13 +10,17 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::time::{Duration, Instant};
 
+use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
-use windows::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+use windows::Win32::System::Threading::{
+    OpenProcess, OpenThread, QueryFullProcessImageNameW, ResumeThread, TerminateProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, THREAD_SUSPEND_RESUME,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
@@ -73,6 +77,48 @@ impl Job {
             )?;
             AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle()))?;
             Ok(job)
+        }
+    }
+
+    /// Kills the processes whose program file is one of `names`, then lets the rest outlive
+    /// the job.
+    fn release(&self, names: &[&str]) {
+        // `JOBOBJECT_BASIC_PROCESS_ID_LIST` with room for more ids than a tool starts.
+        #[repr(C)]
+        struct Ids {
+            assigned: u32,
+            listed: u32,
+            // A browser with many tabs is many processes.
+            ids: [usize; 2048],
+        }
+        let mut list = Ids { assigned: 0, listed: 0, ids: [0; 2048] };
+        unsafe {
+            let size = std::mem::size_of::<Ids>() as u32;
+            // With more processes than room it fails but still lists what fits.
+            let _ = QueryInformationJobObject(Some(self.0), JobObjectBasicProcessIdList, &mut list as *mut _ as *mut _, size, None);
+            if list.listed == 0 {
+                return;
+            }
+            for &pid in list.ids.iter().take(list.listed as usize) {
+                let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, false, pid as u32) else { continue };
+                let mut path = [0u16; 1024];
+                let mut len = path.len() as u32;
+                if QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut len).is_ok() {
+                    let path = String::from_utf16_lossy(&path[..len as usize]);
+                    let file = path.rsplit('\\').next().unwrap_or_default();
+                    if names.iter().any(|n| n.eq_ignore_ascii_case(file)) {
+                        let _ = TerminateProcess(process, 1);
+                    }
+                }
+                let _ = CloseHandle(process);
+            }
+            let info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            let _ = SetInformationJobObject(
+                self.0,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of_val(&info) as u32,
+            );
         }
     }
 }
@@ -173,6 +219,35 @@ impl Session {
         self.stdin = None;
     }
 
+    /// The next line of output, waiting at most `wait`; for tools that are answered while
+    /// they run.
+    pub fn line_within(&mut self, wait: Duration) -> Option<String> {
+        self.lines.recv_timeout(wait).ok()
+    }
+
+    /// The tool is past its time limit.
+    pub fn overdue(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    /// Whether the tool has ended by itself, and if so whether it succeeded.
+    pub fn exited(&mut self) -> Option<bool> {
+        self.child.try_wait().ok().flatten().map(|s| s.success())
+    }
+
+    /// Ends the tool, but leaves running what it opened for the user: a browser it had to start
+    /// is in the job too, and would close with it. Should this fail, everything closes.
+    pub fn end_keeping_opened(mut self, tool: &Path) {
+        // Time to finish saving a sign-in, as when it is dropped.
+        self.close_input();
+        let until = Instant::now() + GRACE;
+        while self.exited().is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let own = tool.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        self._job.release(&[own, "node.exe", "cmd.exe", "rundll32.exe"]);
+    }
+
     /// The next line of output; None at the end of output.
     pub fn line(&mut self) -> Result<Option<String>, String> {
         let left = self.deadline.saturating_duration_since(Instant::now());
@@ -219,6 +294,25 @@ mod tests {
         assert_eq!(out.trim(), "hello");
         let slow = run(&cmd, &["/d", "/c", "ping -n 30 127.0.0.1"], Duration::from_millis(300));
         assert!(slow.is_err());
+    }
+
+    #[test]
+    fn what_a_tool_opened_outlives_it() {
+        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe");
+        let out = std::env::temp_dir().join(format!("suidock-opened-{}.txt", std::process::id()));
+        // ping.exe stands in for a browser; cmd.exe is the tool that opened it.
+        let opener = format!("start /b ping -n 3 127.0.0.1 >\"{}\" 2>&1", out.display());
+        let script = out.with_extension("cmd");
+        std::fs::write(&script, format!("@echo off\r\n{opener}\r\n")).unwrap();
+        let mut session = Session::start(&cmd, &["/d", "/c", script.to_str().unwrap()], Duration::from_secs(20)).unwrap();
+        while session.exited().is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        session.end_keeping_opened(&cmd);
+        std::thread::sleep(Duration::from_secs(4));
+        let replies = std::fs::read_to_string(&out).unwrap_or_default().matches("TTL=").count();
+        let _ = (std::fs::remove_file(&out), std::fs::remove_file(&script));
+        assert_eq!(replies, 3);
     }
 
     #[test]

@@ -91,7 +91,7 @@ mod tests {
     const IDS: [&str; 2] = ["apps", "files"];
 
     fn pin(id: &str, title: &str, provider: &str) -> Pin {
-        Pin { id: id.into(), title: title.into(), subtitle: String::new(), icon: Icon::sym("apps"), provider: provider.into(), action: Action::Open(id.into()) }
+        Pin { id: id.into(), title: title.into(), subtitle: String::new(), icon: Icon::sym("apps"), provider: provider.into(), action: Action::Open(id.into()), app: String::new() }
     }
 
     fn live(id: &str, score: i32) -> Item {

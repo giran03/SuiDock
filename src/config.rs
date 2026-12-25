@@ -1,14 +1,16 @@
 //! Settings in %APPDATA%\SuiDock\config.json. Every field has a serde default so older or
 //! partial files keep loading; `sanitized` clamps values and drops unknown widget ids.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::pulse_config::{PulseSettings, UserPreset};
 use crate::widgets::Kind;
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -879,6 +881,8 @@ pub struct Config {
     pub app_badges: bool,
     /// Track foreground app screen time & timeline in the background while SuiDock is running.
     pub background_screen_time: bool,
+    /// Sound and behaviour of the alert cards (timers, reminders).
+    pub alerts: crate::alerts::AlertCfg,
     /// Capture clipboard history in the background while SuiDock is running.
     pub background_clipboard: bool,
     /// Fine customization for separate zone capsules.
@@ -973,6 +977,7 @@ impl Default for Config {
             focus_mode: false,
             desktop_peek: false,
             app_badges: false,
+            alerts: Default::default(),
             background_screen_time: true,
             background_clipboard: true,
             capsules: CapsuleOpts::default(),
@@ -1026,6 +1031,35 @@ impl Config {
         } else {
             self.monitor_docks.insert(device, opts);
         }
+    }
+
+    /// Changes how the dock on one monitor sits and behaves (edge, mode, minimal, overlay):
+    /// `change` sees that monitor's effective settings, and what it alters becomes the
+    /// monitor's own. The main monitor keeps changing the shared settings until it has
+    /// its own.
+    pub fn change_dock_on(&mut self, device: &str, primary: bool, change: impl FnOnce(&mut Config)) {
+        let mut mo = self.monitor_opts(device);
+        if device.trim().is_empty() || (primary && !mo.custom_settings) {
+            return change(self);
+        }
+        if !mo.custom_settings {
+            // Left over from an earlier time it had its own: they must not come back.
+            mo = MonitorDockOpts { enabled: mo.enabled, show_left: mo.show_left, show_center: mo.show_center, show_right: mo.show_right, custom_settings: true, ..Default::default() };
+            self.set_monitor_opts(device.to_string(), mo.clone());
+        }
+        let before = self.for_monitor(device).into_owned();
+        let mut after = before.clone();
+        change(&mut after);
+        if after.edge != before.edge {
+            mo.edge = Some(after.edge);
+        }
+        // Picking a behaviour settles all three, so none is left to the shared settings.
+        if (after.mode, after.minimal, after.overlap_windows) != (before.mode, before.minimal, before.overlap_windows) {
+            mo.mode = Some(after.mode);
+            mo.minimal = Some(after.minimal);
+            mo.overlap_windows = Some(after.overlap_windows && !after.minimal);
+        }
+        self.set_monitor_opts(device.to_string(), mo);
     }
 
     /// Returns the effective `Config` for `device`, borrowing `self` when no per-monitor
@@ -1348,12 +1382,27 @@ impl Config {
         }
         self.pins.retain(|p| !p.path.is_empty() || !p.aumid.is_empty());
         self.widgets.retain(|k, _| Kind::from_id(k).is_some());
+        if self.version < 2 {
+            self.adopt_automatic_text();
+        }
         self.version = VERSION;
         self
     }
 }
 
 impl Config {
+    /// Settings from before each widget chose its own text start with that once, over glass.
+    /// Whatever is picked afterwards stays, and so do the shadow's color and tuning.
+    fn adopt_automatic_text(&mut self) {
+        if self.style != Style::LiquidGlass {
+            return;
+        }
+        self.adaptive_contrast = AdaptiveContrast::Auto;
+        self.dock_text_color.clear();
+        self.text_shadow.enabled = true;
+        self.text_shadow.icons = true;
+    }
+
     /// The version the update widget announces, if it is newer than this one.
     pub fn waiting_update(&self) -> Option<&str> {
         Some(self.update_announced.as_str()).filter(|v| crate::update::is_newer(v, env!("CARGO_PKG_VERSION")))
@@ -1399,48 +1448,343 @@ pub fn data_dir() -> PathBuf {
     base.join("SuiDock")
 }
 
+const FILE: &str = "config.json";
+/// The settings as they were at the last start that could read all of them.
+const LAST_GOOD: &str = "config.json.bak";
+/// The settings from before the last import or factory reset.
+const BEFORE_CHANGE: &str = "config.before-change.json";
+
 pub fn load() -> Config {
-    if !data_dir().join("config.json").exists() {
+    let dir = data_dir();
+    if !dir.join(FILE).exists() && !dir.join(LAST_GOOD).exists() {
         // First run: sit on the edge Explorer's taskbar used.
         let cfg = Config { edge: crate::shell::taskbar::explorer_edge().unwrap_or_default(), ..Config::default() };
         save(&cfg);
         return cfg;
     }
-    load_json::<Config>("config.json").sanitized().retire_update_widget()
+    let (cfg, trouble) = load_from(&dir);
+    let cfg = cfg.sanitized().retire_update_widget();
+    if let Some(text) = trouble {
+        // The old file was moved away. Without a new one the next start would be a first run.
+        if !dir.join(FILE).exists() {
+            save(&cfg);
+        }
+        crate::app::defer(move || crate::widgets::ui::alert_dialog("Settings", text, "warning"));
+    }
+    cfg
 }
 
-pub fn save(cfg: &Config) {
-    save_json("config.json", cfg);
+/// Reads the settings, and what to tell the user when some of them were lost. The file that
+/// could not be read is kept under another name, because the next change writes a new one.
+fn load_from(dir: &Path) -> (Config, Option<&'static str>) {
+    let path = dir.join(FILE);
+    let bytes = match read_patiently(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return last_good(dir, "The settings file was gone. Your settings from an earlier start are back.", "The settings file was gone, so the defaults are used.");
+        }
+        Err(e) => {
+            // Locked, not damaged: it stays where it is.
+            crate::log(&format!("{FILE}: {e}"));
+            hold(&path);
+            return last_good(
+                dir,
+                "The settings file could not be opened. Your settings from an earlier start are used for now.",
+                "The settings file could not be opened, so the defaults are used for now.",
+            );
+        }
+    };
+    match serde_json::from_slice(&bytes).ok().and_then(salvage) {
+        Some((cfg, 0)) => {
+            keep_last_good(dir, &bytes);
+            (cfg, None)
+        }
+        Some((cfg, lost)) => {
+            crate::log(&format!("{FILE}: {lost} settings could not be read"));
+            set_aside(&path);
+            (cfg, Some("Some settings could not be read and are back to their defaults. The old file is kept in the data folder."))
+        }
+        None => {
+            crate::log(&format!("{FILE}: not readable"));
+            set_aside(&path);
+            last_good(
+                dir,
+                "The settings file was damaged. Your settings from an earlier start are back.",
+                "The settings file was damaged, so the defaults are used. The old file is kept in the data folder.",
+            )
+        }
+    }
+}
+
+/// The settings of the last good start with the message `found`, or the defaults with `none`.
+fn last_good(dir: &Path, found: &'static str, none: &'static str) -> (Config, Option<&'static str>) {
+    let kept = read_patiently(&dir.join(LAST_GOOD)).ok().and_then(|b| serde_json::from_slice(&b).ok()).and_then(salvage);
+    match kept {
+        Some((cfg, _)) => (cfg, Some(found)),
+        None => (Config::default(), Some(none)),
+    }
+}
+
+fn keep_last_good(dir: &Path, bytes: &[u8]) {
+    if std::fs::read(dir.join(LAST_GOOD)).is_ok_and(|b| b == bytes) {
+        return;
+    }
+    if let Err(e) = write_whole(dir, LAST_GOOD, bytes) {
+        crate::log(&format!("{LAST_GOOD}: {e}"));
+    }
+}
+
+/// Makes `cfg` what a damaged file falls back to, so that a permission the user has just
+/// withdrawn does not come back with it.
+pub fn save_last_good(cfg: &Config) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(cfg) {
+        keep_last_good(&data_dir(), &bytes);
+    }
+}
+
+/// The settings in `value`, and how many had to be left out because they do not fit. None
+/// when it is not a settings object at all.
+pub fn salvage(value: serde_json::Value) -> Option<(Config, usize)> {
+    let serde_json::Value::Object(mut map) = value else { return None };
+    if let Ok(cfg) = serde_json::from_value(serde_json::Value::Object(map.clone())) {
+        return Some((cfg, 0));
+    }
+    let before = map.len();
+    map.retain(|key, v| {
+        let alone = serde_json::Map::from_iter([(key.clone(), v.clone())]);
+        serde_json::from_value::<Config>(serde_json::Value::Object(alone)).is_ok()
+    });
+    let lost = before - map.len();
+    serde_json::from_value(serde_json::Value::Object(map)).ok().map(|cfg| (cfg, lost.max(1)))
+}
+
+/// False when the settings could not be written.
+pub fn save(cfg: &Config) -> bool {
+    save_json(FILE, cfg)
+}
+
+/// Keeps a copy of the settings before something replaces all of them.
+pub fn keep_before_change(cfg: &Config) -> bool {
+    let kept = save_json(BEFORE_CHANGE, cfg);
+    if kept {
+        HAS_BEFORE_CHANGE.get_or_init(Default::default).store(true, Ordering::Relaxed);
+    }
+    kept
+}
+
+/// Whether `before_change` has settings to go back to. Asked on every draw, so the disk is
+/// looked at once.
+pub fn has_before_change() -> bool {
+    HAS_BEFORE_CHANGE.get_or_init(|| data_dir().join(BEFORE_CHANGE).is_file().into()).load(Ordering::Relaxed)
+}
+
+static HAS_BEFORE_CHANGE: OnceLock<AtomicBool> = OnceLock::new();
+
+pub fn before_change() -> Option<Config> {
+    let bytes = read_patiently(&data_dir().join(BEFORE_CHANGE)).ok()?;
+    serde_json::from_slice::<Config>(&bytes).ok().map(Config::sanitized)
 }
 
 pub fn load_json<T: DeserializeOwned + Default>(name: &str) -> T {
-    std::fs::read(data_dir().join(name))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).map_err(|e| crate::log(&format!("{name}: {e}"))).ok())
-        .unwrap_or_default()
+    load_json_from(&data_dir().join(name))
 }
 
-/// Writes through a temporary file and a rename, so a crash never leaves half a file.
-pub fn save_json<T: Serialize>(name: &str, value: &T) {
-    let dir = data_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let Ok(bytes) = serde_json::to_vec_pretty(value) else { return };
-    let tmp = dir.join(format!("{name}.tmp"));
-    let dst = dir.join(name);
-    if std::fs::write(&tmp, &bytes).is_ok() {
-        // Rename can fail on redirected or virtualised folders; fall back to a plain write.
-        if std::fs::rename(&tmp, &dst).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            if let Err(e) = std::fs::write(&dst, &bytes) {
-                crate::log(&format!("save {name}: {e}"));
+/// A missing file is empty. One that is there but cannot be used is moved out of the way,
+/// so that the next save does not replace what the user had in it.
+fn load_json_from<T: DeserializeOwned + Default>(path: &Path) -> T {
+    match read_patiently(path) {
+        Ok(bytes) => {
+            held().retain(|p| p != path);
+            match serde_json::from_slice(&bytes) {
+                Ok(v) => return v,
+                Err(e) => crate::log(&format!("{}: {e}", path.display())),
             }
+            set_aside(path);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            crate::log(&format!("{}: {e}", path.display()));
+            hold(path);
         }
     }
+    T::default()
+}
+
+/// Files with content that was neither read nor kept: nothing may be written over them.
+static HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn held() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    HELD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn hold(path: &Path) {
+    let mut held = held();
+    if !held.iter().any(|p| p == path) {
+        held.push(path.to_path_buf());
+    }
+}
+
+/// Whether `path` may be written: a held file is moved aside first.
+fn make_way(path: &Path) -> bool {
+    if !held().iter().any(|p| p == path) {
+        return true;
+    }
+    if path.exists() {
+        set_aside(path);
+    } else {
+        held().retain(|p| p != path);
+    }
+    !held().iter().any(|p| p == path)
+}
+
+/// Reads a file, waiting a moment for a virus scanner or backup that holds it.
+pub fn read_patiently(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut tries = 0;
+    loop {
+        match std::fs::read(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound && tries < 3 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Renames `path` to `<name>.unreadable-<time>`, or holds it when that is not possible.
+pub(crate) fn set_aside(path: &Path) -> bool {
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".unreadable-{stamp}"));
+    let to = path.with_file_name(name);
+    match std::fs::rename(path, &to).or_else(|_| std::fs::copy(path, &to).map(|_| ())) {
+        Ok(()) => {
+            held().retain(|p| p != path);
+            true
+        }
+        Err(e) => {
+            crate::log(&format!("{} could not be kept: {e}", path.display()));
+            hold(path);
+            false
+        }
+    }
+}
+
+/// Writes through a temporary file and a rename, so a crash never leaves half a file. False
+/// when nothing could be written.
+pub fn save_json<T: Serialize>(name: &str, value: &T) -> bool {
+    save_json_in(&data_dir(), name, value)
+}
+
+pub(crate) fn save_json_in<T: Serialize + ?Sized>(dir: &Path, name: &str, value: &T) -> bool {
+    if !make_way(&dir.join(name)) {
+        return false;
+    }
+    let result = serde_json::to_vec_pretty(value).map_err(std::io::Error::from).and_then(|bytes| write_whole(dir, name, &bytes));
+    if let Err(e) = &result {
+        crate::log(&format!("save {name}: {e}"));
+    }
+    result.is_ok()
+}
+
+fn write_whole(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let _ = std::fs::create_dir_all(dir);
+    let (tmp, dst) = (dir.join(format!("{name}.tmp")), dir.join(name));
+    std::fs::write(&tmp, bytes)?;
+    // Rename can fail on redirected or virtualised folders; fall back to a plain write.
+    std::fs::rename(&tmp, &dst).or_else(|_| {
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(&dst, bytes)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("suidock-config-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn set_aside_files(dir: &Path) -> usize {
+        std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".unreadable-")).count()
+    }
+
+    #[test]
+    fn one_bad_setting_costs_only_itself_and_the_file_is_kept() {
+        let dir = scratch("one-bad");
+        std::fs::write(dir.join(FILE), r#"{"minimal":true,"timer_minutes":"soon","left":["start"]}"#).unwrap();
+        let (cfg, trouble) = load_from(&dir);
+        assert!(cfg.minimal && trouble.is_some());
+        assert_eq!((cfg.left, cfg.timer_minutes), (vec!["start".to_string()], Config::default().timer_minutes));
+        assert_eq!(set_aside_files(&dir), 1);
+        assert!(!dir.join(LAST_GOOD).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_settings_file_falls_back_to_the_last_good_start() {
+        let dir = scratch("damaged");
+        std::fs::write(dir.join(FILE), r#"{"minimal":true}"#).unwrap();
+        assert!(load_from(&dir).1.is_none());
+        for broken in [&b"{\"minimal\":tr"[..], &[0; 40], b"[]", b""] {
+            std::fs::write(dir.join(FILE), broken).unwrap();
+            let (cfg, trouble) = load_from(&dir);
+            assert!(cfg.minimal && trouble.is_some());
+        }
+        std::fs::remove_file(dir.join(LAST_GOOD)).unwrap();
+        std::fs::write(dir.join(FILE), "no").unwrap();
+        assert!(!load_from(&dir).0.minimal);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_settings_file_falls_back_to_the_last_good_start() {
+        let dir = scratch("gone");
+        std::fs::write(dir.join(LAST_GOOD), r#"{"minimal":true}"#).unwrap();
+        let (cfg, trouble) = load_from(&dir);
+        assert!(cfg.minimal && trouble.is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_locked_file_is_never_written_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch("locked");
+        std::fs::write(dir.join(LAST_GOOD), r#"{"minimal":true}"#).unwrap();
+        for name in [FILE, "todos.json"] {
+            std::fs::write(dir.join(name), "[1]").unwrap();
+        }
+        let lock = |name: &str| std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join(name)).unwrap();
+        let locks = [lock(FILE), lock("todos.json")];
+        assert!(load_from(&dir).0.minimal);
+        assert!(load_json_from::<Vec<u32>>(&dir.join("todos.json")).is_empty());
+        assert!(!save_json_in(&dir, FILE, &1) && !save_json_in(&dir, "todos.json", &[2]));
+        drop(locks);
+        // Readable again: the content is back, and saving is normal.
+        assert_eq!(load_json_from::<Vec<u32>>(&dir.join("todos.json")), [1]);
+        assert!(save_json_in(&dir, "todos.json", &[2]));
+        assert_eq!(set_aside_files(&dir), 0);
+        // Written without having been read: the old content is kept beside it.
+        assert!(save_json_in(&dir, FILE, &1));
+        assert_eq!(set_aside_files(&dir), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_store_is_moved_aside_and_a_missing_one_is_empty() {
+        let dir = scratch("store");
+        let file = dir.join("todos.json");
+        assert!(load_json_from::<Vec<u32>>(&file).is_empty());
+        assert_eq!(set_aside_files(&dir), 0);
+        std::fs::write(&file, "[1, 2").unwrap();
+        assert!(load_json_from::<Vec<u32>>(&file).is_empty());
+        assert!(!file.exists());
+        assert_eq!(set_aside_files(&dir), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_custom_dock_is_switched_per_monitor() {
@@ -1470,6 +1814,32 @@ mod tests {
     }
 
     #[test]
+    fn a_dock_menu_change_on_another_monitor_stays_on_that_monitor() {
+        let mut c = Config::default();
+        c.set_monitor_opts("B".into(), MonitorDockOpts { edge: Some(Edge::Top), show_left: false, ..Default::default() });
+        c.change_dock_on("B", false, |c| c.minimal = !c.minimal);
+        assert!(!c.minimal && c.for_monitor("B").minimal);
+        // The stale edge stays gone, and the zones picked for the monitor stay.
+        assert_eq!(c.for_monitor("B").edge, Edge::Bottom);
+        assert!(!c.monitor_opts("B").show_left);
+        c.change_dock_on("B", false, |c| c.mode = DockMode::Floating);
+        c.change_dock_on("B", false, |c| c.edge = Edge::Top);
+        let b = c.for_monitor("B").into_owned();
+        assert_eq!((b.mode, b.edge, b.minimal), (DockMode::Floating, Edge::Top, true));
+        assert_eq!((c.mode, c.edge), (DockMode::Reserved, Edge::Bottom));
+    }
+
+    #[test]
+    fn a_dock_menu_change_on_the_main_monitor_is_shared_until_it_has_its_own() {
+        let mut c = Config::default();
+        c.change_dock_on("A", true, |c| c.minimal = true);
+        assert!(c.minimal && c.monitor_docks.is_empty());
+        c.set_monitor_opts("A".into(), MonitorDockOpts { custom_settings: true, ..Default::default() });
+        c.change_dock_on("A", true, |c| c.minimal = false);
+        assert!(c.minimal && !c.for_monitor("A").minimal);
+    }
+
+    #[test]
     fn a_monitor_with_only_a_custom_dock_still_gets_a_window() {
         let mut c = Config::default();
         let parts_off = MonitorDockOpts { show_left: false, show_center: false, show_right: false, ..Default::default() };
@@ -1494,6 +1864,23 @@ mod tests {
         assert_eq!((c.effective_hover(), c.magnify), (HoverEffect::Wave, false));
         let some: Config = serde_json::from_str(r#"{"effects":{"music_pulse":true}}"#).unwrap();
         assert!(some.effects.music_pulse && some.effects.sliding_pill && !some.effects.droplet);
+    }
+
+    #[test]
+    fn older_settings_get_the_automatic_text_once() {
+        let read = |json: &str| serde_json::from_str::<Config>(json).unwrap().sanitized();
+        let old = read(r##"{"version":1,"style":"liquid_glass","adaptive_contrast":"light","dock_text_color":"#112233","text_shadow":{"enabled":false,"color":"#3ba7ff","opacity":0.8}}"##);
+        assert_eq!((old.adaptive_contrast, old.dock_text_color.as_str()), (AdaptiveContrast::Auto, ""));
+        assert!(old.text_shadow.enabled && old.text_shadow.icons);
+        assert_eq!((old.text_shadow.color.as_str(), old.text_shadow.opacity), ("#3ba7ff", 0.8));
+        // Picked again later, it stays.
+        let mut again = old;
+        again.adaptive_contrast = AdaptiveContrast::Light;
+        again.text_shadow.enabled = false;
+        let again = read(&serde_json::to_string(&again).unwrap());
+        assert_eq!((again.adaptive_contrast, again.text_shadow.enabled), (AdaptiveContrast::Light, false));
+        // A solid dock has nothing to adapt to.
+        assert_eq!(read(r##"{"version":1,"style":"black","dock_text_color":"#112233"}"##).dock_text_color, "#112233");
     }
 
     #[test]

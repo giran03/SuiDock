@@ -27,7 +27,7 @@ battery_full battery_charging_full bolt schedule timer timer_off hourglass_top a
 play_arrow pause stop skip_next skip_previous replay music_note coffee self_improvement
 volume_up volume_down volume_mute volume_off speaker headphones mic mic_off
 wifi wifi_off bluetooth bluetooth_disabled airplanemode_active wifi_tethering
-brightness_6 dark_mode light_mode do_not_disturb_on keyboard language memory
+brightness_6 dark_mode light_mode do_not_disturb_on notifications_paused keyboard language memory
 developer_board thermostat network_check storage download screenshot_monitor history
 delete delete_sweep terminal search folder folder_open description sticky_note_2 checklist
 check_circle radio_button_unchecked public wb_sunny wb_twilight calendar_month lock bedtime

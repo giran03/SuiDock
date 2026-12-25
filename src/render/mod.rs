@@ -25,6 +25,11 @@ use windows::Win32::Graphics::Dxgi::*;
 
 pub use canvas::{Canvas, Pt, Rect};
 
+/// Width in pixels of the strips `Surface::glass_columns` measures.
+pub const GLASS_COLUMN: u32 = 8;
+/// The glass is measured at most this often: often enough for text, and cheap.
+const GLASS_SAMPLE_MS: u128 = 350;
+
 static SOFTWARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// True when the running renderer draws on the CPU (known once the `Gpu` exists).
@@ -126,7 +131,7 @@ fn create_d3d(cpu: bool) -> Result<(ID3D11Device, ID3D11DeviceContext, bool)> {
 /// A window's composition swap chain and its render targets.
 pub struct Surface {
     pub swap: IDXGISwapChain1,
-    _target: IDCompositionTarget,
+    target: Option<IDCompositionTarget>,
     _visual: IDCompositionVisual,
     rtv: Option<ID3D11RenderTargetView>,
     back: Option<ID3D11Texture2D>,
@@ -136,6 +141,14 @@ pub struct Surface {
     cache: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
     cache_key: Option<(glass::Params, usize)>,
     last_hit: bool,
+    /// Whether to keep `columns` up to date (only automatic text needs them).
+    pub measure_glass: bool,
+    /// Luminance of the finished glass by strip, left to right; NaN where there is none.
+    columns: Vec<f32>,
+    /// The glass changed since it was measured.
+    unmeasured: bool,
+    measured: Option<std::time::Instant>,
+    readback: Option<ID3D11Texture2D>,
     pub w: u32,
     pub h: u32,
     pub dpi: f32,
@@ -164,7 +177,7 @@ impl Surface {
             gpu.dcomp.Commit()?;
             let mut s = Surface {
                 swap,
-                _target: target,
+                target: Some(target),
                 _visual: visual,
                 rtv: None,
                 back: None,
@@ -172,12 +185,26 @@ impl Surface {
                 cache: None,
                 cache_key: None,
                 last_hit: false,
+                measure_glass: false,
+                columns: Vec::new(),
+                unmeasured: true,
+                measured: None,
+                readback: None,
                 w: w.max(1),
                 h: h.max(1),
                 dpi,
             };
             s.bind(gpu)?;
             Ok(s)
+        }
+    }
+
+    /// Lets go of the window, which takes one composition target at a time. Call it before
+    /// making the window a new surface; nothing drawn to this one shows afterwards.
+    pub fn detach(&mut self) {
+        if let Some(target) = self.target.take() {
+            // Fails on a lost device, where releasing the target is all there is to do.
+            let _ = unsafe { target.SetRoot(None::<&IDCompositionVisual>) };
         }
     }
 
@@ -190,6 +217,7 @@ impl Surface {
             self.back = Some(tex);
             self.cache = None;
             self.cache_key = None;
+            self.readback = None;
             let surface: IDXGISurface = self.swap.GetBuffer(0)?;
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
@@ -236,6 +264,7 @@ impl Surface {
                 if let Some((tex, crtv)) = &self.cache {
                     self.last_hit = self.cache_key == Some(key);
                     if !self.last_hit {
+                        self.unmeasured = true;
                         // Same backdrop and only some capsules' lift changed: reshade just them.
                         let partial = match &self.cache_key {
                             Some((old, srv)) if *srv == key.1 => glass::partial_region(old, params),
@@ -255,6 +284,7 @@ impl Surface {
                     }
                     gpu.ctx.CopyResource(back, tex);
                 }
+                self.measure(gpu);
             },
             (_, Some(rtv), _) => unsafe {
                 gpu.ctx.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0]);
@@ -269,6 +299,43 @@ impl Surface {
             gpu.d2d.BeginDraw();
         }
         Canvas::new(gpu, self.dpi / 96.0)
+    }
+
+    /// Brings `columns` up to date when the glass changed, unless that was done just now.
+    fn measure(&mut self, gpu: &Gpu) {
+        if !self.measure_glass || !self.unmeasured || self.measured.is_some_and(|at| at.elapsed().as_millis() < GLASS_SAMPLE_MS) {
+            return;
+        }
+        // Also when it fails: the next change of the glass tries again, not every frame.
+        self.measured = Some(std::time::Instant::now());
+        self.unmeasured = false;
+        let Some((tex, _)) = &self.cache else { return };
+        if self.readback.is_none() {
+            self.readback = readable_copy(gpu, self.w, self.h);
+        }
+        let Some(copy) = &self.readback else { return };
+        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            gpu.ctx.CopyResource(copy, tex);
+            if gpu.ctx.Map(copy, 0, D3D11_MAP_READ, 0, Some(&mut map)).is_err() || map.pData.is_null() {
+                return;
+            }
+            // The last row need not be padded to the full pitch.
+            let len = (self.h as usize - 1) * map.RowPitch as usize + self.w as usize * 4;
+            let bytes = std::slice::from_raw_parts(map.pData as *const u8, len);
+            glass_columns(bytes, self.w as usize, map.RowPitch as usize, &mut self.columns);
+            gpu.ctx.Unmap(copy, 0);
+        }
+    }
+
+    /// How bright the glass is, by strip of `GLASS_COLUMN` pixels. Empty until measured.
+    pub fn glass_columns(&self) -> &[f32] {
+        &self.columns
+    }
+
+    /// The glass has changed but was measured too recently: another frame has to follow.
+    pub fn glass_unmeasured(&self) -> bool {
+        self.measure_glass && self.unmeasured
     }
 
     pub fn glass_was_cached(&self) -> bool {
@@ -296,7 +363,49 @@ pub fn is_device_lost(err: &windows::core::Error) -> bool {
     let code = err.code();
     code == DXGI_ERROR_DEVICE_REMOVED
         || code == DXGI_ERROR_DEVICE_RESET
+        || code == DXGI_ERROR_DEVICE_HUNG
+        || code == DXGI_ERROR_DRIVER_INTERNAL_ERROR
         || code == windows::Win32::Foundation::D2DERR_RECREATE_TARGET
+}
+
+/// Average relative luminance of each strip of `GLASS_COLUMN` pixels in premultiplied BGRA
+/// rows, over the opaque pixels only: the rest is shadow and corners.
+fn glass_columns(bytes: &[u8], w: usize, pitch: usize, out: &mut Vec<f32>) {
+    let strip = GLASS_COLUMN as usize;
+    let linear: [f32; 256] = std::array::from_fn(|i| {
+        let c = i as f32 / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    });
+    let mut sums = vec![(0.0f32, 0u32); w.div_ceil(strip)];
+    for row in bytes.chunks(pitch.max(1)).step_by(4) {
+        for (x, p) in row.chunks_exact(4).take(w).enumerate().step_by(2) {
+            if p[3] == 255 {
+                let s = &mut sums[x / strip];
+                s.0 += 0.0722 * linear[p[0] as usize] + 0.7152 * linear[p[1] as usize] + 0.2126 * linear[p[2] as usize];
+                s.1 += 1;
+            }
+        }
+    }
+    out.clear();
+    out.extend(sums.iter().map(|(sum, n)| if *n > 0 { sum / *n as f32 } else { f32::NAN }));
+}
+
+fn readable_copy(gpu: &Gpu, w: u32, h: u32) -> Option<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut tex = None;
+    unsafe { gpu.d3d.CreateTexture2D(&desc, None, Some(&mut tex)).ok()? };
+    tex
 }
 
 /// Offscreen target for the cached glass pass, same size and format as the back buffer.
@@ -328,10 +437,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn glass_is_measured_by_strip_and_only_where_opaque() {
+        let w = 20;
+        let pitch = w * 4 + 12;
+        let mut bytes = vec![0u8; pitch * 8];
+        for row in bytes.chunks_mut(pitch) {
+            for x in 0..16 {
+                let v = if x < 8 { 255 } else { 0 };
+                row[x * 4..x * 4 + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+            // Shadow, not glass.
+            row[17 * 4 + 3] = 60;
+        }
+        let mut out = vec![9.0; 40];
+        glass_columns(&bytes, w, pitch, &mut out);
+        assert_eq!(out.len(), 3);
+        assert!((out[0] - 1.0).abs() < 1e-3 && out[1] == 0.0 && out[2].is_nan());
+    }
+
+    #[test]
     fn recognizes_device_lost_errors() {
         assert!(is_device_lost(&windows::core::Error::from(DXGI_ERROR_DEVICE_REMOVED)));
         assert!(is_device_lost(&windows::core::Error::from(DXGI_ERROR_DEVICE_RESET)));
         assert!(is_device_lost(&windows::core::Error::from(windows::Win32::Foundation::D2DERR_RECREATE_TARGET)));
         assert!(!is_device_lost(&windows::core::Error::from(windows::Win32::Foundation::E_FAIL)));
+    }
+
+    /// The device-loss rebuild: a window takes only one composition target, so the old
+    /// surface has to let go of it before the new device can make another.
+    #[test]
+    fn a_detached_surface_frees_its_window_for_a_new_device() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WS_POPUP,
+                0,
+                0,
+                16,
+                16,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("window");
+        let old_gpu = Gpu::new(true).expect("gpu");
+        let mut old = Surface::new(&old_gpu, hwnd, 16, 16, 96.0).expect("surface");
+        let new_gpu = Gpu::new(true).expect("second gpu");
+        let taken = Surface::new(&new_gpu, hwnd, 16, 16, 96.0).err().map(|e| e.code());
+        assert_eq!(taken, Some(windows::core::HRESULT(0x8898_0800_u32 as i32)));
+        old.detach();
+        assert!(Surface::new(&new_gpu, hwnd, 16, 16, 96.0).is_ok());
+        drop(old);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }

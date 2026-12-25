@@ -440,9 +440,13 @@ enum Id {
     Startup,
     Guard,
     BgScreenTime,
+    AlertSound,
+    AlertFullscreen,
     BgClipboard,
     SupportEmail,
     SupportCoffee,
+    PairedRepo,
+    PairedDownload,
     AdvRebuildGpu,
     AdvRestoreTaskbar,
     AdvHideTaskbar,
@@ -450,6 +454,8 @@ enum Id {
     AdvOpenLogFile,
     AdvClearThumbs,
     AdvFactoryReset,
+    /// Back to the settings from before the last import or reset.
+    SettingsUndo,
     DownloadsFolderPick,
     DownloadsFolderReset,
     StartAtDock,
@@ -622,6 +628,8 @@ enum Id {
     PomodoroLong,
     PomodoroRounds,
     TimerMinutes,
+    SunLat,
+    SunLon,
     MediaMaxWidth,
     MonitorWarnThreshold(Kind),
     ClipsMaxItems,
@@ -658,6 +666,10 @@ enum Id {
     /// Opens the Glass page from the featured list.
     FeaturedGlass,
     StartImageReset,
+    DesktopsImagePick,
+    DesktopsImageReset,
+    TempImagePick,
+    TempImageReset,
     WidgetOptSeg(Kind, u8),
     WidgetOptToggle(Kind, u8),
     WidgetPreset(Preset),
@@ -832,6 +844,8 @@ fn range(id: Id) -> Option<Range> {
         Id::PomodoroLong => r(5.0, 60.0, 1.0, 0),
         Id::PomodoroRounds => r(1.0, 8.0, 1.0, 0),
         Id::TimerMinutes => r(1.0, 120.0, 1.0, 0),
+        Id::SunLat => r(-90.0, 90.0, 0.5, 2),
+        Id::SunLon => r(-180.0, 180.0, 0.5, 2),
         Id::MediaMaxWidth => r(100.0, 340.0, 10.0, 0),
         Id::MonitorWarnThreshold(_) => r(0.0, 100.0, 5.0, 0),
         Id::ClipsMaxItems => r(10.0, 100.0, 5.0, 0),
@@ -884,6 +898,16 @@ fn set_slider(id: Id, v: f32) {
         Id::PomodoroLong => app::update_config(move |c| c.pomodoro.long_break_min = v.round() as u32),
         Id::PomodoroRounds => app::update_config(move |c| c.pomodoro.rounds_before_long = v.round() as u32),
         Id::TimerMinutes => app::update_config(move |c| c.timer_minutes = v.round() as u32),
+        Id::SunLat | Id::SunLon => app::update_config(move |c| {
+            let mut o = c.opt::<crate::widgets::sun::SunCfg>(Kind::SunTimes.id());
+            if id == Id::SunLat {
+                o.lat = f64::from(v);
+            } else {
+                o.lon = f64::from(v);
+            }
+            (o.set, o.auto) = (true, Some(false));
+            c.set_opt(Kind::SunTimes.id(), &o);
+        }),
         Id::PanelFrost => app::update_config(move |c| c.panel_frost = v),
         Id::MediaMaxWidth => app::update_config(move |c| {
             let mut o = c.opt::<crate::widgets::media::Opts>(Kind::NowPlaying.id());
@@ -1200,7 +1224,7 @@ fn matching(ctl: Ctl, said: bool, query: &str) -> Option<Ctl> {
             let found: Vec<Chip> = chips.into_iter().filter(|c| c.matches(query)).collect();
             (!found.is_empty()).then_some(Ctl::Multi(found))
         }
-        Ctl::Buttons(actions) => actions.iter().any(|a| text_matches(&a.label, query)).then_some(Ctl::Buttons(actions)),
+        Ctl::Buttons(actions) => actions.iter().any(|a| text_matches(a.label, query)).then_some(Ctl::Buttons(actions)),
         Ctl::Seg(labels, sel) => labels.iter().any(|l| text_matches(l, query)).then_some(Ctl::Seg(labels, sel)),
         Ctl::IconSeg(items, sel) => items.iter().any(|(_, l)| text_matches(l, query)).then_some(Ctl::IconSeg(items, sel)),
         _ => None,
@@ -1360,7 +1384,7 @@ pub fn widget_icon(k: Kind) -> &'static str {
         Kind::Hotspot => "wifi_tethering",
         Kind::Brightness => "brightness_6",
         Kind::ThemeToggle => "dark_mode",
-        Kind::Dnd => "do_not_disturb_on",
+        Kind::Dnd => "notifications_paused",
         Kind::Language => "language",
         Kind::Keyboard => "keyboard",
         Kind::Volume => "volume_up",
@@ -1397,7 +1421,7 @@ pub fn widget_desc(k: Kind) -> &'static str {
         Kind::Notifications => "Windows Action Center",
         Kind::Tray => "Notification area icons",
         Kind::TrayPins => "Pinned tray icons anywhere on the dock",
-        Kind::VirtualDesktops => "Switch & create desktops",
+        Kind::VirtualDesktops => "Switch & manage desktops",
         Kind::Search => "Apps, settings, paths & commands",
         Kind::Cpu => "Processor load & top apps",
         Kind::Ram => "Memory usage & top apps",
@@ -1406,12 +1430,12 @@ pub fn widget_desc(k: Kind) -> &'static str {
         Kind::Temperature => "System thermal sensors",
         Kind::Battery => "Charge status & time left",
         Kind::Wifi => "Wireless connection toggle",
-        Kind::Bluetooth => "Bluetooth radio toggle",
+        Kind::Bluetooth => "Devices, battery & on/off",
         Kind::Airplane => "Toggle all wireless radios",
         Kind::Hotspot => "Mobile hotspot status & toggle",
         Kind::Brightness => "Display backlight slider",
         Kind::ThemeToggle => "Switch Windows light/dark mode",
-        Kind::Dnd => "Focus assist & quiet hours",
+        Kind::Dnd => "Turn notifications quiet in one click",
         Kind::Language => "Active keyboard layout",
         Kind::Keyboard => "Touch keyboard & lock keys",
         Kind::Volume => "Master volume slider & mute",
@@ -1823,6 +1847,17 @@ fn reset_slider_config(
         Id::PomodoroLong => c.pomodoro.long_break_min = crate::config::Pomodoro::default().long_break_min,
         Id::PomodoroRounds => c.pomodoro.rounds_before_long = crate::config::Pomodoro::default().rounds_before_long,
         Id::TimerMinutes => c.timer_minutes = Config::default().timer_minutes,
+        Id::SunLat | Id::SunLon => {
+            let mut o = c.opt::<crate::widgets::sun::SunCfg>(Kind::SunTimes.id());
+            if let Some(city) = crate::sensors::location::time_zone() {
+                if id == Id::SunLat {
+                    o.lat = city.coords().0;
+                } else {
+                    o.lon = city.coords().1;
+                }
+            }
+            c.set_opt(Kind::SunTimes.id(), &o);
+        }
         Id::MediaMaxWidth => {
             let mut o = c.opt::<crate::widgets::media::Opts>(Kind::NowPlaying.id());
             o.max_width = crate::widgets::media::Opts::default().max_width;
@@ -2100,6 +2135,7 @@ pub(crate) fn widget_has_options(k: Kind) -> bool {
             | Kind::Volume
             | Kind::Brightness
             | Kind::Wifi
+            | Kind::Bluetooth
             | Kind::AudioOutput
             | Kind::Microphone
             | Kind::Clock
@@ -2355,9 +2391,9 @@ impl Customize {
             })
             .filter(|&k| {
                 q.is_empty()
-                    || text_matches(&k.name(), &q)
-                    || text_matches(&k.group(), &q)
-                    || text_matches(&widget_desc(k), &q)
+                    || text_matches(k.name(), &q)
+                    || text_matches(k.group(), &q)
+                    || text_matches(widget_desc(k), &q)
             })
             .collect()
     }
@@ -2389,13 +2425,13 @@ impl Customize {
                 let (_, title, icon, _) = TABS.iter().find(|x| x.0 == tab).copied().unwrap_or(TABS[0]);
                 let mut tb = Builder::new(v.x, v.y, v.w);
                 self.build_tab(tab, &mut tb, r, env);
-                let tab_matches = text_matches(&title, &gq);
+                let tab_matches = text_matches(title, &gq);
                 let mut rows: Vec<Found> = Vec::new();
                 for it in tb.items {
                     if let Item::Row { r: row, label, hint, ctl, id, disabled } = it {
                         let said = tab_matches
                             || text_matches(&label, &gq)
-                            || text_matches(&hint.as_deref().unwrap_or(""), &gq);
+                            || text_matches(hint.as_deref().unwrap_or(""), &gq);
                         if let Some(ctl) = matching(ctl, said, &gq) {
                             rows.push((label, hint, ctl, id, disabled, row.h));
                         }
@@ -2425,7 +2461,7 @@ impl Customize {
                 .filter_map(|it| {
                     let fresh = !row_ids(&it).iter().any(|id| listed.contains(id));
                     let Item::Row { r: row, label, hint, ctl, id, disabled } = it else { return None };
-                    let said = text_matches(&label, &gq) || text_matches(&hint.as_deref().unwrap_or(""), &gq);
+                    let said = text_matches(&label, &gq) || text_matches(hint.as_deref().unwrap_or(""), &gq);
                     (fresh && said).then_some((label, hint, ctl, id, disabled, row.h))
                 })
                 .collect();
@@ -2440,10 +2476,10 @@ impl Customize {
             let widgets: Vec<Kind> = Kind::ALL
                 .into_iter()
                 .filter(|&k| {
-                    text_matches(&k.name(), &gq)
-                        || text_matches(&widget_desc(k), &gq)
-                        || text_matches(&k.group(), &gq)
-                        || text_matches(&k.id(), &gq)
+                    text_matches(k.name(), &gq)
+                        || text_matches(widget_desc(k), &gq)
+                        || text_matches(k.group(), &gq)
+                        || text_matches(k.id(), &gq)
                 })
                 .collect();
             if !widgets.is_empty() {
@@ -2535,6 +2571,14 @@ impl Customize {
                 b.card();
                 b.row(ROW_H, "Start with Windows", Some("Open SuiDock when you sign in"), Ctl::Toggle(self.startup), Some(Id::Startup));
                 b.end();
+                b.section("Alerts", Some("notifications_active"));
+                b.card();
+                {
+                    use crate::alerts::{AlertSound::*, OverFullscreen};
+                    b.row(ROW_H, "Sound", Some("Played when a timer ends or a reminder is due"), Ctl::Seg(vec!["None", "Windows", "Chime", "Alarm"], pos(&[None, System, Chime, Alarm], &cfg.alerts.sound)), Some(Id::AlertSound));
+                    b.row(ROW_H, "During fullscreen apps", Some("Sound only: the card waits until you leave the app"), Ctl::Seg(vec!["Sound only", "Show", "Wait"], pos(&[OverFullscreen::SoundOnly, OverFullscreen::Show, OverFullscreen::Wait], &cfg.alerts.over_fullscreen)), Some(Id::AlertFullscreen));
+                }
+                b.end();
                 b.section("Background tracking (offline)", Some("history"));
                 b.card();
                 b.row(ROW_H, "Count screen time & timeline in background", Some("Track app usage & day timeline while SuiDock runs, even off-dock or fullscreen. Fully offline on this PC"), Ctl::Toggle(cfg.background_screen_time), Some(Id::BgScreenTime));
@@ -2587,7 +2631,7 @@ impl Customize {
                     "accent" => Some(CONTRASTS.len()),
                     _ => None,
                 };
-                b.row(ROW_H, "Text color", Some("Text and icons on the dock, and their contrast. Auto adapts to what is behind"), Ctl::IconSeg(vec![("contrast", "Auto"), ("light_mode", "Light"), ("dark_mode", "Dark"), ("palette", "Accent")], mode_sel), Some(Id::DockTextMode));
+                b.row(ROW_H, "Text color", Some("Text and icons on the dock, and their contrast. Auto adapts to what is behind each widget"), Ctl::IconSeg(vec![("contrast", "Auto"), ("light_mode", "Light"), ("dark_mode", "Dark"), ("palette", "Accent")], mode_sel), Some(Id::DockTextMode));
                 let text_swatches = [0xffffff, 0x14161a, 0x3ba7ff, 0xbae6fd, 0xfde68a, 0xa7f3d0, 0xfecdd3, 0xd8b4fe];
                 let ts_sel = text_swatches.iter().position(|&h| cfg.dock_text_color.eq_ignore_ascii_case(&format!("#{h:06x}")));
                 b.row(68.0, "Custom text color", None, Ctl::Swatches(text_swatches.iter().map(|&h| C::rgb(h)).collect(), ts_sel), Some(Id::DockTextSwatch));
@@ -3199,7 +3243,7 @@ impl Customize {
                 b.end();
                 b.section("Shell & protection", Some("desktop_windows"));
                 b.card();
-                b.row(ROW_H, "Crash protection", Some("Bring the taskbar back if SuiDock stops unexpectedly. Applies after a restart"), Ctl::Toggle(cfg.guard), Some(Id::Guard));
+                b.row(ROW_H, "Crash protection", Some("If SuiDock stops unexpectedly, bring the taskbar back and start it again. Applies after a restart"), Ctl::Toggle(cfg.guard), Some(Id::Guard));
                 b.actions("Windows taskbar", Some("Restore it without quitting SuiDock, or hide it again if Explorer brought it back"), vec![action("Restore", "open_in_new", Id::AdvRestoreTaskbar), action("Hide", "desktop_windows", Id::AdvHideTaskbar)]);
                 b.end();
                 b.section("Data & logs", Some("folder_open"));
@@ -3213,6 +3257,9 @@ impl Customize {
                 let armed = self.adv_reset_armed.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4));
                 let reset_label = if armed { "Click again to reset" } else { "Factory reset" };
                 b.row(ROW_H, "Reset all settings to defaults", Some("Restore dock, appearance, glass, widget and Command Bar settings to factory defaults"), Ctl::Button { label: reset_label, icon: "delete_sweep", danger: true }, Some(Id::AdvFactoryReset));
+                if crate::config::has_before_change() {
+                    b.row(ROW_H, "Undo last reset or import", Some("Go back to the settings you had. Accounts and audio capture that are off now stay off"), Ctl::Button { label: "Undo", icon: "undo", danger: false }, Some(Id::SettingsUndo));
+                }
                 b.end();
                 b.section("Diagnostics", Some("monitor_heart"));
                 b.card();
@@ -3342,6 +3389,26 @@ impl Customize {
                 b.row(44.0, "Made by", None, Ctl::Detail("CafeTako".into()), None);
                 b.row(ROW_H, "Support", Some("support@cafetako.com"), Ctl::Button { label: "Email us", icon: "open_in_new", danger: false }, Some(Id::SupportEmail));
                 b.row(ROW_H, "Support the developers", Some("SuiDock is free. A coffee helps keep it growing"), Ctl::Button { label: "Buy us a coffee", icon: "coffee", danger: false }, Some(Id::SupportCoffee));
+                b.end();
+                b.section("Best paired with SuiNotch", Some("download"));
+                b.card();
+                {
+                    use crate::update::Companion;
+                    let state = crate::update::companion();
+                    let mut buttons = vec![action("GitHub", "open_in_new", Id::PairedRepo)];
+                    if !matches!(state, Companion::Downloading | Companion::Running(_)) {
+                        buttons.push(action("Download", "download", Id::PairedDownload));
+                    }
+                    let hint = match state {
+                        Companion::Idle => "A living notch for the top of your screen".into(),
+                        Companion::Downloading => "Downloading the latest release\u{2026}".into(),
+                        Companion::Running(v) => format!("v{v} verified, its setup is open"),
+                        Companion::Installed(v) => format!("v{v} installed"),
+                        Companion::Cancelled => "Setup cancelled, installer deleted".into(),
+                        Companion::Failed(msg) => msg,
+                    };
+                    b.row_dyn(ROW_H, "SuiNotch", Some(hint), Ctl::Buttons(buttons), Some(Id::PairedRepo));
+                }
                 b.end();
                 b.section("Shortcuts", Some("keyboard"));
                 b.card();
@@ -4156,6 +4223,15 @@ impl Customize {
                 Id::CapsRightAlign => c.capsules.right_align = crate::config::ContentAlign::from_index(i),
                 Id::ClockStyle => c.clock_style = CLOCKS[i],
                 Id::BatteryStyle => c.battery_style = BATTERIES[i],
+                Id::AlertSound => {
+                    use crate::alerts::AlertSound::*;
+                    c.alerts.sound = [None, System, Chime, Alarm][i.min(3)];
+                    crate::alerts::ring(c.alerts.sound);
+                }
+                Id::AlertFullscreen => {
+                    use crate::alerts::OverFullscreen::*;
+                    c.alerts.over_fullscreen = [SoundOnly, Show, Wait][i.min(2)];
+                }
                 Id::UpdateMode => c.update_mode = i.min(crate::update::MODE_LABELS.len() - 1),
                 Id::WidgetOptSeg(Kind::Storage, 4) => {
                     if let Some(letter) = storage_letter {
@@ -4543,6 +4619,8 @@ impl Customize {
             }
             Hit::Button(Id::SupportEmail) => app::defer(|| crate::sys::open("mailto:support@cafetako.com")),
             Hit::Button(Id::SupportCoffee) => app::defer(|| crate::sys::open("https://buymeacoffee.com/cafetako")),
+            Hit::Button(Id::PairedRepo) => app::defer(|| crate::sys::open(&format!("https://github.com/{}", crate::update::COMPANION_REPO))),
+            Hit::Button(Id::PairedDownload) => crate::update::get_companion(),
             Hit::Button(Id::AdvRebuildGpu) => app::defer(app::recover_gpu),
             Hit::Button(Id::AdvRestoreTaskbar) => app::defer(crate::shell::taskbar::restore),
             Hit::Button(Id::AdvHideTaskbar) => app::defer(crate::shell::taskbar::hide),
@@ -4553,13 +4631,14 @@ impl Customize {
                 crate::render::canvas::clear_bitmaps();
                 return Reply::Redraw;
             }
+            Hit::Button(Id::SettingsUndo) => app::defer(crate::settings_io::undo),
             Hit::Button(Id::AdvFactoryReset) => {
                 let armed = self.adv_reset_armed.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4));
                 if armed {
                     self.adv_reset_armed = None;
                     crate::shell::folders::clear_thumb_cache();
                     crate::render::canvas::clear_bitmaps();
-                    app::update_config(|c| *c = Config::default());
+                    app::defer(crate::settings_io::reset);
                 } else {
                     self.adv_reset_armed = Some(Instant::now());
                 }
@@ -4584,7 +4663,11 @@ impl Customize {
             Hit::Button(Id::BinOpen) => app::defer(|| crate::sys::open("shell:RecycleBinFolder")),
             Hit::Button(Id::TaskViewOpen) => app::defer(crate::shell::vdesktop::task_view),
             Hit::Button(Id::WindowsSettings(k)) => {
-                let uri = if k == Kind::Wifi { "ms-settings:network-wifi" } else { "ms-settings:sound" };
+                let uri = match k {
+                    Kind::Wifi => "ms-settings:network-wifi",
+                    Kind::Bluetooth => "ms-settings:bluetooth",
+                    _ => "ms-settings:sound",
+                };
                 app::defer(move || crate::sys::open(uri));
             }
             Hit::Button(Id::FolderOpen(k)) => {
@@ -4620,6 +4703,18 @@ impl Customize {
                 o.extra_folders.clear();
                 c.set_opt(Kind::Stack.id(), &o);
             }),
+            // A click in the middle of the desktop tiles switches desktops, so this asks the
+            // widget's "Manage desktops" menu entry instead.
+            Hit::Button(Id::WidgetPopup(Kind::VirtualDesktops)) => app::defer(|| {
+                app::with(|a| {
+                    let k = Kind::VirtualDesktops;
+                    if a.dock.kinds().contains(&k) {
+                        a.dock.widget_menu_pick(k, crate::widgets::vdesktop::MENU_MANAGE, &a.cfg);
+                    } else if let Some(d) = a.extra.iter_mut().find(|d| d.kinds().contains(&k)) {
+                        d.widget_menu_pick(k, crate::widgets::vdesktop::MENU_MANAGE, &a.cfg);
+                    }
+                });
+            }),
             Hit::Button(Id::WidgetPopup(k)) => app::defer(move || {
                 app::with(|a| {
                     if !a.dock.open_widget_popup(k, &a.cfg) {
@@ -4638,11 +4733,29 @@ impl Customize {
             }
             Hit::Button(Id::StartImagePick) => app::defer(crate::widgets::start_icon::pick),
             Hit::Button(Id::StartImageReset) => {
-                crate::widgets::start_icon::clear_cache();
+                crate::widgets::start_icon::clear_cache(Kind::Start);
                 app::update_config(|c| {
                     let mut o: crate::widgets::start_icon::Opts = c.opt(Kind::Start.id());
                     o.image.clear();
                     c.set_opt(Kind::Start.id(), &o);
+                });
+            }
+            Hit::Button(Id::TempImagePick) => app::defer(crate::widgets::start_icon::pick_temperature),
+            Hit::Button(Id::TempImageReset) => {
+                crate::widgets::start_icon::clear_cache(Kind::Temperature);
+                app::update_config(|c| {
+                    let mut o: crate::widgets::monitors::Opts = c.opt(Kind::Temperature.id());
+                    o.temp_image.clear();
+                    c.set_opt(Kind::Temperature.id(), &o);
+                });
+            }
+            Hit::Button(Id::DesktopsImagePick) => app::defer(crate::widgets::start_icon::pick_desktops),
+            Hit::Button(Id::DesktopsImageReset) => {
+                crate::widgets::start_icon::clear_cache(Kind::VirtualDesktops);
+                app::update_config(|c| {
+                    let mut o: crate::widgets::vdesktop::Opts = c.opt(Kind::VirtualDesktops.id());
+                    o.image.clear();
+                    c.set_opt(Kind::VirtualDesktops.id(), &o);
                 });
             }
             Hit::Button(Id::DownloadsFolderPick) => app::defer(|| {
@@ -5858,6 +5971,8 @@ fn sample_dev_release() -> crate::update::Release {
 fn preview_frame_ms(k: Kind, cfg: &Config) -> Option<u32> {
     match k {
         Kind::Start => crate::widgets::start_icon::next_frame_ms(&cfg.opt(Kind::Start.id())),
+        Kind::Temperature => crate::widgets::monitors::next_frame_ms(&cfg.opt(Kind::Temperature.id())),
+        Kind::VirtualDesktops => crate::widgets::vdesktop::next_frame_ms(&cfg.opt(Kind::VirtualDesktops.id())),
         Kind::AiLimits => crate::widgets::limits::next_frame_ms(cfg),
         Kind::NowPlaying => crate::widgets::media::preview_frame_ms(cfg),
         _ => None,
@@ -6515,6 +6630,7 @@ impl Panel for Customize {
                 }
                 self.tab == Tab::Updates || self.tab == Tab::Dev || open_modal
             }
+            Note::Event(Event::Companion) => self.tab == Tab::About,
             // The Start card says what became of the picture.
             Note::Event(Event::Data { data, .. }) if data.is::<crate::widgets::start_icon::Decoded>() => true,
             Note::Event(Event::Data { data, .. }) => match data.downcast_ref::<OutMsg>() {

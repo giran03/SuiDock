@@ -13,6 +13,8 @@ use windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_WINDOW_HANDLE;
 pub struct Power {
     pub has_battery: bool,
     pub percent: u8,
+    /// Windows gave a level; `percent` reads 100 when it did not.
+    pub percent_known: bool,
     pub ac: bool,
     pub charging: bool,
     /// Seconds of charge left while on battery, when Windows can tell.
@@ -21,7 +23,7 @@ pub struct Power {
 
 impl Default for Power {
     fn default() -> Self {
-        Power { has_battery: false, percent: 100, ac: true, charging: false, secs_left: None }
+        Power { has_battery: false, percent: 100, percent_known: false, ac: true, charging: false, secs_left: None }
     }
 }
 
@@ -31,6 +33,7 @@ pub fn interpret(ac_line: u8, flag: u8, percent: u8, life_secs: u32) -> Power {
     Power {
         has_battery,
         percent: percent.min(100),
+        percent_known: percent <= 100,
         ac: ac_line == 1,
         charging: has_battery && flag & 8 != 0,
         secs_left: (life_secs != u32::MAX && ac_line != 1).then_some(life_secs),
@@ -157,5 +160,7 @@ mod tests {
         assert_eq!(describe(&p), "40% · on battery · 1 h 20 min left");
         assert_eq!(describe(&interpret(1, 8, 82, u32::MAX)), "82% · charging");
         assert_eq!(describe(&interpret(1, 1, 100, u32::MAX)), "100% · plugged in");
+        assert!(interpret(1, 1, 100, u32::MAX).percent_known);
+        assert!(!interpret(1, 1, 255, u32::MAX).percent_known);
     }
 }

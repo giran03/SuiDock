@@ -115,13 +115,13 @@ impl Widget for Brightness {
             let shown = mons.iter().find(|m| self.opts.targets_monitor(&m.name)).or_else(|| mons.first());
             if let Some(first) = shown {
                 let cell = icon_cell(env);
-                cv.icon("brightness_6", r.x + cell / 2.0, r.cy(), env.icon, env.t.text, false);
+                cv.icon("brightness_6", r.x + cell / 2.0, r.cy(), env.icon, env.t.icon(), false);
                 let pct = format!("{}%", first.pct);
                 cv.text(&pct, Rect::new(r.x + cell, r.y, (r.w - cell - 4.0).max(0.0), r.h), 12.0, 600, env.t.text, Align::Leading);
                 return;
             }
         }
-        icon(cv, r, env, "brightness_6", env.t.text, false);
+        icon(cv, r, env, "brightness_6", env.t.icon(), false);
     }
 
     fn click(&mut self, _at: Pt, _r: Rect, btn: Btn, _mods: Mods, _env: &Env) -> bool {

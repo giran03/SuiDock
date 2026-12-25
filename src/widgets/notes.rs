@@ -130,8 +130,11 @@ pub(crate) fn spawn_list() {
     let _ = std::thread::Builder::new().name("suidock-notes".into()).spawn(|| events::post_data(Kind::Notes, Loaded(list_notes())));
 }
 
-fn read_note(name: &str) -> String {
-    std::fs::read_to_string(path_of(name)).unwrap_or_default()
+/// None when the file cannot be read as text. That is not an empty note: writing over it
+/// would lose what is in it.
+fn read_note(path: &std::path::Path) -> Option<String> {
+    let text = crate::config::read_patiently(path).map_err(|e| e.to_string()).and_then(|b| String::from_utf8(b).map_err(|_| "not UTF-8 text".into()));
+    text.map_err(|e| crate::log(&format!("a note could not be read: {e}"))).ok()
 }
 
 pub(crate) fn write_note(name: &str, text: &str) -> bool {
@@ -215,11 +218,11 @@ impl Widget for Notes {
         };
         match self.bar_text(env) {
             None => {
-                cv.icon("sticky_note_2", r.cx(), r.cy(), env.icon, t.text, false);
+                cv.icon("sticky_note_2", r.cx(), r.cy(), env.icon, t.icon(), false);
                 draw_badge(cv, r.cx() + env.icon * 0.32);
             }
             Some(text) => {
-                cv.icon("sticky_note_2", r.x + 8.0 + env.icon / 2.0, r.cy(), env.icon, t.text, false);
+                cv.icon("sticky_note_2", r.x + 8.0 + env.icon / 2.0, r.cy(), env.icon, t.icon(), false);
                 draw_badge(cv, r.x + 8.0 + env.icon * 0.82);
                 let x = r.x + 8.0 + env.icon + 6.0;
                 cv.text(&text, Rect::new(x, r.y, (r.right() - x - 6.0).max(0.0), r.h), 12.5, 500, t.text2, Align::Leading);
@@ -281,6 +284,10 @@ struct NotePanel {
     current: Option<String>,
     field: ui::TextField,
     dirty: bool,
+    /// The last save failed; the text is only in the editor.
+    unsaved: bool,
+    /// The open note could not be read, so it must not be written either.
+    unreadable: bool,
     since: Option<Instant>,
     scroll: ui::Scroll,
     hover: Option<Hit>,
@@ -305,6 +312,8 @@ impl NotePanel {
             current: None,
             field: ui::TextField::new(true),
             dirty: false,
+            unsaved: false,
+            unreadable: false,
             since: None,
             scroll: ui::Scroll::default(),
             hover: None,
@@ -323,39 +332,73 @@ impl NotePanel {
     }
 
     fn open_note(&mut self, name: &str) {
-        self.save();
-        self.field.set(&read_note(name));
+        if !self.save() {
+            return;
+        }
+        let text = read_note(&path_of(name));
+        self.unreadable = text.is_none();
+        self.field.set(&text.unwrap_or_default());
         self.current = Some(name.to_string());
         self.dirty = false;
     }
 
-    /// Writes the editor text when it changed. An empty fresh note is never created.
-    fn save(&mut self) {
+    /// Writes the editor text when it changed. An empty fresh note is never created. False
+    /// when it could not be written: the text must stay in the editor then.
+    fn save(&mut self) -> bool {
         if !self.dirty {
-            return;
+            return true;
         }
-        self.dirty = false;
-        self.since = None;
         let name = match &self.current {
             Some(n) => n.clone(),
-            None if self.field.text.trim().is_empty() => return,
-            None => {
-                let n = new_name(chrono::Local::now(), &self.st.borrow().list);
-                self.current = Some(n.clone());
-                n
+            None if self.field.text.trim().is_empty() => {
+                self.settled(true);
+                return true;
             }
+            None => new_name(chrono::Local::now(), &self.st.borrow().list),
         };
-        if write_note(&name, &self.field.text) {
+        let ok = write_note(&name, &self.field.text);
+        self.settled(ok);
+        if ok {
             self.st.borrow_mut().saved(&name, &self.field.text);
+            self.current = Some(name);
             app::redraw();
         }
+        ok
+    }
+
+    /// After a save: done with, or to be tried again in a moment.
+    fn settled(&mut self, saved: bool) {
+        self.dirty = !saved;
+        self.unsaved = !saved;
+        self.since = (!saved).then(Instant::now);
     }
 
     fn new_note(&mut self) {
-        self.save();
+        if self.save() {
+            self.start_blank();
+        }
+    }
+
+    fn start_blank(&mut self) {
         self.current = None;
         self.field.set("");
-        self.dirty = false;
+        self.unreadable = false;
+        self.settled(true);
+    }
+
+    /// Below the editor: what became of the text.
+    fn status(&self) -> (&'static str, bool) {
+        if self.unreadable {
+            ("Can't read this note", true)
+        } else if self.unsaved {
+            ("Couldn't save, trying again", true)
+        } else if self.dirty {
+            ("Editing…", false)
+        } else if self.current.is_some() {
+            ("Saved", false)
+        } else {
+            ("", false)
+        }
     }
 
     fn lay(&self, r: Rect) -> Lay {
@@ -392,7 +435,9 @@ impl NotePanel {
 
     /// Opens a themed confirmation dialog; the note panel closes while the modal is shown.
     fn ask_delete(&mut self) {
-        self.save();
+        if !self.save() {
+            return;
+        }
         let Some(name) = self.current.clone() else {
             self.new_note();
             return;
@@ -405,15 +450,19 @@ impl NotePanel {
             "Delete",
             true,
             move || {
-                if std::fs::remove_file(path_of(&name)).is_ok() {
-                    st.borrow_mut().list.retain(|m| m.name != name);
-                    app::redraw();
+                match std::fs::remove_file(path_of(&name)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        crate::log(&format!("a note could not be deleted: {e}"));
+                        ui::alert_dialog("Delete note", "This note could not be deleted. Another app may have it open.", "warning");
+                    }
+                    _ => {
+                        st.borrow_mut().list.retain(|m| m.name != name);
+                        app::redraw();
+                    }
                 }
             },
         );
-        self.current = None;
-        self.field.set("");
-        self.dirty = false;
+        self.start_blank();
     }
 }
 
@@ -447,10 +496,14 @@ impl Panel for NotePanel {
             cv.text("No notes yet", l.list, ui::SMALL, 400, t.text3, Align::Center);
         }
         cv.fill_rect(Rect::new(l.new.right() + 6.0, l.new.y, 1.0, l.list.bottom() - l.new.y), t.line);
-        self.field.draw(cv, l.editor, "Write something…", true, env);
-        let status = if self.dirty { "Editing…" } else { "Saved" };
-        cv.text(status, l.status, ui::SMALL, 400, t.text3, Align::Leading);
+        let hint = if self.unreadable { "Open it in another app" } else { "Write something…" };
+        self.field.draw(cv, l.editor, hint, !self.unreadable, env);
+        let (status, bad) = self.status();
+        cv.text(status, l.status, ui::SMALL, 400, if bad { t.danger } else { t.text3 }, Align::Leading);
         ui::icon_button(cv, l.delete, "delete", false, self.hover == Some(Hit::Delete), env);
+        if self.hover == Some(Hit::Delete) {
+            ui::tip(cv, l.delete, "Delete note", r, env);
+        }
     }
 
     fn hover(&mut self, at: Option<Pt>, r: Rect, _env: &Env) -> Reply {
@@ -527,7 +580,7 @@ impl Panel for NotePanel {
     }
 
     fn key(&mut self, vk: u16, mods: Mods, _env: &Env) -> Reply {
-        if self.field.key(vk, mods) {
+        if !self.unreadable && self.field.key(vk, mods) {
             self.mark_dirty();
             return Reply::Redraw;
         }
@@ -535,7 +588,7 @@ impl Panel for NotePanel {
     }
 
     fn char(&mut self, c: char, _env: &Env) -> Reply {
-        if self.field.char(c) {
+        if !self.unreadable && self.field.char(c) {
             self.mark_dirty();
             return Reply::Redraw;
         }
@@ -570,7 +623,22 @@ impl Panel for NotePanel {
     }
 
     fn closed(&mut self, _env: &Env) {
-        self.save();
+        if !self.save() {
+            // The last place this text is in.
+            let text = self.field.text.clone();
+            app::defer(move || rescue(text));
+        }
+    }
+}
+
+/// Hands over the text of a note that could not be saved, asking again until it is copied.
+fn rescue(text: String) {
+    if ui::copy_text(&text) {
+        ui::alert_dialog("Notes", "Your note could not be saved, so its text was copied to the clipboard. Paste it somewhere safe.", "warning");
+    } else {
+        ui::confirm_dialog("Notes", "Your note could not be saved, and another app is using the clipboard. Copy the text now, or it is lost.", "warning", "Copy text", false, move || {
+            app::defer(move || rescue(text))
+        });
     }
 }
 
@@ -621,6 +689,29 @@ mod tests {
         let t = fit_text("a very long title indeed", 100.0, w);
         assert!(t.ends_with('…') && w(&t) <= 100.0);
         assert_eq!(fit_text("abc", 5.0, w), "…");
+    }
+
+    #[test]
+    fn a_note_that_is_not_text_is_not_taken_for_an_empty_one() {
+        let file = std::env::temp_dir().join(format!("suidock-note-{}.md", std::process::id()));
+        std::fs::write(&file, [0xFF, 0xFE, b'a']).unwrap();
+        assert_eq!(read_note(&file), None);
+        std::fs::write(&file, "hé").unwrap();
+        assert_eq!(read_note(&file).as_deref(), Some("hé"));
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(read_note(&file), None);
+    }
+
+    #[test]
+    fn an_unreadable_note_takes_no_typing_and_a_failed_save_keeps_the_text() {
+        let mut p = NotePanel::new(Rc::new(RefCell::new(State::default())));
+        assert_eq!(p.status(), ("", false));
+        p.field.set("kept");
+        p.settled(false);
+        assert!(p.dirty && p.since.is_some() && p.status().1);
+        assert_eq!(p.field.text, "kept");
+        p.unreadable = true;
+        assert!(p.status().1);
     }
 
     #[test]

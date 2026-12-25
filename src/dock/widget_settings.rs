@@ -4,7 +4,8 @@
 //! search is looking through them.
 
 use super::*;
-use crate::widgets::WHEEL_STEPS;
+use crate::widgets::focus::style;
+use crate::widgets::{reading, screentime, WHEEL_STEPS};
 
 const POLL_SECS: [u32; 4] = [1, 2, 5, 10];
 /// Focus, short break and long break minutes, and the rounds before a long break.
@@ -12,6 +13,11 @@ const POMODOROS: [(u32, u32, u32, u32); 3] = [(25, 5, 15, 4), (50, 10, 20, 3), (
 const MEDIA_WIDTHS: [f32; 4] = [140.0, 200.0, 280.0, 340.0];
 const ALERTS: [f32; 4] = [0.0, 70.0, 85.0, 95.0];
 const FILE_ITEMS: [usize; 3] = [5, 15, 30];
+const CLOCK_CLICKS: [crate::widgets::focus::ClickAction; 2] = [crate::widgets::focus::ClickAction::StartPause, crate::widgets::focus::ClickAction::Popup];
+/// Focus rounds a day; 0 for no goal.
+const GOALS: [u32; 5] = [0, 4, 6, 8, 10];
+/// Screen time limits in minutes; 0 for none.
+const SCREEN_LIMITS: [u32; 6] = [0, 120, 240, 360, 480, 600];
 const TIMER_MINUTES: [u32; 4] = [5, 10, 25, 45];
 
 /// A row of common values for one setting. Its last choice, Custom, brings out the sliders.
@@ -112,8 +118,95 @@ impl Preset {
     }
 }
 
+/// Stores a pick from the rows of [`reading_rows`]: style, icon, color and layout.
+fn set_reading(row: u8, i: usize, look: &mut reading::Look) {
+    match row {
+        0 => look.style = reading::STYLES[i.min(reading::STYLES.len() - 1)],
+        1 => look.icon = i as u8,
+        2 => look.color = reading::INKS[i.min(reading::INKS.len() - 1)],
+        _ => look.vertical = i == 1,
+    }
+}
+
+/// The looks of an icon-and-value widget, in slots `base` to `base + 3`.
+fn reading_rows(b: &mut Builder, k: Kind, base: u8, look: reading::Look, icons: Vec<&'static str>) {
+    let at = |row| Some(Id::WidgetOptSeg(k, base + row));
+    b.row(ROW_H, "Style", Some("Ring fills as the value goes"), Ctl::Seg(vec!["Icon", "Text", "2-line", "Pill", "Ring"], pos(&reading::STYLES, &look.style)), at(0));
+    b.row(ROW_H, "Icon", None, Ctl::Seg(icons, Some(usize::from(look.icon))), at(1));
+    b.row(ROW_H, "Color", None, Ctl::Seg(vec!["Default", "Accent", "Green", "Red"], pos(&reading::INKS, &look.color)), at(2));
+    b.row(ROW_H, "Layout", Some("Vertical puts the value under the icon, on taller bars"), Ctl::Seg(vec!["Horizontal", "Vertical"], Some(usize::from(look.vertical))), at(3));
+}
+
+/// Stores a pick from the rows of [`look_rows`], which sit in slots 3 to 6.
+fn set_look(slot: u8, i: usize, button: &mut style::ButtonLook, time: &mut style::TimeLook, tone: &mut style::Tone, vertical: &mut bool) {
+    match slot {
+        3 => *button = style::BUTTONS[i.min(style::BUTTONS.len() - 1)],
+        4 => *time = style::TIMES[i.min(style::TIMES.len() - 1)],
+        5 => *tone = style::TONES[i.min(style::TONES.len() - 1)],
+        _ => *vertical = i == 1,
+    }
+}
+
+/// The button, time, color and layout of the Pomodoro, Timer and Stopwatch.
+fn look_rows(b: &mut Builder, k: Kind, (button, time, tone, vertical): (style::ButtonLook, style::TimeLook, style::Tone, bool), color_hint: &'static str) {
+    b.row(ROW_H, "Button", Some("How the button and its progress look"), Ctl::Seg(vec!["Ring", "Solid", "Tile", "Icon"], pos(&style::BUTTONS, &button)), Some(Id::WidgetOptSeg(k, 3)));
+    b.row(ROW_H, "Time style", None, Ctl::Seg(vec!["Mono", "Plain", "Large", "2-line", "Flip"], pos(&style::TIMES, &time)), Some(Id::WidgetOptSeg(k, 4)));
+    b.row(ROW_H, "Color", Some(color_hint), Ctl::Seg(vec!["Accent", "Tomato", "Text"], pos(&style::TONES, &tone)), Some(Id::WidgetOptSeg(k, 5)));
+    b.row(ROW_H, "Layout", Some("Vertical puts the time under the button"), Ctl::Seg(vec!["Horizontal", "Vertical"], Some(usize::from(vertical))), Some(Id::WidgetOptSeg(k, 6)));
+}
+
 pub(super) fn apply_widget_seg(c: &mut Config, k: Kind, slot: u8, i: usize) {
     match (k, slot) {
+        (Kind::ScreenTime, 0..=5) => {
+            let mut o: screentime::ScreenOpts = c.opt(k.id());
+            match slot {
+                0..=3 => set_reading(slot, i, &mut o.look),
+                4 => o.format = screentime::FORMATS[i.min(screentime::FORMATS.len() - 1)],
+                _ => o.limit = SCREEN_LIMITS[i.min(SCREEN_LIMITS.len() - 1)],
+            }
+            return c.set_opt(k.id(), &o);
+        }
+        (Kind::SunTimes, 1..=4) => {
+            let mut o: crate::widgets::sun::SunCfg = c.opt(k.id());
+            set_reading(slot - 1, i, &mut o.look);
+            return c.set_opt(k.id(), &o);
+        }
+        (Kind::Timeline, 0..=4) => {
+            let mut o: screentime::TimelineCfg = c.opt(k.id());
+            match slot {
+                0 => o.style = screentime::TIMELINE_STYLES[i.min(screentime::TIMELINE_STYLES.len() - 1)],
+                1 => o.mono = i == 1,
+                2 => o.length = i as u8,
+                3 => o.thickness = i as u8,
+                _ => o.active_only = i == 1,
+            }
+            return c.set_opt(k.id(), &o);
+        }
+        _ => {}
+    }
+    match (k, slot) {
+        (Kind::SunTimes, 0) => {
+            let mut o: crate::widgets::sun::SunCfg = c.opt(k.id());
+            o.auto = Some(i == 0);
+            // Typing starts from the time zone's city rather than from 0, 0.
+            if i == 1 && !o.set {
+                if let Some(city) = crate::sensors::location::time_zone() {
+                    (o.lat, o.lon) = city.coords();
+                    o.set = true;
+                }
+            }
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::WorldClock, 0 | 1) => {
+            use crate::widgets::worldclock::{WorldCfg, CYCLE_SECS};
+            let mut o: WorldCfg = c.opt(k.id());
+            if slot == 0 {
+                o.cycle = i == 1;
+            } else {
+                o.cycle_secs = CYCLE_SECS[i.min(CYCLE_SECS.len() - 1)];
+            }
+            c.set_opt(k.id(), &o);
+        }
         (Kind::Apps, 0) => {
             use crate::widgets::apps::{IndicatorStyle, Opts};
             let mut o: Opts = c.opt(k.id());
@@ -160,19 +253,40 @@ pub(super) fn apply_widget_seg(c: &mut Config, k: Kind, slot: u8, i: usize) {
             c.set_opt(k.id(), &o);
         }
         (Kind::NowPlaying, _) => media_settings::apply_seg(c, slot, i),
-        (Kind::Cpu | Kind::Ram | Kind::Network | Kind::Storage | Kind::Temperature, 0..=4) => {
+        (Kind::Cpu | Kind::Ram | Kind::Network | Kind::Storage | Kind::Temperature, 0..=7) => {
             use crate::widgets::monitors::{Dir, Opts};
             let mut o: Opts = c.opt(k.id());
             match slot {
-                0 => o.set_view_index(i),
+                // A drive has no sparkline, the second view.
+                0 => o.set_view_index(if k == Kind::Storage && i > 0 { i + 1 } else { i }),
                 1 => o.poll_secs = POLL_SECS[i.min(POLL_SECS.len() - 1)],
                 2 if k == Kind::Temperature => o.fahrenheit = i == 1,
                 2 => o.net_mbps = i == 1,
                 3 => o.dir = [Dir::Down, Dir::Up, Dir::Both][i.min(2)],
+                5 => o.vertical = i == 1,
+                6 => o.temp_source = temp_choices().into_iter().nth(i).map(|(key, _)| key).unwrap_or_default(),
+                7 => {
+                    use crate::widgets::monitors::TEMP_ICONS;
+                    // The first tile follows the hardware.
+                    o.temp_icon = i.checked_sub(1).map_or("", |n| TEMP_ICONS[n.min(TEMP_ICONS.len() - 1)]).into();
+                    o.temp_image.clear();
+                }
                 _ => {
                     let Some(letter) = crate::sensors::perf::volumes().get(i).map(|v| v.letter) else { return };
                     o.drive = letter.to_string();
                 }
+            }
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::Battery, 0..=2) => {
+            use crate::widgets::battery::{BatteryClick, Opts, CHARGE_LEVELS, LOW_LEVELS};
+            let mut o: Opts = c.opt(k.id());
+            // The first choice of an alert is "Off".
+            let level = |all: &[u8]| i.checked_sub(1).map_or(0, |n| all[n.min(all.len() - 1)]);
+            match slot {
+                0 => o.click = if i == 1 { BatteryClick::Details } else { BatteryClick::Settings },
+                1 => o.low_alert = level(&LOW_LEVELS),
+                _ => o.charge_alert = level(&CHARGE_LEVELS),
             }
             c.set_opt(k.id(), &o);
         }
@@ -182,9 +296,37 @@ pub(super) fn apply_widget_seg(c: &mut Config, k: Kind, slot: u8, i: usize) {
             o.click = WifiClick::ALL[i.min(WifiClick::ALL.len() - 1)];
             c.set_opt(k.id(), &o);
         }
+        (Kind::Bluetooth, 0) => {
+            use crate::widgets::controls::bluetooth::{BtClick, BtOpts};
+            let mut o: BtOpts = c.opt(k.id());
+            o.click = BtClick::ALL[i.min(BtClick::ALL.len() - 1)];
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::Todos, 0..=2) => {
+            use crate::widgets::todos::{model::Sort, Count, Lead, Opts};
+            let mut o: Opts = c.opt(k.id());
+            match slot {
+                0 => o.count = [Count::Open, Count::Due][i.min(1)],
+                1 => o.sort = [Sort::MyOrder, Sort::Due, Sort::Priority][i.min(2)],
+                _ => o.remind = Lead::ALL[i.min(Lead::ALL.len() - 1)],
+            }
+            c.set_opt(k.id(), &o);
+        }
         (Kind::Volume, 0) => {
             let mut o: crate::widgets::volume::Opts = c.opt(k.id());
             o.wheel_step = WHEEL_STEPS[i.min(WHEEL_STEPS.len() - 1)];
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::Volume, 2) => {
+            use crate::widgets::volume::{Opts, VolumeClick};
+            let mut o: Opts = c.opt(k.id());
+            o.click = VolumeClick::ALL[i.min(VolumeClick::ALL.len() - 1)];
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::Microphone, 0) => {
+            use crate::widgets::controls::sound::{MicClick, MicOpts};
+            let mut o: MicOpts = c.opt(k.id());
+            o.click = MicClick::ALL[i.min(MicClick::ALL.len() - 1)];
             c.set_opt(k.id(), &o);
         }
         (Kind::Volume, 1) => {
@@ -204,10 +346,45 @@ pub(super) fn apply_widget_seg(c: &mut Config, k: Kind, slot: u8, i: usize) {
             o.set_date([DateDisplay::Off, DateDisplay::Short, DateDisplay::WeekdayDate, DateDisplay::Iso][i.min(3)]);
             c.set_opt(k.id(), &o);
         }
+        (Kind::Clock, 1) => {
+            use crate::widgets::calendar::{CalendarCfg, NextEvent};
+            let mut o: CalendarCfg = c.opt(k.id());
+            o.next_event = NextEvent::ALL[i.min(NextEvent::ALL.len() - 1)];
+            c.set_opt(k.id(), &o);
+        }
         (Kind::Pomodoro, 0) => {
             use crate::widgets::focus::{PomodoroBarStyle, PomodoroOpts};
             let mut o: PomodoroOpts = c.opt(k.id());
             o.bar_style = [PomodoroBarStyle::None, PomodoroBarStyle::SlimBar, PomodoroBarStyle::CapsuleFill][i.min(2)];
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::Pomodoro, 1..=2) => {
+            use crate::widgets::focus::PomodoroOpts;
+            let mut o: PomodoroOpts = c.opt(k.id());
+            if slot == 1 { o.click = CLOCK_CLICKS[i.min(1)] } else { o.daily_goal = GOALS[i.min(GOALS.len() - 1)] }
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::Pomodoro, 3..=6) => {
+            let mut o: crate::widgets::focus::PomodoroOpts = c.opt(k.id());
+            set_look(slot, i, &mut o.button, &mut o.time, &mut o.tone, &mut o.vertical);
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::Timer, 0..=1 | 3..=6) => {
+            use crate::widgets::focus::{PomodoroBarStyle, TimerOpts};
+            let mut o: TimerOpts = c.opt(k.id());
+            match slot {
+                0 => o.click = CLOCK_CLICKS[i.min(1)],
+                1 => o.bar_style = [PomodoroBarStyle::None, PomodoroBarStyle::SlimBar, PomodoroBarStyle::CapsuleFill][i.min(2)],
+                _ => set_look(slot, i, &mut o.button, &mut o.time, &mut o.tone, &mut o.vertical),
+            }
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::Stopwatch, 0 | 3..=6) => {
+            let mut o: crate::widgets::focus::StopwatchOpts = c.opt(k.id());
+            match slot {
+                0 => o.click = CLOCK_CLICKS[i.min(1)],
+                _ => set_look(slot, i, &mut o.button, &mut o.time, &mut o.tone, &mut o.vertical),
+            }
             c.set_opt(k.id(), &o);
         }
         (Kind::Downloads | Kind::Screenshots | Kind::Recent | Kind::Stack, 0) => {
@@ -240,6 +417,11 @@ pub(super) fn apply_widget_seg(c: &mut Config, k: Kind, slot: u8, i: usize) {
             o.pools = Pools::ALL[i.min(Pools::ALL.len() - 1)];
             c.set_opt(k.id(), &o);
         }
+        (Kind::AiLimits, 4) => {
+            let mut o = crate::limits::Opts::of(c);
+            o.alert_at = crate::limits::Opts::ALERTS[i.min(3)];
+            c.set_opt(k.id(), &o);
+        }
         (Kind::AiLimits, 3) => {
             let mut o = crate::limits::Opts::of(c);
             o.color = if i == 0 { None } else { Some(o.color.unwrap_or(0x3ba7ff)) };
@@ -248,7 +430,19 @@ pub(super) fn apply_widget_seg(c: &mut Config, k: Kind, slot: u8, i: usize) {
         (Kind::VirtualDesktops, 0) => {
             use crate::widgets::vdesktop::{Opts, VDesktopStyle};
             let mut o: Opts = c.opt(k.id());
-            o.style = [VDesktopStyle::Dots, VDesktopStyle::Numbers, VDesktopStyle::Names][i.min(2)];
+            o.style = VDesktopStyle::ALL[i.min(VDesktopStyle::ALL.len() - 1)];
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::VirtualDesktops, 1) => {
+            use crate::widgets::vdesktop::{Opts, PRESETS};
+            let mut o: Opts = c.opt(k.id());
+            o.icon = PRESETS[i.min(PRESETS.len() - 1)].into();
+            o.image.clear();
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::VirtualDesktops, 2) => {
+            let mut o: crate::widgets::vdesktop::Opts = c.opt(k.id());
+            o.vertical = i == 1;
             c.set_opt(k.id(), &o);
         }
         (Kind::Tray | Kind::TrayPins, 0) => {
@@ -269,6 +463,15 @@ pub(super) fn apply_widget_seg(c: &mut Config, k: Kind, slot: u8, i: usize) {
         }
         _ => {}
     }
+}
+
+/// The temperature sources as (stored key, chip label).
+fn temp_choices() -> Vec<(String, String)> {
+    use crate::sensors::temps;
+    std::iter::once((String::new(), "Auto".to_string()))
+        .chain(temps::sources().into_iter().map(|s| (s.key, s.name)))
+        .chain(std::iter::once((temps::ZONE.to_string(), "System zone".to_string())))
+        .collect()
 }
 
 pub(super) fn apply_widget_toggle(c: &mut Config, k: Kind, slot: u8) {
@@ -340,6 +543,19 @@ pub(super) fn apply_widget_toggle(c: &mut Config, k: Kind, slot: u8) {
             }
             c.set_opt(k.id(), &o);
         }
+        (Kind::Bluetooth, 0..=6) => {
+            let mut o: crate::widgets::controls::bluetooth::BtOpts = c.opt(k.id());
+            match slot {
+                0 => o.show_label = !o.show_label,
+                1 => o.show_battery = !o.show_battery,
+                2 => o.warn_low = !o.warn_low,
+                3 => o.middle_toggle = !o.middle_toggle,
+                4 => o.airplane_button = !o.airplane_button,
+                5 => o.show_disconnected = !o.show_disconnected,
+                _ => o.low_alert = !o.low_alert,
+            }
+            c.set_opt(k.id(), &o);
+        }
         (Kind::AudioOutput, 0) => {
             let mut o: crate::widgets::controls::ControlOpts = c.opt(k.id());
             o.show_label = !o.show_label;
@@ -360,6 +576,13 @@ pub(super) fn apply_widget_toggle(c: &mut Config, k: Kind, slot: u8) {
             o.week_start_sunday = !o.week_start_sunday;
             c.set_opt(k.id(), &o);
         }
+        (Kind::Clock, 2) => {
+            let mut o: crate::widgets::calendar::CalendarCfg = c.opt(k.id());
+            o.remind_imported = !o.remind_imported;
+            c.set_opt(k.id(), &o);
+            // The reminders move to their new list once this change is applied.
+            crate::schedule::poke();
+        }
         (Kind::AiLimits, 0) => {
             let mut o = crate::limits::Opts::of(c);
             o.still = !o.still;
@@ -373,6 +596,20 @@ pub(super) fn apply_widget_toggle(c: &mut Config, k: Kind, slot: u8) {
         (Kind::AiLimits, 2) => {
             let mut o = crate::limits::Opts::of(c);
             o.remaining = !o.remaining;
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::AiLimits, 4) => {
+            let mut o = crate::limits::Opts::of(c);
+            o.merged = !o.merged;
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::AiLimits, 5..=7) => {
+            let mut o = crate::limits::Opts::of(c);
+            match slot {
+                5 => o.no_short_label = !o.no_short_label,
+                6 => o.no_week_label = !o.no_week_label,
+                _ => o.no_percent = !o.no_percent,
+            }
             c.set_opt(k.id(), &o);
         }
         (Kind::AiLimits, 3) => {
@@ -390,24 +627,36 @@ pub(super) fn apply_widget_toggle(c: &mut Config, k: Kind, slot: u8) {
             o.show_countdown = !o.show_countdown;
             c.set_opt(k.id(), &o);
         }
-        (Kind::Pomodoro, 0..=3) => {
+        (Kind::Pomodoro, 0..=4) => {
             let mut o: crate::widgets::focus::PomodoroOpts = c.opt(k.id());
             match slot {
                 0 => o.show_time = !o.show_time,
                 1 => o.auto_start_breaks = !o.auto_start_breaks,
                 2 => o.auto_start_focus = !o.auto_start_focus,
                 3 => o.chime = !o.chime,
+                4 => o.round_dots = !o.round_dots,
                 _ => {}
             }
             c.set_opt(k.id(), &o);
         }
-        (Kind::Todos, 0..=3) => {
+        (Kind::Timer, 0) => {
+            let mut o: crate::widgets::focus::TimerOpts = c.opt(k.id());
+            o.show_time = !o.show_time;
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::Stopwatch, 0) => {
+            let mut o: crate::widgets::focus::StopwatchOpts = c.opt(k.id());
+            o.show_time = !o.show_time;
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::Todos, 0..=4) => {
             let mut o: crate::widgets::todos::Opts = c.opt(k.id());
             match slot {
                 0 => o.ring = !o.ring,
                 1 => o.show_badge = !o.show_badge,
                 2 => o.hide_completed = !o.hide_completed,
-                _ => o.show_next_task = !o.show_next_task,
+                3 => o.show_next_task = !o.show_next_task,
+                _ => o.morning = !o.morning,
             }
             c.set_opt(k.id(), &o);
         }
@@ -438,6 +687,15 @@ pub(super) fn apply_widget_toggle(c: &mut Config, k: Kind, slot: u8) {
         (Kind::ScreenTime | Kind::Timeline, 0) => {
             c.background_screen_time = !c.background_screen_time;
         }
+        (Kind::Timeline, 1..=3) => {
+            let mut o: screentime::TimelineCfg = c.opt(k.id());
+            match slot {
+                1 => o.now_marker = !o.now_marker,
+                2 => o.focus_bands = !o.focus_bands,
+                _ => o.show_total = !o.show_total,
+            }
+            c.set_opt(k.id(), &o);
+        }
         (Kind::RecycleBin, 0) => {
             let mut o: crate::widgets::files::Opts = c.opt(k.id());
             o.show_badge = !o.show_badge;
@@ -456,6 +714,11 @@ pub(super) fn apply_widget_toggle(c: &mut Config, k: Kind, slot: u8) {
         (Kind::VirtualDesktops, 1) => {
             let mut o: crate::widgets::vdesktop::Opts = c.opt(k.id());
             o.active_capsule = !o.active_capsule;
+            c.set_opt(k.id(), &o);
+        }
+        (Kind::VirtualDesktops, 2) => {
+            let mut o: crate::widgets::vdesktop::Opts = c.opt(k.id());
+            o.manage_button = !o.manage_button;
             c.set_opt(k.id(), &o);
         }
         (Kind::ShowDesktop, 0) => {
@@ -509,16 +772,28 @@ pub(super) fn reset_widget(c: &mut Config, k: Kind) {
             c.app_badges = new.app_badges;
         }
         Kind::NowPlaying => put::<crate::widgets::media::Opts>(c, k.id(), |_, _| {}),
-        Kind::Cpu | Kind::Ram | Kind::Network | Kind::Storage | Kind::Temperature => put::<crate::widgets::monitors::Opts>(c, k.id(), |_, _| {}),
+        Kind::Cpu | Kind::Ram | Kind::Network | Kind::Storage => put::<crate::widgets::monitors::Opts>(c, k.id(), |_, _| {}),
+        Kind::Temperature => {
+            crate::widgets::start_icon::clear_cache(k);
+            put::<crate::widgets::monitors::Opts>(c, k.id(), |_, _| {});
+        }
         Kind::Volume => put::<crate::widgets::volume::Opts>(c, k.id(), |_, _| {}),
         Kind::Brightness => put::<crate::widgets::controls::brightness::Opts>(c, k.id(), |_, _| {}),
         Kind::Wifi => put::<crate::widgets::controls::wifi::WifiOpts>(c, k.id(), |_, _| {}),
+        // Names given to devices, and the hidden ones, are not a look.
+        Kind::Bluetooth => put::<crate::widgets::controls::bluetooth::BtOpts>(c, k.id(), |old, fresh| {
+            (fresh.names, fresh.hidden) = (old.names.clone(), old.hidden.clone());
+        }),
         Kind::AudioOutput => put::<crate::widgets::controls::ControlOpts>(c, k.id(), |_, _| {}),
+        Kind::Microphone => put::<crate::widgets::controls::sound::MicOpts>(c, k.id(), |_, _| {}),
         Kind::Clock => {
             put::<crate::widgets::calendar::CalendarCfg>(c, k.id(), |_, _| {});
             (c.clock_style, c.clock_24h, c.clock_seconds) = (new.clock_style, new.clock_24h, new.clock_seconds);
         }
-        Kind::Battery => c.battery_style = new.battery_style,
+        Kind::Battery => {
+            put::<crate::widgets::battery::Opts>(c, k.id(), |_, _| {});
+            c.battery_style = new.battery_style;
+        }
         // Which accounts are connected is not a look.
         Kind::AiLimits => put::<crate::limits::Opts>(c, k.id(), |old, fresh| {
             (fresh.claude, fresh.codex, fresh.antigravity) = (old.claude, old.codex, old.antigravity);
@@ -528,7 +803,14 @@ pub(super) fn reset_widget(c: &mut Config, k: Kind) {
             c.pomodoro = new.pomodoro;
             c.focus_mode = new.focus_mode;
         }
-        Kind::Timer => c.timer_minutes = new.timer_minutes,
+        Kind::Timer => {
+            put::<crate::widgets::focus::TimerOpts>(c, k.id(), |_, _| {});
+            c.timer_minutes = new.timer_minutes;
+        }
+        Kind::Stopwatch => put::<crate::widgets::focus::StopwatchOpts>(c, k.id(), |_, _| {}),
+        Kind::ScreenTime => put::<screentime::ScreenOpts>(c, k.id(), |_, _| {}),
+        // Categories given to apps are not a look.
+        Kind::Timeline => put::<screentime::TimelineCfg>(c, k.id(), |old, fresh| fresh.categories = old.categories.clone()),
         Kind::Todos => put::<crate::widgets::todos::Opts>(c, k.id(), |_, _| {}),
         Kind::Notes => put::<crate::widgets::notes::Opts>(c, k.id(), |_, _| {}),
         Kind::Clipboard => put::<crate::widgets::clips::ClipsCfg>(c, k.id(), |old, fresh| fresh.persist = old.persist),
@@ -541,15 +823,21 @@ pub(super) fn reset_widget(c: &mut Config, k: Kind) {
         }
         Kind::WorldClock => put::<crate::widgets::worldclock::WorldCfg>(c, k.id(), |old, fresh| {
             *fresh = old.clone();
-            fresh.show_offset = crate::widgets::worldclock::WorldCfg::default().show_offset;
+            let d = crate::widgets::worldclock::WorldCfg::default();
+            (fresh.show_offset, fresh.cycle, fresh.cycle_secs) = (d.show_offset, d.cycle, d.cycle_secs);
         }),
         Kind::SunTimes => put::<crate::widgets::sun::SunCfg>(c, k.id(), |old, fresh| {
             *fresh = old.clone();
             fresh.show_countdown = crate::widgets::sun::SunCfg::default().show_countdown;
+            fresh.look = Default::default();
         }),
-        Kind::VirtualDesktops => put::<crate::widgets::vdesktop::Opts>(c, k.id(), |_, _| {}),
+        // The names and icons the user gave their desktops are not a look.
+        Kind::VirtualDesktops => {
+            crate::widgets::start_icon::clear_cache(k);
+            put::<crate::widgets::vdesktop::Opts>(c, k.id(), |old, fresh| fresh.desks = old.desks.clone());
+        }
         Kind::Start => {
-            crate::widgets::start_icon::clear_cache();
+            crate::widgets::start_icon::clear_cache(k);
             put::<crate::widgets::start_icon::Opts>(c, k.id(), |_, _| {});
         }
         Kind::ShowDesktop => {
@@ -633,12 +921,22 @@ impl Customize {
             Kind::Cpu | Kind::Ram | Kind::Network | Kind::Storage | Kind::Temperature => {
                 use crate::widgets::monitors::{Dir, Opts};
                 let o: Opts = cfg.opt(k.id());
-                let views: Vec<&'static str> = if k == Kind::Cpu {
-                    vec!["Value", "Sparkline", "Bar", "Icon", "Ring", "2-line", "Graph", "Cores"]
+                let drive = k == Kind::Storage;
+                let views: Vec<&'static str> = if drive {
+                    vec!["Value", "Bar", "Icon", "Ring", "2-line"]
+                } else if k == Kind::Cpu {
+                    vec!["Value", "Sparkline", "Bar", "Icon", "Ring", "2-line", "Cores"]
                 } else {
-                    vec!["Value", "Sparkline", "Bar", "Icon", "Ring", "2-line", "Graph"]
+                    vec!["Value", "Sparkline", "Bar", "Icon", "Ring", "2-line"]
                 };
-                pulse_page::chips(b, env, "View style", None, views.iter().map(|v| v.to_string()).collect(), Some(o.view_index()), Id::WidgetOptSeg(k, 0));
+                pulse_page::chips(b, env, "View style", None, views.iter().map(|v| v.to_string()).collect(), Some(match o.view_index() {
+                    i if drive && i > 1 => i - 1,
+                    i => i,
+                }), Id::WidgetOptSeg(k, 0));
+                if drive || k == Kind::Temperature {
+                    let hint = if drive { "Vertical stacks the widget and stands the drives side by side" } else { "Vertical stacks the widget and stands the gauge upright" };
+                    b.row(ROW_H, "Layout", Some(hint), Ctl::Seg(vec!["Horizontal", "Vertical"], Some(usize::from(o.vertical))), Some(Id::WidgetOptSeg(k, 5)));
+                }
                 // Drives are read once a minute, whatever the setting.
                 if k != Kind::Storage {
                     let poll = POLL_SECS.iter().position(|&s| s == o.poll_secs);
@@ -650,6 +948,11 @@ impl Customize {
                     b.row(ROW_H, "Unit", Some("Bytes or bits per second"), Ctl::Seg(vec!["MB/s", "Mbps"], Some(usize::from(o.net_mbps))), Some(Id::WidgetOptSeg(k, 2)));
                 }
                 if k == Kind::Temperature {
+                    let choices = temp_choices();
+                    let sel = choices.iter().position(|(key, _)| *key == o.temp_source).unwrap_or(0);
+                    let labels = choices.into_iter().map(|(_, label)| label).collect();
+                    pulse_page::chips(b, env, "Source", Some("The CPU's own sensor needs a driver, so it is not listed"), labels, Some(sel), Id::WidgetOptSeg(k, 6));
+                    self.temp_icon_rows(b, k, &o);
                     b.row(ROW_H, "Unit", None, Ctl::Seg(vec!["°C", "°F"], Some(usize::from(o.fahrenheit))), Some(Id::WidgetOptSeg(k, 2)));
                 }
                 if k == Kind::Storage {
@@ -680,6 +983,7 @@ impl Customize {
                 }
                 let step = WHEEL_STEPS.iter().position(|&x| x == o.wheel_step);
                 b.row(ROW_H, "Wheel step", None, Ctl::Seg(vec!["1%", "2%", "4%", "5%", "10%"], step), Some(Id::WidgetOptSeg(k, 0)));
+                b.row(ROW_H, "Left click", Some("The mixer is also in the right-click menu"), Ctl::Seg(vec!["Mute", "Open the mixer"], Some(o.click.index())), Some(Id::WidgetOptSeg(k, 2)));
                 b.group(env, "Mouse", "Clicks on the speaker", vec![chip("Middle-click mutes", "Middle-click the widget to mute", o.middle_mute, Id::WidgetOptToggle(k, 1))]);
             }
             Kind::Brightness => {
@@ -718,6 +1022,25 @@ impl Customize {
                 b.group(env, "Behavior", "Shortcuts and extras", chips);
                 b.actions("Windows", None, vec![action("Windows settings", "open_in_new", Id::WindowsSettings(k))]);
             }
+            Kind::Bluetooth => {
+                use crate::widgets::controls::bluetooth::BtOpts;
+                let o: BtOpts = cfg.opt(k.id());
+                b.row(ROW_H, "Left click", Some("What a click on the icon does"), Ctl::Seg(vec!["Device list", "Switch on/off", "Settings"], Some(o.click.index())), Some(Id::WidgetOptSeg(k, 0)));
+                let chips = vec![
+                    chip("Name", "The connected device's name on the dock", o.show_label, Id::WidgetOptToggle(k, 0)),
+                    chip("Battery", "Its battery level, if the device reports one", o.show_battery, Id::WidgetOptToggle(k, 1)),
+                    chip("Low battery color", "The icon changes color at 20% and 10%", o.warn_low, Id::WidgetOptToggle(k, 2)),
+                    chip("Low battery alert", "A card once when a connected device falls to 20%", o.low_alert, Id::WidgetOptToggle(k, 6)),
+                    chip("Paired devices", "List devices that are not connected too", o.show_disconnected, Id::WidgetOptToggle(k, 5)),
+                ];
+                b.group(env, "Show", "What the widget and its list show", chips);
+                let chips = vec![
+                    chip("Middle-click switches", "Middle-click the icon to turn Bluetooth on or off", o.middle_toggle, Id::WidgetOptToggle(k, 3)),
+                    chip("Airplane button", "An airplane-mode switch in the device list", o.airplane_button, Id::WidgetOptToggle(k, 4)),
+                ];
+                b.group(env, "Behavior", "Shortcuts and extras", chips);
+                b.actions("Windows", None, vec![action("Windows settings", "open_in_new", Id::WindowsSettings(k))]);
+            }
             Kind::AudioOutput => {
                 let o: crate::widgets::controls::ControlOpts = cfg.opt(k.id());
                 b.group(env, "Show", "What the widget shows beside its icon", vec![chip("Name", "The network or device name on the dock", o.show_label, Id::WidgetOptToggle(k, 0))]);
@@ -730,10 +1053,11 @@ impl Customize {
                     chip("Muted pill", "Tint the button red while the microphone is muted", o.muted_pill, Id::WidgetOptToggle(k, 1)),
                 ];
                 b.group(env, "Display", "How the microphone state is shown", chips);
+                b.row(ROW_H, "Left click", Some("With controls, middle-click mutes"), Ctl::Seg(vec!["Mute", "Open controls"], Some(o.click.index())), Some(Id::WidgetOptSeg(k, 0)));
                 b.actions("Windows", None, vec![action("Sound settings", "open_in_new", Id::WindowsSettings(k))]);
             }
             Kind::Clock => {
-                use crate::widgets::calendar::{CalendarCfg, DateDisplay};
+                use crate::widgets::calendar::{CalendarCfg, DateDisplay, NextEvent};
                 let cal: CalendarCfg = cfg.opt(k.id());
                 let date = match cal.date_in(cfg.clock_style) { DateDisplay::Off => 0, DateDisplay::Short => 1, DateDisplay::WeekdayDate => 2, DateDisplay::Iso => 3 };
                 pulse_page::chips(
@@ -751,23 +1075,39 @@ impl Customize {
                     chip("Seconds", "Show seconds on the clock", cfg.clock_seconds, Id::ClockSeconds).off_if((cfg.clock_style == ClockStyle::Flip).then_some("Flip clock shows hours and minutes only")),
                     chip("Week numbers", "Number the weeks in the calendar", cal.week_numbers, Id::WidgetOptToggle(k, 0)),
                     chip("Week starts Sunday", "Off starts the calendar's weeks on Monday", cal.week_start_sunday, Id::WidgetOptToggle(k, 1)),
+                    chip("Remind imported", "Remind me of imported events, at their own alarm or 10 minutes before", cal.remind_imported, Id::WidgetOptToggle(k, 2)),
                 ];
                 b.group(env, "Options", "Extras for the clock and its calendar", chips);
+                let next = NextEvent::ALL.iter().position(|n| *n == cal.next_event).unwrap_or(0);
+                b.row(ROW_H, "Next event", Some("Named beside the clock this long before it starts"), Ctl::Seg(vec!["Off", "15 min", "30 min", "1 hour", "All day"], Some(next)), Some(Id::WidgetOptSeg(k, 1)));
                 let remove = self.armed_label(Id::CalendarClear, "Remove events", "Confirm remove");
-                b.actions("Calendar events", Some("From .ics files, kept on this PC"), vec![
+                b.actions("Imported events", Some("From .ics files. Your own events stay."), vec![
                     action("Import file", "folder_open", Id::CalendarImport),
                     action(remove, "delete", Id::CalendarClear).danger(),
                 ]);
             }
             Kind::WorldClock => {
                 let o: crate::widgets::worldclock::WorldCfg = cfg.opt(k.id());
+                b.row(ROW_H, "Style", Some("Cycle shows one clock at a time; hover holds it and the wheel steps through"), Ctl::Seg(vec!["Side by side", "Cycle"], Some(usize::from(o.cycle))), Some(Id::WidgetOptSeg(k, 0)));
+                let secs = crate::widgets::worldclock::CYCLE_SECS.iter().position(|s| *s == o.cycle_secs);
+                let off = (!o.cycle).then_some("Set Style to Cycle first");
+                b.row_disabled(ROW_H, "Change every", None, Ctl::Seg(vec!["5 s", "10 s", "30 s", "1 min"], secs), Some(Id::WidgetOptSeg(k, 1)), off);
                 b.group(env, "Show", "What each clock shows", vec![chip("Time offset", "Show +Xh / -Xh beside each city", o.show_offset, Id::WidgetOptToggle(k, 0))]);
                 Self::popup_row(b, "Cities", "Add or remove them in the widget's popup", "Edit cities", k, cfg);
             }
             Kind::SunTimes => {
                 let o: crate::widgets::sun::SunCfg = cfg.opt(k.id());
                 b.group(env, "Show", "What the widget shows", vec![chip("Countdown", "Time until the next sunrise or sunset", o.show_countdown, Id::WidgetOptToggle(k, 0))]);
-                Self::popup_row(b, "Location", "Set your coordinates in the widget's popup", "Set location", k, cfg);
+                reading_rows(b, k, 1, o.look, vec!["Horizon", "Sun", "Moon"]);
+                b.row(ROW_H, "Location", Some("Automatic uses Windows location, else your time zone's main city"), Ctl::Seg(vec!["Automatic", "Manual"], Some(usize::from(!o.automatic()))), Some(Id::WidgetOptSeg(k, 0)));
+                Self::popup_row(b, "Today", "Sunrise, sunset and daylight in the widget's popup", "Show", k, cfg);
+                if !o.automatic() || searching {
+                    let off = o.automatic().then_some("Set Location to Manual first");
+                    let frac = |v: f64, max: f64| ((v + max) / (2.0 * max)).clamp(0.0, 1.0) as f32;
+                    let hint = Some("Drag, or click the number to type it");
+                    b.row_disabled(ROW_H, "Latitude", hint, Ctl::Slider { value: frac(o.lat, 90.0), readout: format!("{:.2}\u{b0}", o.lat) }, Some(Id::SunLat), off);
+                    b.row_disabled(ROW_H, "Longitude", hint, Ctl::Slider { value: frac(o.lon, 180.0), readout: format!("{:.2}\u{b0}", o.lon) }, Some(Id::SunLon), off);
+                }
             }
             Kind::AiLimits => {
                 use crate::widgets::limits_styles::Style;
@@ -788,10 +1128,15 @@ impl Customize {
                 use crate::limits::Pools;
                 b.row(ROW_H, "Antigravity limits", Some("Shown on the dock"), Ctl::Seg(Pools::ALL.into_iter().map(Pools::name).collect(), pos(&Pools::ALL, &o.pools)), Some(Id::WidgetOptSeg(k, 2)));
                 let chips = vec![
+                    chip("Merged", "Both windows in one shape: 5h on the left, week on the right", o.merged, Id::WidgetOptToggle(k, 4)),
+                    chip("5h label", "The short window's name beside its number", !o.no_short_label, Id::WidgetOptToggle(k, 5)),
+                    chip("Week label", "The weekly window's name beside its number", !o.no_week_label, Id::WidgetOptToggle(k, 6)),
+                    chip("Percentages", "How much of each window, as a number", !o.no_percent, Id::WidgetOptToggle(k, 7)),
                     chip("App icons", "Mark each provider with its app's icon instead of letters", !o.letters, Id::WidgetOptToggle(k, 1)),
                     chip("Animate", "Liquid, Chomp, Orbs, Orbit and Hourglass move", !o.still, Id::WidgetOptToggle(k, 0)),
                 ];
                 b.group(env, "Options", "How the widget looks", chips);
+                b.row(ROW_H, "Alert", Some("A card beside the dock when a limit reaches this level"), Ctl::Seg(vec!["Off", "75%", "90%", "95%"], pos(&crate::limits::Opts::ALERTS, &o.alert_at)), Some(Id::WidgetOptSeg(k, 4)));
                 b.row(ROW_H, "Show remaining", Some("Display remaining quota instead of used percentage"), Ctl::Toggle(o.remaining), Some(Id::WidgetOptToggle(k, 2)));
                 b.row(ROW_H, "Sync with Now Playing", Some("Use the playing song's colors for bars, liquids, and dials"), Ctl::Toggle(o.sync_now_playing), Some(Id::WidgetOptToggle(k, 3)));
                 let sync_reason = o.sync_now_playing.then_some("Turn off Sync with Now Playing to pick a preset or custom color");
@@ -824,6 +1169,16 @@ impl Customize {
             }
             Kind::Battery => {
                 b.row(ROW_H, "Style", None, Ctl::Seg(vec!["Battery", "Ring", "Core", "Dots", "Gauge"], pos(&BATTERIES, &cfg.battery_style)), Some(Id::BatteryStyle));
+                use crate::widgets::battery::{BatteryClick, Opts, CHARGE_LEVELS, LOW_LEVELS};
+                let o: Opts = cfg.opt(k.id());
+                let chosen = |level: Option<u8>, all: &[u8]| match level {
+                    None => Some(0),
+                    Some(v) => all.iter().position(|&a| a == v).map(|n| n + 1),
+                };
+                let click = usize::from(o.click == BatteryClick::Details);
+                b.row(ROW_H, "Click", Some("Details are also in the right-click menu"), Ctl::Seg(vec!["Windows settings", "Battery details"], Some(click)), Some(Id::WidgetOptSeg(k, 0)));
+                b.row(ROW_H, "Low battery alert", Some("A card when the level drops to this"), Ctl::Seg(vec!["Off", "10%", "15%", "20%", "25%", "30%"], chosen(o.low_level(), &LOW_LEVELS)), Some(Id::WidgetOptSeg(k, 1)));
+                b.row(ROW_H, "Charge limit reminder", Some("A card to unplug at this level"), Ctl::Seg(vec!["Off", "80%", "85%", "90%", "95%", "100%"], chosen(o.charge_level(), &CHARGE_LEVELS)), Some(Id::WidgetOptSeg(k, 2)));
             }
             Kind::Pomodoro => {
                 let p = &cfg.pomodoro;
@@ -833,7 +1188,10 @@ impl Customize {
                     crate::widgets::focus::PomodoroBarStyle::SlimBar => 1,
                     crate::widgets::focus::PomodoroBarStyle::CapsuleFill => 2,
                 };
+                b.row(ROW_H, "Left click", Some("What a click does. The popup is also in the right-click menu"), Ctl::Seg(vec!["Start and pause", "Open the popup"], pos(&CLOCK_CLICKS, &o.click)), Some(Id::WidgetOptSeg(k, 1)));
+                b.row(ROW_H, "Daily goal", Some("Focus rounds to reach each day, shown in the popup"), Ctl::Seg(vec!["Off", "4", "6", "8", "10"], pos(&GOALS, &o.daily_goal)), Some(Id::WidgetOptSeg(k, 2)));
                 b.row(ROW_H, "Progress bar", Some("Extra progress indicator on the dock"), Ctl::Seg(vec!["None", "Slim bar", "Capsule"], Some(bar_idx)), Some(Id::WidgetOptSeg(k, 0)));
+                look_rows(b, k, (o.button, o.time, o.tone, o.vertical), "Tomato and Text override synced colors. Breaks stay green on Tomato");
                 if self.preset_row(b, "Rhythm", Some("Focus and break minutes"), Preset::Pomodoro, cfg) {
                     b.row(ROW_H, "Focus duration", Some("Length of each focus session"), Ctl::Slider { value: frac(p.focus_min as f32, 5.0, 90.0), readout: format!("{}m", p.focus_min) }, Some(Id::PomodoroFocus));
                     b.row(ROW_H, "Short break", None, Ctl::Slider { value: frac(p.short_break_min as f32, 1.0, 30.0), readout: format!("{}m", p.short_break_min) }, Some(Id::PomodoroShort));
@@ -842,6 +1200,7 @@ impl Customize {
                 }
                 let chips = vec![
                     chip("Timer on dock", "Show the time left on the dock", o.show_time, Id::WidgetOptToggle(k, 0)),
+                    chip("Round dots", "A dot for each round finished today", o.round_dots, Id::WidgetOptToggle(k, 4)),
                     chip("Auto-start breaks", "A break starts when a focus round ends", o.auto_start_breaks, Id::WidgetOptToggle(k, 1)),
                     chip("Auto-start focus", "The next focus round starts when a break ends", o.auto_start_focus, Id::WidgetOptToggle(k, 2)),
                     chip("Chime", "Play a sound when a round ends", o.chime, Id::WidgetOptToggle(k, 3)),
@@ -850,9 +1209,25 @@ impl Customize {
                 b.group(env, "Options", "How the timer behaves", chips);
             }
             Kind::Timer => {
+                let o: crate::widgets::focus::TimerOpts = cfg.opt(k.id());
+                b.row(ROW_H, "Left click", Some("What a click does. The popup is also in the right-click menu"), Ctl::Seg(vec!["Start and pause", "Open the popup"], pos(&CLOCK_CLICKS, &o.click)), Some(Id::WidgetOptSeg(k, 0)));
+                let bar_idx = match o.bar_style {
+                    crate::widgets::focus::PomodoroBarStyle::None => 0,
+                    crate::widgets::focus::PomodoroBarStyle::SlimBar => 1,
+                    crate::widgets::focus::PomodoroBarStyle::CapsuleFill => 2,
+                };
+                b.row(ROW_H, "Progress bar", Some("Extra progress indicator on the dock"), Ctl::Seg(vec!["None", "Slim bar", "Capsule"], Some(bar_idx)), Some(Id::WidgetOptSeg(k, 1)));
+                look_rows(b, k, (o.button, o.time, o.tone, o.vertical), "Tomato and Text override synced colors");
+                b.group(env, "Show", "What the widget shows", vec![chip("Timer on dock", "Show the time left on the dock", o.show_time, Id::WidgetOptToggle(k, 0))]);
                 if self.preset_row(b, "Default duration", Some("Starting length for new timers"), Preset::Timer, cfg) {
                     b.row(ROW_H, "Custom duration", None, Ctl::Slider { value: frac(cfg.timer_minutes as f32, 1.0, 120.0), readout: format!("{}m", cfg.timer_minutes) }, Some(Id::TimerMinutes));
                 }
+            }
+            Kind::Stopwatch => {
+                let o: crate::widgets::focus::StopwatchOpts = cfg.opt(k.id());
+                b.row(ROW_H, "Left click", Some("What a click does. The popup is also in the right-click menu"), Ctl::Seg(vec!["Start and pause", "Open the popup"], pos(&CLOCK_CLICKS, &o.click)), Some(Id::WidgetOptSeg(k, 0)));
+                look_rows(b, k, (o.button, o.time, o.tone, o.vertical), "Tomato and Text override synced colors");
+                b.group(env, "Show", "What the widget shows", vec![chip("Time on dock", "Show the elapsed time on the dock", o.show_time, Id::WidgetOptToggle(k, 0))]);
             }
             Kind::Todos => {
                 let o: crate::widgets::todos::Opts = cfg.opt(k.id());
@@ -863,6 +1238,10 @@ impl Customize {
                     chip("Next task on dock", "Show the next open task beside the icon when space allows", o.show_next_task, Id::WidgetOptToggle(k, 3)),
                 ];
                 b.group(env, "Display", "How todos are shown", chips);
+                b.row(ROW_H, "Count", Some("What the number on the dock counts"), Ctl::Seg(vec!["Open todos", "Due today and overdue"], Some(o.count as usize)), Some(Id::WidgetOptSeg(k, 0)));
+                b.row(ROW_H, "Sort", Some("Order of the list"), Ctl::Seg(vec!["My order", "By due time", "By priority"], Some(o.sort as usize)), Some(Id::WidgetOptSeg(k, 1)));
+                pulse_page::chips(b, env, "Remind me", None, ["At the time", "10 min before", "1 hour before", "Never"].map(str::to_string).to_vec(), Some(o.remind as usize), Id::WidgetOptSeg(k, 2));
+                b.row(ROW_H, "Morning reminder for dated todos", Some("At 09:00, for todos with a day but no time"), Ctl::Toggle(o.morning), Some(Id::WidgetOptToggle(k, 4)));
             }
             Kind::Notes => {
                 let o: crate::widgets::notes::Opts = cfg.opt(k.id());
@@ -888,6 +1267,32 @@ impl Customize {
                 }
             }
             Kind::ScreenTime | Kind::Timeline => {
+                if k == Kind::ScreenTime {
+                    let o: screentime::ScreenOpts = cfg.opt(k.id());
+                    reading_rows(b, k, 0, o.look, vec!["Hourglass", "Chart", "Eye", "Devices"]);
+                    b.row(ROW_H, "Time format", None, Ctl::Seg(vec!["3 h 12 m", "3:12", "3.2 h"], pos(&screentime::FORMATS, &o.format)), Some(Id::WidgetOptSeg(k, 4)));
+                    b.row(ROW_H, "Daily limit", Some("The widget turns amber past it. Without one, the ring fills over 8 h"), Ctl::Seg(vec!["Off", "2h", "4h", "6h", "8h", "10h"], pos(&SCREEN_LIMITS, &o.limit)), Some(Id::WidgetOptSeg(k, 5)));
+                } else {
+                    use screentime::{TimelineStyle, TIMELINE_STYLES};
+                    let o: screentime::TimelineCfg = cfg.opt(k.id());
+                    b.row(ROW_H, "Style", None, Ctl::Seg(vec!["Strip", "Hours", "Dial", "Share"], pos(&TIMELINE_STYLES, &o.style)), Some(Id::WidgetOptSeg(k, 0)));
+                    b.row(ROW_H, "Color", Some("A color per category, or all in your accent"), Ctl::Seg(vec!["Categories", "Accent"], Some(usize::from(o.mono))), Some(Id::WidgetOptSeg(k, 1)));
+                    if o.style != TimelineStyle::Ring || searching {
+                        b.row(ROW_H, "Length", None, Ctl::Seg(vec!["Short", "Normal", "Long"], Some(usize::from(o.length))), Some(Id::WidgetOptSeg(k, 2)));
+                    }
+                    if matches!(o.style, TimelineStyle::Strip | TimelineStyle::Breakdown) || searching {
+                        b.row(ROW_H, "Thickness", None, Ctl::Seg(vec!["Thin", "Medium", "Thick"], Some(usize::from(o.thickness))), Some(Id::WidgetOptSeg(k, 3)));
+                    }
+                    if matches!(o.style, TimelineStyle::Strip | TimelineStyle::Hours) || searching {
+                        b.row(ROW_H, "Range", Some("The whole day, or from your first use until now"), Ctl::Seg(vec!["All day", "Since first use"], Some(usize::from(o.active_only))), Some(Id::WidgetOptSeg(k, 4)));
+                    }
+                    let chips = vec![
+                        chip("Now marker", "A mark at the current time", o.now_marker, Id::WidgetOptToggle(k, 1)),
+                        chip("Focus rounds", "Mark finished Pomodoro rounds", o.focus_bands, Id::WidgetOptToggle(k, 2)),
+                        chip("Total", "Today's screen time beside the timeline", o.show_total, Id::WidgetOptToggle(k, 3)),
+                    ];
+                    b.group(env, "Show", "What the widget shows", chips);
+                }
                 b.row(ROW_H, "Count in background", Some("Track screen time & day timeline while SuiDock runs, even off-dock or fullscreen. Fully offline on this PC"), Ctl::Toggle(cfg.background_screen_time), Some(Id::WidgetOptToggle(k, 0)));
             }
             Kind::Downloads | Kind::Screenshots | Kind::Recent | Kind::Stack => {
@@ -946,15 +1351,39 @@ impl Customize {
                 ]);
             }
             Kind::VirtualDesktops => {
-                use crate::widgets::vdesktop::{Opts, VDesktopStyle};
+                use crate::widgets::start_icon::{self, State};
+                use crate::widgets::vdesktop::{Opts, VDesktopStyle, PRESETS};
                 let o: Opts = cfg.opt(k.id());
-                let style = match o.style { VDesktopStyle::Dots => 0, VDesktopStyle::Numbers => 1, VDesktopStyle::Names => 2 };
-                b.row(ROW_H, "Style", None, Ctl::Seg(vec!["Dots", "Numbers", "Names"], Some(style)), Some(Id::WidgetOptSeg(k, 0)));
-                let mut chips = vec![chip("Wheel switches desktops", "Scroll over the widget to change desktop", o.wheel_switch, Id::WidgetOptToggle(k, 0))];
+                let style = VDesktopStyle::ALL.iter().position(|s| *s == o.style);
+                b.row(ROW_H, "Style", Some("Tiles switch desktops with one click"), Ctl::Seg(vec!["Dots", "Numbers", "Names", "Tiles", "Icon"], style), Some(Id::WidgetOptSeg(k, 0)));
+                if o.style != VDesktopStyle::Icon || searching {
+                    b.row(ROW_H, "Layout", Some("Vertical stacks dots, tiles, or the icon and text"), Ctl::Seg(vec!["Horizontal", "Vertical"], Some(o.vertical as usize)), Some(Id::WidgetOptSeg(k, 2)));
+                }
+                if o.style.has_icon() || searching {
+                    let image = o.image_name();
+                    let selected = image.is_none().then(|| PRESETS.iter().position(|p| *p == o.preset())).flatten();
+                    b.row(pulse_page::icon_row_height(b, PRESETS.len()), "Icon", None, Ctl::Icons(&PRESETS, selected), Some(Id::WidgetOptSeg(k, 1)));
+                    let hint = match image.map(|name| start_icon::state(k, name).0) {
+                        None => "PNG, JPG, GIF, WebP, BMP, ICO or TIFF, up to 8 MB".to_string(),
+                        Some(State::Loading) => "Loading your image...".to_string(),
+                        Some(State::Failed(e)) => format!("Could not show your image: {e}"),
+                        Some(State::Ready(_)) => "Showing your image".to_string(),
+                    };
+                    let mut actions = vec![action("Choose", "folder_open", Id::DesktopsImagePick)];
+                    if image.is_some() {
+                        actions.push(action("Use a preset", "close", Id::DesktopsImageReset));
+                    }
+                    b.row_dyn(ROW_H, "Custom image", Some(hint), Ctl::Buttons(actions), Some(Id::DesktopsImagePick));
+                }
+                let mut chips = vec![
+                    chip("Wheel switches desktops", "Scroll over the widget to change desktop", o.wheel_switch, Id::WidgetOptToggle(k, 0)),
+                    chip("Manage button", "A button on the widget to rename, re-icon or close desktops", o.manage_button, Id::WidgetOptToggle(k, 2)),
+                ];
                 if o.style == VDesktopStyle::Dots || searching {
                     chips.push(chip("Active capsule", "Stretch the active desktop dot into a pill", o.active_capsule, Id::WidgetOptToggle(k, 1)).off_if((o.style != VDesktopStyle::Dots).then_some("Dots style only")));
                 }
                 b.group(env, "Options", "How the widget looks and answers the mouse", chips);
+                Self::popup_row(b, "Desktops", "Switch, create, rename or close", "Manage", k, cfg);
                 b.actions("Windows", None, vec![action("Task View", "open_in_new", Id::TaskViewOpen)]);
             }
             Kind::Start => {
@@ -964,7 +1393,7 @@ impl Customize {
                 let selected = image.is_none().then(|| PRESETS.iter().position(|p| *p == o.preset())).flatten();
                 b.row(pulse_page::icon_row_height(b, PRESETS.len()), "Icon", None, Ctl::Icons(&PRESETS, selected), Some(Id::WidgetOptSeg(k, 0)));
                 let mut animated = false;
-                let hint = match image.map(|name| start_icon::state(name).0) {
+                let hint = match image.map(|name| start_icon::state(k, name).0) {
                     None => "PNG, JPG, GIF, WebP, BMP, ICO or TIFF, up to 8 MB".to_string(),
                     Some(State::Loading) => "Loading your image...".to_string(),
                     Some(State::Failed(e)) => format!("Could not show your image: {e}"),
@@ -997,7 +1426,7 @@ impl Customize {
                 let cols = [5usize, 6, 7, 8, 9].iter().position(|&c| c == o.clamped_cols());
                 let pins = [0usize, 3, 6, 9, 12].iter().position(|&p| p == o.clamped_max_bar_pins());
                 b.row(ROW_H, "Sort tray icons", None, Ctl::Seg(vec!["Default", "Name", "Color", "Pinned"], Some(sort)), Some(Id::WidgetOptSeg(k, 0)));
-                b.row(ROW_H, "Max icons in tray bar", Some("0 shows the chevron only"), Ctl::Seg(vec!["0", "3", "6", "9", "12"], pins), Some(Id::WidgetOptSeg(k, 2)));
+                b.row(ROW_H, "Max icons left of chevron", Some("Icons right of it have no limit"), Ctl::Seg(vec!["0", "3", "6", "9", "12"], pins), Some(Id::WidgetOptSeg(k, 2)));
                 let chips = vec![
                     chip("Intercept tray icons", "Capture Windows notification icons into the dock", !o.no_intercept, Id::WidgetOptToggle(k, 0)),
                     chip("Pin indicators", "A dot or bar under pinned icons in the popup", o.show_pin_dots, Id::WidgetOptToggle(k, 1)),
@@ -1046,6 +1475,30 @@ impl Customize {
             }
             _ => {}
         }
+    }
+
+    /// The temperature widget's symbol, or the user's own picture.
+    fn temp_icon_rows(&self, b: &mut Builder, k: Kind, o: &crate::widgets::monitors::Opts) {
+        use crate::widgets::monitors::TEMP_ICONS;
+        use crate::widgets::start_icon::{self, State};
+        const TILES: [&str; 11] = [
+            "auto_awesome", "thermostat", "device_thermostat", "local_fire_department", "developer_board", "memory",
+            "hard_drive", "ac_unit", "mode_fan", "speed", "bolt",
+        ];
+        let image = start_icon::picture_name(k, &o.temp_image);
+        let selected = image.is_none().then(|| TEMP_ICONS.iter().position(|i| *i == o.temp_icon).map_or(0, |n| n + 1));
+        b.row(pulse_page::icon_row_height(b, TILES.len()), "Icon", None, Ctl::Icons(&TILES, selected), Some(Id::WidgetOptSeg(k, 7)));
+        let hint = match image.map(|name| start_icon::state(k, name).0) {
+            None => "The first icon above follows the hardware being read".to_string(),
+            Some(State::Loading) => "Loading your image...".to_string(),
+            Some(State::Failed(e)) => format!("Could not show your image: {e}"),
+            Some(State::Ready(_)) => "Showing your image".to_string(),
+        };
+        let mut actions = vec![action("Choose", "folder_open", Id::TempImagePick)];
+        if image.is_some() {
+            actions.push(action("Use an icon", "close", Id::TempImageReset));
+        }
+        b.row_dyn(ROW_H, "Custom image", Some(hint), Ctl::Buttons(actions), Some(Id::TempImagePick));
     }
 
     /// A button that opens the popup where `k` keeps a list or a form of its own. The popup
@@ -1176,15 +1629,24 @@ impl Customize {
             let pad = look.pad.unwrap_or(0.0);
             let mb = look.margin_before.unwrap_or(0.0);
             let ma = look.margin_after.unwrap_or(0.0);
-            let op = look.backdrop_opacity.unwrap_or(0.18);
-            let rad = look.backdrop_radius.unwrap_or(10.0);
-            let bw = look.backdrop_border.unwrap_or(1.0);
+            let shape = look.backdrop_shape((env.cfg.bar_height() - 8.0).max(4.0), env.t);
+            let (op, rad, bw) = (shape.opacity, shape.radius.min(24.0), shape.border);
+            let backdrop = look.backdrop.unwrap_or_default();
+            // Without a backdrop there is nothing to shape, and a line has no corners.
+            let shaped = self.searching() || backdrop != BackdropStyle::None;
+            let corners = self.searching() || !matches!(backdrop, BackdropStyle::None | BackdropStyle::Underline);
             b.row(ROW_H, "Inner padding", None, Ctl::Slider { value: frac(pad, 0.0, 32.0), readout: format!("{} px", pad.round() as i32) }, Some(Id::WidgetStylePad(k)));
             b.row(ROW_H, "Space before", None, Ctl::Slider { value: frac(mb, 0.0, 48.0), readout: format!("{} px", mb.round() as i32) }, Some(Id::WidgetStyleMarginBefore(k)));
             b.row(ROW_H, "Space after", None, Ctl::Slider { value: frac(ma, 0.0, 48.0), readout: format!("{} px", ma.round() as i32) }, Some(Id::WidgetStyleMarginAfter(k)));
-            b.row(ROW_H, "Backdrop opacity", None, Ctl::Slider { value: frac(op, 0.0, 1.0), readout: format!("{}%", (op * 100.0).round() as i32) }, Some(Id::WidgetStyleOpacity(k)));
-            b.row(ROW_H, "Corner radius", None, Ctl::Slider { value: frac(rad, 0.0, 24.0), readout: format!("{} px", rad.round() as i32) }, Some(Id::WidgetStyleRadius(k)));
-            b.row(ROW_H, "Border width", None, Ctl::Slider { value: frac(bw, 0.0, 4.0), readout: format!("{:.1} px", bw) }, Some(Id::WidgetStyleBorder(k)));
+            if shaped {
+                b.row(ROW_H, "Backdrop opacity", None, Ctl::Slider { value: frac(op, 0.0, 1.0), readout: format!("{}%", (op * 100.0).round() as i32) }, Some(Id::WidgetStyleOpacity(k)));
+            }
+            if corners {
+                b.row(ROW_H, "Corner radius", None, Ctl::Slider { value: frac(rad, 0.0, 24.0), readout: format!("{} px", rad.round() as i32) }, Some(Id::WidgetStyleRadius(k)));
+            }
+            if shaped {
+                b.row(ROW_H, "Border width", None, Ctl::Slider { value: frac(bw, 0.0, 4.0), readout: format!("{:.1} px", bw) }, Some(Id::WidgetStyleBorder(k)));
+            }
         }
 
         b.actions(

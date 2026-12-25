@@ -125,6 +125,8 @@ struct Shared {
     dir: Option<PathBuf>,
     entries: Vec<Entry>,
     seen: i64,
+    /// The folder was not there at the last look.
+    missing: bool,
 }
 
 type St = Rc<RefCell<Shared>>;
@@ -243,7 +245,7 @@ impl Widget for Files {
         let t = env.t;
         let cell = icon_cell(env);
         let c0 = Rect::new(r.x, r.y, cell.min(r.w), r.h);
-        cv.icon(icon_name(self.kind), c0.cx(), c0.cy(), env.icon, t.text, false);
+        cv.icon(icon_name(self.kind), c0.cx(), c0.cy(), env.icon, t.icon(), false);
         let s = self.st.borrow();
         let n = folders::count_new(&s.entries, s.seen);
         if n > 0 {
@@ -257,7 +259,7 @@ impl Widget for Files {
             if x + cell > r.right() + 0.5 {
                 break;
             }
-            cv.icon("folder", x + cell * 0.5, r.cy(), env.icon, t.accent, false);
+            cv.icon("folder", x + cell * 0.5, r.cy(), env.icon, t.icon_or(t.accent), false);
         }
     }
 
@@ -284,7 +286,7 @@ impl Widget for Files {
                     .find(|s| s.borrow().dir.as_ref() == Some(&dir))
                     .cloned()
                     .unwrap_or_else(|| {
-                        let s = Rc::new(RefCell::new(Shared { dir: Some(dir.clone()), entries: Vec::new(), seen: 0 }));
+                        let s = Rc::new(RefCell::new(Shared { dir: Some(dir.clone()), entries: Vec::new(), seen: 0, missing: false }));
                         self.extra_st.push(s.clone());
                         s
                     });
@@ -393,6 +395,7 @@ impl Widget for Files {
                         let mut s = self.st.borrow_mut();
                         if s.dir.as_ref() == Some(&l.dir) {
                             s.entries = l.entries.clone();
+                            s.missing = l.missing;
                             hit = true;
                         }
                     }
@@ -400,6 +403,7 @@ impl Widget for Files {
                         let mut s = est.borrow_mut();
                         if s.dir.as_ref() == Some(&l.dir) {
                             s.entries = l.entries.clone();
+                            s.missing = l.missing;
                             hit = true;
                         }
                     }
@@ -460,6 +464,7 @@ fn save_opts(kind: Kind, st: &St) {
 enum Hit {
     Item(usize),
     Open,
+    Choose,
 }
 
 struct FilesPanel {
@@ -505,7 +510,20 @@ impl FilesPanel {
         self.shown.len()
     }
 
+    /// The user's own folder is gone. Windows makes the Screenshots folder when it needs it.
+    fn missing(&self) -> bool {
+        matches!(self.kind, Kind::Stack | Kind::Downloads) && self.shown.is_empty() && self.st.borrow().missing
+    }
+
+    /// Choosing sets the widget's main folder, so an extra one doesn't offer it.
+    fn choose_btn(&self, area: Rect) -> Option<Rect> {
+        (self.missing() && !self.is_extra).then(|| Rect::new(area.cx() - 80.0, area.bottom() - 40.0, 160.0, 32.0))
+    }
+
     fn view_h(&self) -> f32 {
+        if self.missing() {
+            return CELL_H;
+        }
         if grid(self.kind) {
             (self.count().div_ceil(COLS)).clamp(1, 3) as f32 * CELL_H
         } else {
@@ -522,7 +540,7 @@ impl FilesPanel {
     }
 
     fn open_btn(&self, r: Rect) -> Rect {
-        Rect::new(r.x + ui::PAD, self.area(r).bottom() + 8.0, r.w - 2.0 * ui::PAD, 32.0)
+        Rect::new(r.right() - ui::PAD - 28.0, r.y + ui::PAD - 4.0, 28.0, 28.0)
     }
 
     fn item_rect(&self, area: Rect, i: usize) -> Rect {
@@ -539,6 +557,9 @@ impl FilesPanel {
             return Some(Hit::Open);
         }
         let a = self.area(r);
+        if self.choose_btn(a).is_some_and(|b| b.contains(at)) {
+            return Some(Hit::Choose);
+        }
         if !a.contains(at) {
             return None;
         }
@@ -566,7 +587,7 @@ impl FilesPanel {
 
 impl Panel for FilesPanel {
     fn size(&self, _env: &Env) -> (f32, f32) {
-        (PANEL_W, ui::PAD + 28.0 + self.view_h() + 8.0 + 32.0 + ui::PAD)
+        (PANEL_W, ui::PAD + 28.0 + self.view_h() + ui::PAD)
     }
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
@@ -576,9 +597,15 @@ impl Panel for FilesPanel {
             (Kind::Stack, Some(n)) => n.to_string_lossy().into_owned(),
             (k, _) => k.name().to_string(),
         };
-        ui::title(cv, head, &name, env);
+        ui::title(cv, Rect { w: head.w - 34.0, ..head }, &name, env);
         let area = self.area(r);
-        if self.shown.is_empty() {
+        if self.missing() {
+            let line = Rect { h: if self.is_extra { area.h } else { 44.0 }, ..area };
+            cv.text("This folder was moved, or its drive is not connected", line, ui::SMALL + 0.5, 400, t.text2, Align::Center);
+            if let Some(b) = self.choose_btn(area) {
+                ui::button(cv, b, "Choose folder", Some("folder_open"), true, self.hover == Some(Hit::Choose), env);
+            }
+        } else if self.shown.is_empty() {
             cv.text("Nothing here", area, ui::BODY, 400, t.text3, Align::Center);
         }
         cv.clip(area);
@@ -605,7 +632,11 @@ impl Panel for FilesPanel {
             }
         }
         cv.unclip();
-        ui::button(cv, self.open_btn(r), "Open folder", Some("folder_open"), false, self.hover == Some(Hit::Open), env);
+        let open = self.open_btn(r);
+        ui::icon_button(cv, open, "folder_open", false, self.hover == Some(Hit::Open), env);
+        if self.hover == Some(Hit::Open) {
+            ui::tip(cv, open, "Open folder", r, env);
+        }
         
     }
 
@@ -641,6 +672,10 @@ impl Panel for FilesPanel {
         }
         let dir = self.st.borrow().dir.clone();
         match (self.hit(r, at), btn) {
+            (Some(Hit::Choose), Btn::Left) => {
+                pick(self.kind);
+                Reply::Close
+            }
             (Some(Hit::Open), Btn::Left) => {
                 if let Some(d) = dir {
                     app::defer(move || sys::open_path(&d));
@@ -665,7 +700,9 @@ impl Panel for FilesPanel {
                 menu.open(screen, move |cmd| match cmd {
                     1 => sys::open_path(&p),
                     2 => folders::show_in_folder(&p),
-                    3 => ui::copy_text(&p.to_string_lossy()),
+                    3 => {
+                        ui::copy_text(&p.to_string_lossy());
+                    }
                     _ => {}
                 });
                 Reply::None
@@ -697,6 +734,7 @@ impl Panel for FilesPanel {
                 return Reply::None;
             }
             s.entries = l.entries.clone();
+            s.missing = l.missing;
             let o: Opts = env.cfg.opt(self.kind.id());
             self.shown = sort_and_limit(&s.entries, &o);
             drop(s);
@@ -746,7 +784,7 @@ impl Widget for Bin {
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
         let o: Opts = env.cfg.opt(Kind::RecycleBin.id());
         let full = self.items > 0;
-        cv.icon(if full { "delete_sweep" } else { "delete" }, r.cx(), r.cy(), env.icon, if full { env.t.text } else { env.t.text2 }, false);
+        cv.icon(if full { "delete_sweep" } else { "delete" }, r.cx(), r.cy(), env.icon, if full { env.t.icon() } else { env.t.icon2() }, false);
         if o.show_badge && self.items > 0 {
             let (bx, by) = (r.cx() + env.icon / 2.0, r.cy() - env.icon / 2.0 + 1.0);
             cv.fill_circle(bx, by, 6.5, env.t.accent);
@@ -870,7 +908,7 @@ mod tests {
 
     #[test]
     fn extra_folder_panel_tracks_is_extra_flag() {
-        let st = Rc::new(RefCell::new(Shared { dir: None, entries: Vec::new(), seen: 0 }));
+        let st = Rc::new(RefCell::new(Shared { dir: None, entries: Vec::new(), seen: 0, missing: false }));
         let opts = Opts::default();
         let extra = FilesPanel::new(Kind::Stack, st.clone(), 0, &opts, true);
         assert!(extra.is_extra);

@@ -2,7 +2,7 @@
 //! dock (`shell::clips`) and opens a searchable popover with pin, delete and copy-back.
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_BACK;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_RETURN};
 
 use super::{icon_cell, ui, Btn, Env, Kind, Mods, Note, Widget};
 use crate::app;
@@ -63,8 +63,8 @@ impl Widget for Clipboard {
     fn attach(&mut self, env: &Env) {
         let cfg: ClipsCfg = env.cfg.opt(Kind::Clipboard.id());
         self.clear_on_exit = cfg.clear_on_exit;
-        self.handle = Some(clips::acquire(cfg.persist));
-        self.count = clips::snapshot().len().min(cfg.clamped_max());
+        self.handle = Some(clips::acquire(cfg.persist, cfg.clear_on_exit));
+        self.count = clips::count().min(cfg.clamped_max());
     }
 
     fn width(&self, env: &Env, _max: f32) -> f32 {
@@ -72,7 +72,7 @@ impl Widget for Clipboard {
     }
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
-        cv.icon("content_paste", r.cx(), r.cy(), env.icon, env.t.text, false);
+        cv.icon("content_paste", r.cx(), r.cy(), env.icon, env.t.icon(), false);
     }
 
     fn click(&mut self, _at: Pt, _r: Rect, btn: Btn, _mods: Mods, env: &Env) -> bool {
@@ -94,7 +94,7 @@ impl Widget for Clipboard {
         match n {
             Note::Event(Event::Data { kind: Kind::Clipboard, .. }) => {
                 let cfg: ClipsCfg = env.cfg.opt(Kind::Clipboard.id());
-                self.count = clips::snapshot().len().min(cfg.clamped_max());
+                self.count = clips::count().min(cfg.clamped_max());
                 true
             }
             Note::Setting => {
@@ -119,6 +119,7 @@ enum Hit {
     Del(usize),
     Persist,
     Clear,
+    Undo,
 }
 
 struct ClipsPanel {
@@ -128,6 +129,8 @@ struct ClipsPanel {
     hover: Option<Hit>,
     persist: bool,
     max_items: usize,
+    /// What was removed last, until the panel closes.
+    removed: Vec<Clip>,
 }
 
 impl ClipsPanel {
@@ -147,7 +150,33 @@ impl ClipsPanel {
             hover: None,
             persist: cfg.persist,
             max_items,
+            removed: Vec::new(),
         }
+    }
+
+    /// Reads the list again, keeping the scroll position inside it.
+    fn reload(&mut self) {
+        self.items = Self::load_items(self.max_items);
+        let total = self.filtered().len() as f32 * ROW;
+        self.scroll.clamp(total, VIEW_H);
+    }
+
+    fn undo(&mut self) -> Reply {
+        if self.removed.is_empty() {
+            return Reply::None;
+        }
+        clips::restore(std::mem::take(&mut self.removed));
+        self.hover = None;
+        self.reload();
+        Reply::Redraw
+    }
+
+    fn can_clear(&self) -> bool {
+        self.items.iter().any(|c| !c.pinned)
+    }
+
+    fn undo_rect(r: Rect) -> Rect {
+        Rect::new(r.right() - ui::PAD - 28.0, r.y + 10.0, 28.0, 28.0)
     }
 
     fn filtered(&self) -> Vec<&Clip> {
@@ -159,18 +188,21 @@ impl ClipsPanel {
     }
 
     fn persist_rect(r: Rect) -> Rect {
-        Rect::new(r.x + ui::PAD, r.bottom() - 40.0, r.w - 2.0 * ui::PAD - 72.0, 28.0)
+        Rect::new(r.x + ui::PAD, r.bottom() - 40.0, r.w - 2.0 * ui::PAD - 40.0, 28.0)
     }
 
     fn clear_rect(r: Rect) -> Rect {
-        Rect::new(r.right() - ui::PAD - 64.0, r.bottom() - 40.0, 64.0, 28.0)
+        Rect::new(r.right() - ui::PAD - 28.0, r.bottom() - 40.0, 28.0, 28.0)
     }
 
     fn hit(&self, p: Pt, r: Rect) -> Option<Hit> {
         if Self::persist_rect(r).contains(p) {
             return Some(Hit::Persist);
         }
-        if Self::clear_rect(r).contains(p) {
+        if !self.removed.is_empty() && Self::undo_rect(r).contains(p) {
+            return Some(Hit::Undo);
+        }
+        if self.can_clear() && Self::clear_rect(r).contains(p) {
             return Some(Hit::Clear);
         }
         let lr = Self::list_rect(r);
@@ -213,7 +245,7 @@ impl Panel for ClipsPanel {
         let list = self.filtered();
         cv.clip(lr);
         if list.is_empty() {
-            ui::caption(cv, Rect::new(lr.x, lr.y + 8.0, lr.w, 24.0), "No clipboard entries yet.", env);
+            ui::caption(cv, Rect::new(lr.x, lr.y + 8.0, lr.w, 24.0), if self.items.is_empty() { "Nothing copied yet" } else { "No matches" }, env);
         } else {
             for (i, c) in list.iter().enumerate() {
                 let rr = Rect::new(lr.x, lr.y + i as f32 * ROW - self.scroll.offset, lr.w, ROW - 2.0);
@@ -247,7 +279,27 @@ impl Panel for ClipsPanel {
         let pr = Self::persist_rect(r);
         cv.text("Save text history", Rect::new(pr.x, pr.y, pr.w - 42.0, pr.h), ui::SMALL + 0.5, 500, t.text2, Align::Leading);
         ui::toggle(cv, pr, self.persist, env);
-        ui::button(cv, Self::clear_rect(r), "Clear", None, false, self.hover == Some(Hit::Clear), env);
+        if self.can_clear() {
+            ui::icon_button(cv, Self::clear_rect(r), "delete_sweep", false, self.hover == Some(Hit::Clear), env);
+        }
+        if !self.removed.is_empty() {
+            ui::icon_button(cv, Self::undo_rect(r), "undo", false, self.hover == Some(Hit::Undo), env);
+        }
+        // Last, so it lies over the list.
+        let row_button = |i: usize, back: f32| {
+            let y = lr.y + i as f32 * ROW - self.scroll.offset + (ROW - 2.0) / 2.0;
+            Rect::new(lr.right() - back, y - 12.0, 24.0, 24.0)
+        };
+        let tip = match self.hover {
+            Some(Hit::Clear) => Some((Self::clear_rect(r), "Clear unpinned")),
+            Some(Hit::Undo) => Some((Self::undo_rect(r), "Undo (Ctrl+Z)")),
+            Some(Hit::Pin(i)) => list.get(i).map(|c| (row_button(i, 52.0), if c.pinned { "Unpin" } else { "Pin" })),
+            Some(Hit::Del(i)) => Some((row_button(i, 26.0), "Remove")),
+            _ => None,
+        };
+        if let Some((button, label)) = tip {
+            ui::tip(cv, button, label, r, env);
+        }
     }
 
     fn press(&mut self, at: Pt, r: Rect, _env: &Env) -> Reply {
@@ -289,23 +341,27 @@ impl Panel for ClipsPanel {
                 });
                 Reply::Redraw
             }
+            Some(Hit::Undo) => self.undo(),
             Some(Hit::Clear) => {
+                // Everything, not only what the panel lists.
+                self.removed = clips::snapshot().into_iter().filter(|c| !c.pinned).collect();
                 clips::clear_unpinned();
-                self.items = Self::load_items(self.max_items);
-                self.scroll.reset();
+                self.hover = None;
+                self.reload();
                 Reply::Redraw
             }
             Some(Hit::Pin(i)) => {
                 if let Some(id) = self.filtered().get(i).map(|c| c.id) {
                     clips::toggle_pin(id);
-                    self.items = Self::load_items(self.max_items);
+                    self.reload();
                 }
                 Reply::Redraw
             }
             Some(Hit::Del(i)) => {
-                if let Some(id) = self.filtered().get(i).map(|c| c.id) {
-                    clips::remove(id);
-                    self.items = Self::load_items(self.max_items);
+                if let Some(clip) = self.filtered().get(i).map(|c| (*c).clone()) {
+                    clips::remove(clip.id);
+                    self.removed = vec![clip];
+                    self.reload();
                 }
                 Reply::Redraw
             }
@@ -341,6 +397,17 @@ impl Panel for ClipsPanel {
     }
 
     fn key(&mut self, vk: u16, mods: Mods, _env: &Env) -> Reply {
+        if vk == VK_RETURN.0 {
+            // The first match, as the Command Bar does.
+            if let Some(id) = self.filtered().first().map(|c| c.id) {
+                app::defer(move || clips::copy_clip(id));
+                return Reply::Close;
+            }
+            return Reply::None;
+        }
+        if mods.ctrl && vk == u16::from(b'Z') && !self.removed.is_empty() {
+            return self.undo();
+        }
         // Backspace is always taken here, even with nothing left to delete.
         if self.query.key(vk, mods) || vk == VK_BACK.0 {
             self.scroll.reset();
@@ -361,7 +428,7 @@ impl Panel for ClipsPanel {
         if matches!(n, Note::Event(Event::Data { kind: Kind::Clipboard, .. })) {
             let cfg: ClipsCfg = env.cfg.opt(Kind::Clipboard.id());
             self.max_items = cfg.clamped_max();
-            self.items = Self::load_items(self.max_items);
+            self.reload();
             return Reply::Redraw;
         }
         Reply::None

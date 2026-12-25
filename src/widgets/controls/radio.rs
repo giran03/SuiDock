@@ -1,4 +1,4 @@
-//! Wi-Fi, Bluetooth, airplane mode and hotspot toggles (state from sensors/radios.rs).
+//! Airplane mode and hotspot toggles (state from sensors/radios.rs).
 
 use super::{icon, open_settings, ControlOpts};
 use crate::events::Event;
@@ -20,7 +20,6 @@ impl RadioWidget {
 
     fn settings_uri(&self) -> &'static str {
         match self.kind {
-            Kind::Bluetooth => "ms-settings:bluetooth",
             Kind::Airplane => "ms-settings:network-airplanemode",
             _ => "ms-settings:network-mobilehotspot",
         }
@@ -30,7 +29,6 @@ impl RadioWidget {
     fn state(&self) -> (bool, bool) {
         let Some(s) = &self.snap else { return (false, false) };
         match self.kind {
-            Kind::Bluetooth => (s.bluetooth.is_some(), s.bluetooth == Some(true)),
             Kind::Airplane => (s.has_radios, s.airplane),
             _ => (true, matches!(s.hotspot, Hotspot::On { .. })),
         }
@@ -61,8 +59,6 @@ impl Widget for RadioWidget {
             return;
         }
         let name = match (self.kind, on) {
-            (Kind::Bluetooth, true) => "bluetooth",
-            (Kind::Bluetooth, false) => "bluetooth_disabled",
             (Kind::Airplane, true) => "airplanemode_active",
             (Kind::Airplane, false) => "airplanemode_inactive",
             (_, true) => "wifi_tethering",
@@ -71,8 +67,8 @@ impl Widget for RadioWidget {
         let t = env.t;
         let color = match (self.kind, on) {
             (Kind::Airplane, true) | (Kind::Hotspot, true) => t.accent,
-            (_, true) => t.text,
-            _ => t.text3,
+            (_, true) => t.icon(),
+            _ => t.icon_off(),
         };
         icon(cv, r, env, name, color, false);
     }
@@ -81,12 +77,11 @@ impl Widget for RadioWidget {
         if btn != Btn::Left {
             return false;
         }
-        let (exists, on) = self.state();
+        let (exists, _) = self.state();
         if !exists {
             return false;
         }
         match self.kind {
-            Kind::Bluetooth => radios::set_bluetooth(!on),
             Kind::Airplane => radios::toggle_airplane(),
             _ => {
                 if matches!(self.snap.as_ref().map(|s| s.hotspot), Some(Hotspot::Unavailable) | None) {
@@ -115,7 +110,6 @@ impl Widget for RadioWidget {
         }
         let s = self.snap.as_ref()?;
         Some(match self.kind {
-            Kind::Bluetooth => format!("Bluetooth · {}", if on { "on" } else { "off" }),
             Kind::Airplane => format!("Airplane mode · {}", if on { "on" } else { "off" }),
             _ => match s.hotspot {
                 Hotspot::On { clients } => format!("Mobile hotspot · on · {clients} connected"),

@@ -9,13 +9,14 @@
 //! or page, Esc clears, goes back, then closes (or always closes, per settings). On the
 //! home page Ctrl+1..9 run the first pins and Ctrl+↑↓ move a pin (see `pins_ui`).
 
+pub mod app_pins;
 mod exec;
 mod import;
 mod item;
 pub mod opts;
 mod pinned;
 mod pins_ui;
-mod providers;
+pub mod providers;
 mod query;
 mod rank;
 mod store;
@@ -201,7 +202,9 @@ fn headless(a: Action, cfg: &Config) {
         Action::Open(t) => app::defer(move || exec::shell("open", &t, "")),
         Action::Run { exe, args, admin } => app::defer(move || exec::run(&exe, &args, admin)),
         Action::Reveal(p) => app::defer(move || exec::reveal(&p)),
-        Action::Copy(t) | Action::Paste(t) => ui::copy_text(&t),
+        Action::Copy(t) | Action::Paste(t) => {
+            ui::copy_text(&t);
+        }
         // `run_pin` sends Call and Confirm to `open_confirm`; they never reach here.
         Action::Call { .. } | Action::Confirm { .. } => {}
         other => open_with(cfg, Some(other)),
@@ -283,7 +286,7 @@ fn apply_import(plan: import::Plan) -> String {
         for name in &plan.apps {
             match index.iter().find(|e| e.name.eq_ignore_ascii_case(name)) {
                 Some(e) if !st.is_pinned(&e.target) => {
-                    let pin = store::Pin { id: e.target.clone(), title: e.name.clone(), subtitle: "App".into(), icon: Icon::shell(&e.target, "apps"), provider: "apps".into(), action: Action::Open(e.target.clone()) };
+                    let pin = store::Pin { id: e.target.clone(), title: e.name.clone(), subtitle: "App".into(), icon: Icon::shell(&e.target, "apps"), provider: "apps".into(), action: Action::Open(e.target.clone()), app: String::new() };
                     if st.toggle_pin(pin) {
                         pinned += 1;
                     } else {

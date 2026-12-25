@@ -1,6 +1,6 @@
 //! Usage limits of the AI subscriptions the user connected. SuiDock never reads or keeps a
-//! sign-in token: each provider's own command-line tool reports the numbers, and only
-//! percentages, reset times and the plan name are cached.
+//! sign-in token: each provider's own command-line tool signs in and reports the numbers, and
+//! only percentages, reset times and the plan name are cached.
 //!
 //! Everything public here is safe to call from the UI thread; fetching happens on workers,
 //! which post `Event::Data` for `Kind::AiLimits` when a provider's state changed.
@@ -8,6 +8,7 @@
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod login;
 pub mod proc;
 
 use std::collections::BTreeMap;
@@ -87,6 +88,18 @@ impl Window {
     /// The window has reset since it was read, so `used` no longer holds.
     pub fn expired(&self, now: i64) -> bool {
         self.resets_at.is_some_and(|t| t <= now)
+    }
+
+    /// When the limit runs out if use goes on as it has since the window began, for one that
+    /// would not last until its reset. None early on, when a short burst says little.
+    pub fn runs_out(&self, now: i64) -> Option<i64> {
+        let (length, reset) = (i64::from(self.minutes) * 60, self.resets_at?);
+        let gone = now - (reset - length);
+        if length == 0 || gone < length / 10 || self.used < 10.0 || self.used >= 100.0 {
+            return None;
+        }
+        let at = now + (gone as f32 * (100.0 - self.used) / self.used) as i64;
+        (at < reset).then_some(at)
     }
 
     /// "5h", "Week", "30d".
@@ -190,6 +203,13 @@ pub struct Opts {
     pub still: bool,
     /// Stands the strips upright, in the styles that have them.
     pub vertical: bool,
+    /// Draws a provider's two windows as one shape: the first on the left, the second on the right.
+    pub merged: bool,
+    /// Leaves off the dock the name of the short window (5h), of the weekly one, and the
+    /// percentages.
+    pub no_short_label: bool,
+    pub no_week_label: bool,
+    pub no_percent: bool,
     /// Marks the providers with letters in place of their app icons.
     pub letters: bool,
     /// Show remaining percentage (100 - used) instead of used percentage.
@@ -207,6 +227,8 @@ pub struct Opts {
     pub skipped: [bool; 3],
     /// Connected but left off the dock; in `Provider::ALL` order.
     pub hidden: [bool; 3],
+    /// Used percent that brings up an alert; 0 for none.
+    pub alert_at: u8,
 }
 
 impl Default for Opts {
@@ -218,6 +240,10 @@ impl Default for Opts {
             style: Style::default(),
             still: false,
             vertical: false,
+            merged: false,
+            no_short_label: false,
+            no_week_label: false,
+            no_percent: false,
             letters: false,
             remaining: false,
             sync_now_playing: true,
@@ -226,6 +252,7 @@ impl Default for Opts {
             auto: false,
             skipped: [false; 3],
             hidden: [false; 3],
+            alert_at: 0,
         }
     }
 }
@@ -258,6 +285,9 @@ impl Opts {
     pub fn hides(self, p: Provider) -> bool {
         self.hidden[p as usize]
     }
+
+    /// The alert levels offered, in percent.
+    pub const ALERTS: [u8; 4] = [0, 75, 90, 95];
 
     /// The connected providers the dock shows.
     pub fn on_dock(self) -> impl Iterator<Item = Provider> {
@@ -398,8 +428,43 @@ pub fn view(p: Provider) -> View {
     store().get(&p).map(|s| s.view.clone()).unwrap_or_default()
 }
 
+/// The windows of `new` that reached `at` percent since `old` was read.
+fn reached<'a>(old: Option<&Snapshot>, new: &'a Snapshot, at: u8, now: i64) -> Vec<&'a Window> {
+    let at = f32::from(at);
+    let below = |w: &Window| {
+        let before = old.and_then(|s| s.windows.iter().find(|o| (&o.group, o.minutes) == (&w.group, w.minutes)));
+        before.is_some_and(|o| o.expired(now) || o.used < at)
+    };
+    new.windows.iter().filter(|w| at > 0.0 && w.used >= at && !w.expired(now) && below(w)).collect()
+}
+
+fn alert(p: Provider, windows: &[&Window], now: i64) {
+    for w in windows {
+        let pool = if w.group.is_empty() { String::new() } else { format!(" {}", w.group) };
+        let reset = w.resets_at.map(|t| format!(". Resets {}", when(t, now))).unwrap_or_default();
+        crate::alerts::show(crate::alerts::Alert {
+            key: format!("limit-{}-{}-{}", p.id(), w.group, w.minutes),
+            icon: "warning",
+            title: format!("{}{pool} is at {}%", p.name(), w.used.floor()),
+            message: format!("{} limit{reset}", w.span_label()),
+            sound: false,
+            stays: false,
+            actions: Vec::new(),
+        });
+    }
+}
+
+/// "at 16:20", or "Fri 16:20" from a day away.
+pub fn when(at: i64, now: i64) -> String {
+    use chrono::TimeZone;
+    let fmt = if at - now < 20 * 3600 { "at %H:%M" } else { "%a %H:%M" };
+    chrono::Local.timestamp_opt(at, 0).single().map(|t| t.format(fmt).to_string()).unwrap_or_default()
+}
+
 /// Starts a read for each connected provider that is due.
 pub fn poll(opts: Opts, urgency: Urgency) {
+    // Set by every caller that has the user's settings; a first read has nothing to compare.
+    let alert_at = opts.alert_at;
     for p in opts.enabled() {
         let now = now();
         let generation = {
@@ -412,8 +477,17 @@ pub fn poll(opts: Opts, urgency: Urgency) {
         };
         let spawned = std::thread::Builder::new().name(format!("limits-{}", p.id())).spawn(move || {
             let result = std::panic::catch_unwind(|| p.fetch()).unwrap_or_else(|_| Err(Failure::Error("The read failed".into())));
-            let kept = store().entry(p).or_default().finish(generation, result);
+            let (kept, old, new) = {
+                let mut st = store();
+                let slot = st.entry(p).or_default();
+                let old = slot.view.snapshot.clone();
+                (slot.finish(generation, result), old, slot.view.snapshot.clone())
+            };
             if kept {
+                let at = self::now();
+                if let Some(new) = &new {
+                    alert(p, &reached(old.as_ref(), new, alert_at, at), at);
+                }
                 save_cache();
                 crate::events::post_data(Kind::AiLimits, ());
             }
@@ -482,8 +556,17 @@ fn connect_found(found: Vec<Provider>) {
     read_now(&found);
 }
 
+/// Reads a provider afresh, dropping what an older read found: after signing in.
+fn read_again(p: Provider) {
+    store().entry(p).or_default().clear();
+    read_now(&[p]);
+}
+
 /// Disconnects a provider and forgets its numbers. Call from `app::defer`.
 pub fn disconnect(p: Provider) {
+    if p == Provider::Claude {
+        login::cancel();
+    }
     set_enabled(p, false);
     store().entry(p).or_default().clear();
     save_cache();
@@ -503,6 +586,26 @@ pub fn set_style(style: Style) {
 /// Lays the strips flat or stands them upright. Call from `app::defer`.
 pub fn set_vertical(vertical: bool) {
     change(move |o| o.vertical = vertical);
+}
+
+/// Merges each provider's windows into one shape, or parts them. Call from `app::defer`.
+pub fn set_merged(merged: bool) {
+    change(move |o| o.merged = merged);
+}
+
+/// Shows or hides the short window's name on the dock. Call from `app::defer`.
+pub fn toggle_short_label() {
+    change(|o| o.no_short_label = !o.no_short_label);
+}
+
+/// Shows or hides the weekly window's name on the dock. Call from `app::defer`.
+pub fn toggle_week_label() {
+    change(|o| o.no_week_label = !o.no_week_label);
+}
+
+/// Shows or hides the percentages on the dock. Call from `app::defer`.
+pub fn toggle_percent() {
+    change(|o| o.no_percent = !o.no_percent);
 }
 
 /// Picks the Antigravity limits shown on the dock. Call from `app::defer`.
@@ -582,6 +685,27 @@ mod tests {
         let o = Opts { auto: true, claude: true, skipped: [false, true, false], ..Default::default() };
         assert_eq!(o.waiting(all), [Provider::Antigravity]);
         assert!(o.waiting(|_| false).is_empty());
+    }
+
+    #[test]
+    fn an_alert_comes_once_per_window() {
+        let snap = |used, resets_at| Snapshot { windows: vec![Window { minutes: 300, used, resets_at: Some(resets_at), ..Default::default() }], ..Default::default() };
+        let n = |old: Option<&Snapshot>, new: &Snapshot, at| reached(old, new, at, 100).len();
+        assert_eq!(n(Some(&snap(80.0, 500)), &snap(91.0, 500), 90), 1);
+        assert_eq!(n(Some(&snap(91.0, 500)), &snap(95.0, 500), 90), 0);
+        // The window before was full too, but it is over.
+        assert_eq!(n(Some(&snap(99.0, 50)), &snap(92.0, 500), 90), 1);
+        assert_eq!(n(None, &snap(95.0, 500), 90), 0, "nothing to compare with");
+        assert_eq!(n(Some(&snap(10.0, 500)), &snap(95.0, 500), 0), 0, "off");
+    }
+
+    #[test]
+    fn pace_is_told_only_when_the_limit_would_not_last() {
+        let w = |used| Window { minutes: 100, used, resets_at: Some(6000), ..Default::default() };
+        assert_eq!(w(50.0).runs_out(1500), Some(3000));
+        assert_eq!(w(20.0).runs_out(1500), None);
+        assert_eq!(w(50.0).runs_out(300), None, "too early to tell");
+        assert_eq!(w(100.0).runs_out(1500), None);
     }
 
     #[test]

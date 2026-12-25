@@ -4,11 +4,13 @@
 //! and switches desktops via standard Win+Ctrl+Left/Right shortcuts (never calling
 //! undocumented build-specific COM vtables).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use windows::core::{w, HSTRING};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_SZ};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LEFT, VK_LWIN,
-    VK_RIGHT, VK_TAB,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_F4, VK_LEFT,
+    VK_LWIN, VK_RIGHT, VK_TAB,
 };
 
 const VD_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops";
@@ -19,11 +21,13 @@ pub struct DesktopInfo {
     pub current: usize,
     pub count: usize,
     pub names: Vec<String>,
+    /// Each desktop's GUID, in order; empty when Explorer has written none yet.
+    pub ids: Vec<[u8; 16]>,
 }
 
 impl Default for DesktopInfo {
     fn default() -> Self {
-        DesktopInfo { current: 0, count: 1, names: vec!["Desktop 1".to_string()] }
+        DesktopInfo { current: 0, count: 1, names: vec!["Desktop 1".to_string()], ids: Vec::new() }
     }
 }
 
@@ -82,12 +86,18 @@ fn reg_string(subkey: &str, value: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// The GUID of the desktop on screen, only when Windows says which it is. `query` falls back
+/// to the first desktop, which is not safe to close by.
+pub fn current_id() -> Option<[u8; 16]> {
+    reg_binary(VD_KEY, "CurrentVirtualDesktop").and_then(|b| <[u8; 16]>::try_from(b).ok())
+}
+
 pub fn query() -> DesktopInfo {
     let ids = reg_binary(VD_KEY, "VirtualDesktopIDs").map(|b| parse_guids(&b)).unwrap_or_default();
     if ids.is_empty() {
         return DesktopInfo::default();
     }
-    let cur = reg_binary(VD_KEY, "CurrentVirtualDesktop").and_then(|b| (b.len() == 16).then(|| b[..16].try_into().unwrap()));
+    let cur = current_id();
     let current = active_index(&ids, cur.as_ref());
     let names = ids
         .iter()
@@ -97,7 +107,7 @@ pub fn query() -> DesktopInfo {
             reg_string(&sub, "Name").unwrap_or_else(|| format!("Desktop {}", i + 1))
         })
         .collect();
-    DesktopInfo { current, count: ids.len(), names }
+    DesktopInfo { current, count: ids.len(), names, ids }
 }
 
 fn send_chord(keys: &[VIRTUAL_KEY]) {
@@ -138,6 +148,55 @@ pub fn new_desktop() {
 
 pub fn task_view() {
     send_chord(&[VK_LWIN, VK_TAB]);
+}
+
+pub fn close_current() {
+    send_chord(&[VK_CONTROL, VK_LWIN, VK_F4]);
+}
+
+/// Waits up to two seconds for Explorer's registry to show `done`.
+fn settles(done: impl Fn(&DesktopInfo) -> bool) -> bool {
+    (0..80).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        done(&query())
+    })
+}
+
+/// Switches to the desktop with `id` and waits until Windows is on it.
+fn go_to(id: &[u8; 16]) -> bool {
+    let now = query();
+    let Some(target) = now.ids.iter().position(|d| d == id) else { return false };
+    if current_id() == Some(*id) {
+        return true;
+    }
+    switch_to(now.current, target);
+    settles(|_| current_id() == Some(*id))
+}
+
+/// Closes the desktop with `id`; its windows move to a neighbour, as Windows does. Only the
+/// current desktop can be closed by keyboard, so this goes there and comes back, and closes
+/// nothing unless Windows is seen to be on the right one. Runs on a worker thread.
+pub fn close(id: [u8; 16]) {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let before = query();
+        let origin = current_id();
+        if before.count > 1 && go_to(&id) {
+            close_current();
+            if !settles(|d| !d.ids.contains(&id)) {
+                crate::log("virtual desktops: the desktop did not close");
+            }
+            if let Some(origin) = origin.filter(|o| *o != id) {
+                go_to(&origin);
+            }
+        } else {
+            crate::log("virtual desktops: could not reach the desktop to close");
+        }
+        BUSY.store(false, Ordering::SeqCst);
+    });
 }
 
 /// Touch-free check so `w!` isn't flagged unused if unneeded.

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use windows::core::{Result, HSTRING};
+use windows::Win32::Foundation::ERROR_CANCELLED;
 use windows::Foundation::Uri;
 use windows::Security::Cryptography::Core::{HashAlgorithmNames, HashAlgorithmProvider};
 use windows::Security::Cryptography::CryptographicBuffer;
@@ -17,6 +18,9 @@ use windows::Web::Http::{HttpClient, HttpStatusCode};
 use crate::events::{post, Event};
 
 pub const REPO: &str = "giran03/SuiDock";
+/// SuiNotch, offered on Customize > About. Released the same way as SuiDock.
+pub const COMPANION_REPO: &str = "giran03/SuiNotch";
+const COMPANION_DIR: &str = "SuiNotch-download";
 const USER_AGENT: &str = concat!("SuiDock/", env!("CARGO_PKG_VERSION"), " (update check)");
 const SUMS_NAME: &str = "SHA256SUMS.txt";
 const FIRST_CHECK: Duration = Duration::from_secs(90);
@@ -33,6 +37,19 @@ pub const MODE_AUTO: usize = 2;
 static MODE: AtomicUsize = AtomicUsize::new(MODE_NOTIFY);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static PREPARED: Mutex<Option<Download>> = Mutex::new(None);
+static COMPANION: Mutex<Companion> = Mutex::new(Companion::Idle);
+
+/// Getting SuiNotch's installer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Companion {
+    Idle,
+    Downloading,
+    /// Its setup is open, at this version.
+    Running(String),
+    Installed(String),
+    Cancelled,
+    Failed(String),
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
@@ -144,6 +161,76 @@ pub fn install_ready(download: Download) {
     });
 }
 
+pub fn companion() -> Companion {
+    COMPANION.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn set_companion(state: Companion) {
+    *COMPANION.lock().unwrap_or_else(|e| e.into_inner()) = state;
+    post(Event::Companion);
+}
+
+/// Downloads SuiNotch's latest installer, checks it and runs its setup for the user to
+/// finish. The installer is deleted once setup closes, however it ended.
+pub fn get_companion() {
+    {
+        let mut state = COMPANION.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, Companion::Downloading | Companion::Running(_)) {
+            return;
+        }
+        *state = Companion::Downloading;
+    }
+    std::thread::spawn(|| {
+        // Left behind if SuiDock closed before an earlier setup did.
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(COMPANION_DIR));
+        let done = companion_download().and_then(|d| {
+            let result = verify_download(&d).map(|()| {
+                set_companion(Companion::Running(d.release.version.clone()));
+                crate::shell::launch::run_and_wait(&d.path.to_string_lossy(), "")
+            });
+            discard(&d.path);
+            result.map(|exit| companion_outcome(&d.release.version, exit))
+        });
+        let done = done.unwrap_or_else(Companion::Failed);
+        if let Companion::Failed(msg) = &done {
+            crate::log(&format!("SuiNotch install failed: {msg}"));
+        }
+        set_companion(done);
+    });
+}
+
+/// What an NSIS setup's end means: 0 done, 1 cancelled by the user.
+fn companion_outcome(version: &str, exit: std::result::Result<u32, u32>) -> Companion {
+    match exit {
+        Ok(0) => Companion::Installed(version.to_string()),
+        Ok(1) => Companion::Cancelled,
+        // The elevation prompt was turned down.
+        Err(e) if e == ERROR_CANCELLED.0 => Companion::Cancelled,
+        Ok(code) => Companion::Failed(format!("Setup did not finish (code {code})")),
+        Err(e) => Companion::Failed(format!("Couldn't run the setup (error {e})")),
+    }
+}
+
+/// Deletes a downloaded installer and its folder, if that leaves it empty. Tried more than
+/// once, as a scanner can hold a program that has just closed.
+fn discard(path: &std::path::Path) {
+    for attempt in 1..=5 {
+        match std::fs::remove_file(path) {
+            Ok(()) => break,
+            Err(e) if attempt == 5 => crate::log(&format!("couldn't delete {}: {e}", path.display())),
+            Err(_) => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+fn companion_download() -> std::result::Result<Download, String> {
+    let release = latest(COMPANION_REPO, "SuiNotch")?.ok_or("The latest release has no installer")?;
+    download_verified(&release, COMPANION_DIR)
+}
+
 fn wait_until_idle() -> bool {
     while crate::sys::idle_seconds() < IDLE_BEFORE_INSTALL_S {
         if MODE.load(Ordering::Relaxed) != MODE_AUTO {
@@ -173,7 +260,7 @@ impl Drop for BusyGuard {
 fn run_check() -> Option<Release> {
     let _busy = BusyGuard::acquire()?;
     post(Event::Update(Status::Checking));
-    let (status, found) = match latest() {
+    let (status, found) = match latest(REPO, "SuiDock") {
         Ok(Some(r)) if is_newer(&r.version, env!("CARGO_PKG_VERSION")) => (Status::Available(r.clone()), Some(r)),
         Ok(_) => (Status::UpToDate, None),
         Err(msg) => {
@@ -198,7 +285,7 @@ fn run_install(release: &Release) {
 fn run_download(release: &Release, install_after: bool) {
     let Some(_busy) = BusyGuard::acquire() else { return };
     post(Event::Update(Status::Downloading(release.version.clone())));
-    match download_verified(release) {
+    match download_verified(release, "SuiDock-update") {
         Ok(download) => {
             *PREPARED.lock().unwrap_or_else(|e| e.into_inner()) = Some(download.clone());
             if install_after {
@@ -276,14 +363,14 @@ fn bytes(buf: &IBuffer) -> std::result::Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn latest() -> std::result::Result<Option<Release>, String> {
+fn latest(repo: &str, app: &str) -> std::result::Result<Option<Release>, String> {
     let client = client().map_err(|e| e.message())?;
-    let body = bytes(&get_buffer(&client, &format!("https://api.github.com/repos/{REPO}/releases/latest"))?)?;
+    let body = bytes(&get_buffer(&client, &format!("https://api.github.com/repos/{repo}/releases/latest"))?)?;
     let json: Value = serde_json::from_slice(&body).map_err(|_| "Unreadable release data".to_string())?;
-    Ok(parse_release(&json))
+    Ok(parse_release(&json, app))
 }
 
-fn download_verified(release: &Release) -> std::result::Result<Download, String> {
+fn download_verified(release: &Release, folder: &str) -> std::result::Result<Download, String> {
     let client = client().map_err(|e| e.message())?;
     let sums = String::from_utf8(bytes(&get_buffer(&client, &release.sums_url)?)?).map_err(|_| "Unreadable checksum file".to_string())?;
     let expected = expected_sum(&sums, &release.setup_name).ok_or("The release has no checksum for its installer")?;
@@ -291,7 +378,7 @@ fn download_verified(release: &Release) -> std::result::Result<Download, String>
     if sha256_hex(&setup).map_err(|e| e.message())? != expected {
         return Err("The download was damaged, please try again".into());
     }
-    let dir = std::env::temp_dir().join("SuiDock-update");
+    let dir = std::env::temp_dir().join(folder);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(&release.setup_name);
     std::fs::write(&path, bytes(&setup)?).map_err(|e| e.to_string())?;
@@ -307,7 +394,7 @@ fn sha256_hex(buf: &IBuffer) -> Result<String> {
 // ------------------------------------------------------------------ parsing
 
 /// Reads a GitHub "latest release" response; None when it lacks the installer or its sums.
-pub fn parse_release(v: &Value) -> Option<Release> {
+pub fn parse_release(v: &Value, app: &str) -> Option<Release> {
     let version = v.get("tag_name")?.as_str()?.trim_start_matches(['v', 'V']).to_string();
     if !version.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+')) {
         return None;
@@ -321,7 +408,7 @@ pub fn parse_release(v: &Value) -> Option<Release> {
             pred(name).then(|| (name.to_string(), url.to_string()))
         })
     };
-    let expected_name = format!("SuiDock-{version}-Setup.exe");
+    let expected_name = format!("{app}-{version}-Setup.exe");
     let (setup_name, setup_url) = asset(&|n| n.eq_ignore_ascii_case(&expected_name))?;
     let (_, sums_url) = asset(&|n| n.eq_ignore_ascii_case(SUMS_NAME))?;
     let notes = v.get("body").and_then(|b| b.as_str()).unwrap_or("").to_string();
@@ -418,8 +505,32 @@ mod tests {
     fn installer_asset_must_be_the_expected_file_name() {
         for name in ["../SuiDock-1.2.0-Setup.exe", "Other-Setup.exe", "SuiDock-1.1.0-Setup.exe"] {
             let value = json!({"tag_name":"v1.2.0", "assets":[{"name":name,"browser_download_url":"https://example.invalid/s"},{"name":"SHA256SUMS.txt","browser_download_url":"https://example.invalid/h"}]});
-            assert!(parse_release(&value).is_none());
+            assert!(parse_release(&value, "SuiDock").is_none());
         }
+    }
+
+    /// Uses the network; downloads and checks the installer without opening it.
+    #[test]
+    #[ignore]
+    fn the_latest_suinotch_installer_downloads_and_verifies() {
+        let download = companion_download().unwrap();
+        assert!(verify_download(&download).is_ok());
+        println!("{} {}", download.release.version, download.path.display());
+    }
+
+    #[test]
+    fn a_closed_setup_is_read_and_its_installer_deleted() {
+        assert_eq!(companion_outcome("1.0.0", Ok(0)), Companion::Installed("1.0.0".into()));
+        assert_eq!(companion_outcome("1.0.0", Ok(1)), Companion::Cancelled);
+        assert_eq!(companion_outcome("1.0.0", Err(ERROR_CANCELLED.0)), Companion::Cancelled);
+        assert!(matches!(companion_outcome("1.0.0", Ok(2)), Companion::Failed(_)));
+        assert_eq!(crate::shell::launch::run_and_wait("cmd.exe", "/c exit 1"), Ok(1));
+        let dir = std::env::temp_dir().join(format!("suidock-discard-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("fixture.bin");
+        std::fs::write(&file, b"abc").unwrap();
+        discard(&file);
+        assert!(!dir.exists());
     }
 
     #[test]
@@ -443,7 +554,7 @@ mod tests {
                 { "name": "SHA256SUMS.txt", "browser_download_url": "https://x/h" }
             ]
         });
-        let r = parse_release(&v).unwrap();
+        let r = parse_release(&v, "SuiDock").unwrap();
         assert_eq!(r.version, "1.2.0");
         assert_eq!(r.setup_name, "SuiDock-1.2.0-Setup.exe");
         assert_eq!(r.setup_url, "https://x/s");
@@ -454,7 +565,7 @@ mod tests {
     #[test]
     fn release_without_checksums_is_ignored() {
         let v = json!({ "tag_name": "v1.2.0", "assets": [{ "name": "SuiDock-1.2.0-Setup.exe", "browser_download_url": "https://x/s" }] });
-        assert_eq!(parse_release(&v), None);
+        assert_eq!(parse_release(&v, "SuiDock"), None);
     }
 
     #[test]

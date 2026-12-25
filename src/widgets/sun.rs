@@ -1,25 +1,29 @@
-//! Sunrise / sunset from the NOAA solar position formulas (pure Rust, no network, no
-//! geolocation). The location is typed in by the user (two text fields in the panel) and
-//! kept in `cfg.opt("sun_times")`.
+//! Sunrise / sunset from the NOAA solar position formulas (pure Rust). The location is
+//! automatic (`sensors::location`: Windows' location, else the time zone's main city) or
+//! typed in by the user (two text fields in the panel) and kept in `cfg.opt("sun_times")`.
 //!
 //! Bar: `wb_twilight` and the next event ("↑ 06:41" / "↓ 19:12"). Ticks at the next event
 //! or at midnight. Polar day and polar night are handled.
 
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_RETURN, VK_TAB};
 
-use super::ui::{self, TextField};
+use super::reading::{self, Look};
+use super::ui;
 use super::{icon_cell, Btn, Env, Kind, MenuItem, Mods, Note, Widget};
 use crate::dock::panel::{self, Panel, Reply};
+use crate::events::{self, Event};
 use crate::render::text::Align;
 use crate::render::{Canvas, Pt, Rect};
+use crate::sensors::location::{self, Place};
+use crate::app;
 
 pub fn create(kind: Kind) -> Box<dyn Widget> {
     Box::new(SunTimes { kind })
 }
 
-/// User location. `set` is false until the user saved coordinates once.
+/// User location. `set` is false until the user saved coordinates once; `auto` is None
+/// until the user picks, which means automatic unless they had already saved some.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SunCfg {
@@ -27,6 +31,42 @@ pub struct SunCfg {
     pub lat: f64,
     pub lon: f64,
     pub show_countdown: bool,
+    pub auto: Option<bool>,
+    pub look: Look,
+}
+
+/// Follows the sky: the sun by day and the moon by night.
+pub const SUN_ICONS: [&str; 3] = ["wb_twilight", "wb_sunny", "bedtime"];
+
+impl SunCfg {
+    pub fn automatic(&self) -> bool {
+        self.auto.unwrap_or(!self.set)
+    }
+
+    /// Where to reckon for; None when there is nowhere yet.
+    fn place(&self) -> Option<(f64, f64)> {
+        if self.automatic() {
+            location::current().map(|p| p.coords())
+        } else {
+            self.set.then_some((self.lat, self.lon))
+        }
+    }
+}
+
+/// Windows answered (or did not): draw again.
+struct Located;
+
+fn locate() {
+    location::refresh(|| events::post_data(Kind::SunTimes, Located));
+}
+
+/// Said in the panel under an automatic location.
+fn source_text(place: Option<&Place>) -> String {
+    match place {
+        Some(Place::Windows { .. }) => "From Windows location".into(),
+        Some(Place::TimeZone { city, .. }) => format!("From your time zone: {city}"),
+        None => "No city for your time zone".into(),
+    }
 }
 
 // ---------------------------------------------------------------- NOAA formulas
@@ -169,11 +209,6 @@ pub fn next_event(now: DateTime<Local>, lat: f64, lon: f64) -> Option<(bool, Dat
     None
 }
 
-fn parse_coord(s: &str, max: f64) -> Option<f64> {
-    let v: f64 = s.trim().replace(',', ".").parse().ok()?;
-    (v.is_finite() && v.abs() <= max).then_some(v)
-}
-
 fn fmt_time(t: &DateTime<Local>, h24: bool) -> String {
     t.format(if h24 { "%H:%M" } else { "%-I:%M %p" }).to_string()
 }
@@ -190,11 +225,32 @@ fn fmt_countdown(mins: i64) -> String {
     if h > 0 { format!("in {h}h {m:02}m") } else { format!("in {m}m") }
 }
 
-fn bar_text(env: &Env, cfg: &SunCfg) -> String {
-    if !cfg.set {
-        return String::new();
+/// Which event the dock's value counts to.
+fn next_label(env: &Env, cfg: &SunCfg) -> &'static str {
+    match cfg.place().and_then(|(lat, lon)| next_event(env.now, lat, lon)) {
+        Some((true, _)) => "Sunrise",
+        Some((false, _)) => "Sunset",
+        None => "Sun",
     }
-    match next_event(env.now, cfg.lat, cfg.lon) {
+}
+
+/// How far the day, or the night, has got from the last sun event to the next one.
+fn elapsed_share(now: DateTime<Local>, lat: f64, lon: f64) -> f32 {
+    let Some((rise, next)) = next_event(now, lat, lon) else { return 0.0 };
+    // The event before a sunset is that day's sunrise, and before a sunrise the last sunset.
+    let last = (0..=2).find_map(|back| {
+        let day = sun_day(now.date_naive() - Duration::days(back), lat, lon, &Local);
+        let at = if rise { day.set } else { day.rise };
+        at.filter(|at| *at <= now)
+    });
+    let Some(last) = last else { return 0.0 };
+    let whole = (next - last).num_seconds().max(1) as f32;
+    ((now - last).num_seconds() as f32 / whole).clamp(0.0, 1.0)
+}
+
+fn bar_text(env: &Env, cfg: &SunCfg) -> String {
+    let Some((lat, lon)) = cfg.place() else { return String::new() };
+    match next_event(env.now, lat, lon) {
         Some((rise, t)) => {
             let arrow = if rise { "\u{2191}" } else { "\u{2193}" };
             if cfg.show_countdown {
@@ -204,7 +260,7 @@ fn bar_text(env: &Env, cfg: &SunCfg) -> String {
                 format!("{arrow} {}", fmt_time(&t, env.cfg.clock_24h))
             }
         }
-        None => match sun_day(env.now.date_naive(), cfg.lat, cfg.lon, &Local).polar {
+        None => match sun_day(env.now.date_naive(), lat, lon, &Local).polar {
             Polar::Day => "Polar day".into(),
             Polar::Night => "Polar night".into(),
             Polar::No => String::new(),
@@ -217,57 +273,67 @@ impl Widget for SunTimes {
         self.kind
     }
 
+    fn attach(&mut self, env: &Env) {
+        if env.cfg.opt::<SunCfg>(self.kind.id()).automatic() {
+            locate();
+        }
+    }
+
     fn width(&self, env: &Env, _max: f32) -> f32 {
-        let text = bar_text(env, &env.cfg.opt::<SunCfg>(self.kind.id()));
+        let cfg = env.cfg.opt::<SunCfg>(self.kind.id());
+        let text = bar_text(env, &cfg);
         if text.is_empty() {
             return icon_cell(env);
         }
-        10.0 + env.icon + 6.0 + env.measure(&text, crate::render::text::Font::Text, 13.0, 600) + 10.0
+        cfg.look.width(env, &text, next_label(env, &cfg))
     }
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
         let cfg = env.cfg.opt::<SunCfg>(self.kind.id());
         let text = bar_text(env, &cfg);
+        let icon = SUN_ICONS[usize::from(cfg.look.icon).min(SUN_ICONS.len() - 1)];
         if text.is_empty() {
-            cv.icon("wb_twilight", r.cx(), r.cy(), env.icon, if cfg.set { env.t.text } else { env.t.text3 }, false);
+            cv.icon(icon, r.cx(), r.cy(), env.icon, if cfg.place().is_some() { env.t.icon() } else { env.t.icon3() }, false);
             return;
         }
-        cv.icon("wb_twilight", r.x + 10.0 + env.icon / 2.0, r.cy(), env.icon, env.t.text2, false);
-        let x = r.x + 10.0 + env.icon + 6.0;
-        cv.text(&text, Rect::new(x, r.y, r.right() - x, r.h), 13.0, 600, env.t.text, Align::Leading);
+        let frac = cfg.place().map_or(0.0, |(lat, lon)| elapsed_share(env.now, lat, lon));
+        let read = reading::Reading { icon, text: &text, label: next_label(env, &cfg), frac, over: false };
+        cfg.look.draw(cv, r, env, &read);
     }
 
-    fn click(&mut self, _at: Pt, _r: Rect, btn: Btn, _mods: Mods, env: &Env) -> bool {
+    fn click(&mut self, _at: Pt, _r: Rect, btn: Btn, _mods: Mods, _env: &Env) -> bool {
         if btn == Btn::Left {
-            panel::open(self.kind, Box::new(SunPanel::new(env, self.kind)));
+            panel::open(self.kind, Box::new(SunPanel::new(self.kind)));
         }
         false
     }
 
     fn tooltip(&self, _at: Pt, _r: Rect, env: &Env) -> Option<String> {
         let cfg = env.cfg.opt::<SunCfg>(self.kind.id());
-        if !cfg.set {
+        let Some((lat, lon)) = cfg.place() else {
             return Some("Sunrise and sunset: click to set your location".into());
-        }
-        let d = sun_day(env.now.date_naive(), cfg.lat, cfg.lon, &Local);
+        };
+        let d = sun_day(env.now.date_naive(), lat, lon, &Local);
         Some(day_summary(&d, env.cfg.clock_24h))
     }
 
-    fn notify(&mut self, n: &Note, _env: &Env) -> bool {
-        matches!(n, Note::Tick | Note::Setting)
+    fn notify(&mut self, n: &Note, env: &Env) -> bool {
+        // Asked again when stale; `refresh` drops the calls in between.
+        if matches!(n, Note::Tick | Note::Setting | Note::Power) && env.cfg.opt::<SunCfg>(self.kind.id()).automatic() {
+            locate();
+        }
+        matches!(n, Note::Tick | Note::Setting | Note::Event(Event::Data { kind: Kind::SunTimes, .. }))
     }
 
     fn tick_ms(&self, env: &Env) -> Option<u32> {
         let cfg = env.cfg.opt::<SunCfg>(self.kind.id());
-        if !cfg.set {
-            return None;
-        }
+        let (lat, lon) = cfg.place()?;
         if cfg.show_countdown {
             use chrono::Timelike;
             return Some(super::clock::ms_to_boundary(env.now.second(), env.now.timestamp_subsec_millis(), false));
         }
         let midnight = (env.now.date_naive() + Duration::days(1)).and_hms_opt(0, 0, 0).and_then(|m| Local.from_local_datetime(&m).earliest());
-        let next = [next_event(env.now, cfg.lat, cfg.lon).map(|e| e.1), midnight].into_iter().flatten().min()?;
+        let next = [next_event(env.now, lat, lon).map(|e| e.1), midnight].into_iter().flatten().min()?;
         let ms = (next - env.now).num_milliseconds() + 1000;
         Some(ms.clamp(1000, 6 * 3600 * 1000) as u32)
     }
@@ -280,7 +346,7 @@ impl Widget for SunTimes {
     fn menu_pick(&mut self, id: u32, _env: &Env) -> bool {
         if id == 1 {
             let kind_id = self.kind.id();
-            crate::app::update_config(move |c| {
+            app::update_config(move |c| {
                 let mut v: SunCfg = c.opt(kind_id);
                 v.show_countdown = !v.show_countdown;
                 c.set_opt(kind_id, &v);
@@ -305,66 +371,28 @@ fn day_summary(d: &SunDay<DateTime<Local>>, h24: bool) -> String {
 
 // ---------------------------------------------------------------- panel
 
-#[derive(Clone, Copy, PartialEq)]
-enum Field {
-    Lat,
-    Lon,
-}
-
+/// Today's times and where they are for. The location itself is set in the widget's settings.
 pub struct SunPanel {
     kind: Kind,
-    lat: TextField,
-    lon: TextField,
-    focus: Field,
-    error: bool,
-    hover_save: bool,
+    hover_settings: bool,
 }
 
-const W: f32 = 300.0;
-const FIELD_H: f32 = 34.0;
+const W: f32 = 270.0;
+const H: f32 = 178.0;
 
 impl SunPanel {
-    fn new(env: &Env, kind: Kind) -> Self {
-        let cfg = env.cfg.opt::<SunCfg>(kind.id());
-        let (mut lat, mut lon) = (TextField::new(false), TextField::new(false));
-        if cfg.set {
-            lat.set(&format!("{:.4}", cfg.lat));
-            lon.set(&format!("{:.4}", cfg.lon));
-        }
-        SunPanel { kind, lat, lon, focus: Field::Lat, error: false, hover_save: false }
+    fn new(kind: Kind) -> Self {
+        SunPanel { kind, hover_settings: false }
     }
 
-    fn rects(&self, r: Rect) -> (Rect, Rect, Rect, Rect) {
-        let x = r.x + ui::PAD;
-        let w = r.w - 2.0 * ui::PAD;
-        let y = r.y + 150.0;
-        (Rect::new(x, y, w, FIELD_H), Rect::new(x, y + 56.0, w, FIELD_H), Rect::new(x, y + 104.0, 90.0, 30.0), Rect::new(x, y, w, 0.0))
-    }
-
-    fn save(&mut self) -> Reply {
-        let (Some(lat), Some(lon)) = (parse_coord(&self.lat.text, 90.0), parse_coord(&self.lon.text, 180.0)) else {
-            self.error = true;
-            return Reply::Redraw;
-        };
-        let id = self.kind.id();
-        crate::app::update_config(move |c| {
-            let mut v: SunCfg = c.opt(id);
-            v.set = true;
-            v.lat = lat;
-            v.lon = lon;
-            c.set_opt(id, &v);
-        });
-        Reply::Close
-    }
-
-    fn active(&mut self) -> &mut TextField {
-        if self.focus == Field::Lat { &mut self.lat } else { &mut self.lon }
+    fn settings_rect(r: Rect) -> Rect {
+        Rect::new(r.right() - ui::PAD - 24.0, r.y + 140.0, 28.0, 28.0)
     }
 }
 
 impl Panel for SunPanel {
     fn size(&self, _env: &Env) -> (f32, f32) {
-        (W, 150.0 + 104.0 + 30.0 + 14.0)
+        (W, H)
     }
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
@@ -373,17 +401,20 @@ impl Panel for SunPanel {
         let w = r.w - 2.0 * ui::PAD;
         ui::title(cv, Rect::new(x, r.y + 12.0, w, 24.0), "Sunrise and sunset", env);
         let cfg = env.cfg.opt::<SunCfg>(self.kind.id());
-        if cfg.set {
-            let d = sun_day(env.now.date_naive(), cfg.lat, cfg.lon, &Local);
+        let source = if let Some((lat, lon)) = cfg.place() {
+            let d = sun_day(env.now.date_naive(), lat, lon, &Local);
             let h24 = env.cfg.clock_24h;
-            let show = |label: &str, v: Option<&DateTime<Local>>, icon: &str, y: f32| {
-                cv.icon(icon, x + 10.0, y + 14.0, 18.0, t.text2, false);
+            let next = next_event(env.now, lat, lon);
+            let show = |label: &str, v: Option<&DateTime<Local>>, icon: &str, y: f32, rising: bool| {
+                // The one coming up is picked out.
+                let ink = if next.is_some_and(|(r, _)| r == rising) { t.accent } else { t.text };
+                cv.icon(icon, x + 10.0, y + 14.0, 18.0, ink, false);
                 cv.text(label, Rect::new(x + 30.0, y, 90.0, 28.0), ui::BODY, 400, t.text, Align::Leading);
                 let txt = v.map(|t| fmt_time(t, h24)).unwrap_or_else(|| "none".into());
-                cv.text(&txt, Rect::new(x + 120.0, y, w - 120.0, 28.0), ui::BODY, 600, t.text, Align::Trailing);
+                cv.text(&txt, Rect::new(x + 120.0, y, w - 120.0, 28.0), ui::BODY, 600, ink, Align::Trailing);
             };
-            show("Sunrise", d.rise.as_ref(), "wb_sunny", r.y + 42.0);
-            show("Sunset", d.set.as_ref(), "bedtime", r.y + 70.0);
+            show("Sunrise", d.rise.as_ref(), "wb_sunny", r.y + 44.0, true);
+            show("Sunset", d.set.as_ref(), "bedtime", r.y + 72.0, false);
             let len = match (&d.rise, &d.set) {
                 (Some(a), Some(b)) => {
                     let m = (*b - *a).num_minutes();
@@ -391,63 +422,51 @@ impl Panel for SunPanel {
                 }
                 _ => day_summary(&d, h24),
             };
-            ui::caption(cv, Rect::new(x, r.y + 102.0, w, 20.0), &len, env);
+            let soon = next.map(|(rise, at)| format!("{} {}", if rise { "Sunrise" } else { "Sunset" }, fmt_countdown((at - env.now).num_minutes())));
+            cv.text(&len, Rect::new(x, r.y + 106.0, w, 18.0), ui::SMALL, 500, t.text2, Align::Leading);
+            if let Some(soon) = soon {
+                cv.text(&soon, Rect::new(x, r.y + 106.0, w, 18.0), ui::SMALL, 500, t.text2, Align::Trailing);
+            }
+            if cfg.automatic() { source_text(location::current().as_ref()) } else { format!("{lat:.2}, {lon:.2}") }
         } else {
-            ui::caption(cv, Rect::new(x, r.y + 44.0, w, 40.0), "Enter your coordinates. Nothing leaves this PC.", env);
-        }
-        let (lat, lon, save, _) = self.rects(r);
-        ui::caption(cv, Rect::new(x, lat.y - 20.0, w, 18.0), "Latitude (north +)", env);
-        ui::caption(cv, Rect::new(x, lon.y - 20.0, w, 18.0), "Longitude (east +)", env);
-        self.lat.draw(cv, lat, "48.8566", self.focus == Field::Lat, env);
-        self.lon.draw(cv, lon, "2.3522", self.focus == Field::Lon, env);
-        ui::button(cv, save, "Save", Some("check"), true, self.hover_save, env);
-        if self.error {
-            cv.text("Latitude -90..90, longitude -180..180", Rect::new(save.right() + 8.0, save.y, w - save.w - 8.0, save.h), ui::SMALL, 400, t.danger, Align::Leading);
+            cv.text("No location yet.", Rect::new(x, r.y + 44.0, w, 28.0), ui::BODY, 400, t.text2, Align::Leading);
+            "Set one in settings".into()
+        };
+        cv.fill_rect(Rect::new(x, r.y + 132.0, w, 1.0), t.line);
+        let gear = Self::settings_rect(r);
+        cv.text(&source, Rect::new(x, gear.y, gear.x - x - 4.0, gear.h), ui::SMALL, 400, t.text2, Align::Leading);
+        ui::icon_button(cv, gear, "settings", false, self.hover_settings, env);
+        if self.hover_settings {
+            ui::tip(cv, gear, "Location settings", r, env);
         }
     }
 
     fn click(&mut self, at: Pt, r: Rect, btn: Btn, _mods: Mods, _env: &Env) -> Reply {
-        if btn != Btn::Left {
+        if btn != Btn::Left || !Self::settings_rect(r).contains(at) {
             return Reply::None;
         }
-        let (lat, lon, save, _) = self.rects(r);
-        if save.contains(at) {
-            return self.save();
-        }
-        if lat.contains(at) {
-            self.focus = Field::Lat;
-        } else if lon.contains(at) {
-            self.focus = Field::Lon;
-        } else {
-            return Reply::None;
-        }
-        Reply::Redraw
+        let kind = self.kind;
+        app::defer(move || crate::dock::customize::open_widget(kind));
+        Reply::Close
     }
 
     fn hover(&mut self, at: Option<Pt>, r: Rect, _env: &Env) -> Reply {
-        let h = at.is_some_and(|p| self.rects(r).2.contains(p));
-        let changed = h != self.hover_save;
-        self.hover_save = h;
+        let h = at.is_some_and(|p| Self::settings_rect(r).contains(p));
+        let changed = h != self.hover_settings;
+        self.hover_settings = h;
         Reply::redraw(changed)
     }
 
-    fn key(&mut self, vk: u16, mods: Mods, _env: &Env) -> Reply {
-        match VIRTUAL_KEY(vk) {
-            VK_TAB => {
-                self.focus = if self.focus == Field::Lat { Field::Lon } else { Field::Lat };
-                Reply::Redraw
-            }
-            VK_RETURN => self.save(),
-            _ => {
-                self.error = false;
-                Reply::redraw(self.active().key(vk, mods))
-            }
+    fn notify(&mut self, n: &Note, _env: &Env) -> Reply {
+        match n {
+            Note::Tick | Note::Setting | Note::Event(Event::Data { kind: Kind::SunTimes, .. }) => Reply::Redraw,
+            _ => Reply::None,
         }
     }
 
-    fn char(&mut self, c: char, _env: &Env) -> Reply {
-        self.error = false;
-        Reply::redraw(self.active().char(c))
+    fn tick_ms(&self, env: &Env) -> Option<u32> {
+        use chrono::Timelike;
+        Some(super::clock::ms_to_boundary(env.now.second(), env.now.timestamp_subsec_millis(), false))
     }
 }
 
@@ -495,12 +514,19 @@ mod tests {
         assert!(minutes(&r) < 6 * 60 + 30 && minutes(&s) > 20 * 60);
     }
 
+    /// `SUIDOCK_FRAMES=<dir> cargo test sun_panel_snapshot -- --ignored`
     #[test]
-    fn coordinates_parse() {
-        assert_eq!(parse_coord(" 48,85 ", 90.0), Some(48.85));
-        assert_eq!(parse_coord("91", 90.0), None);
-        assert_eq!(parse_coord("abc", 180.0), None);
-        assert_eq!(parse_coord("NaN", 180.0), None);
+    #[ignore]
+    fn sun_panel_snapshot() {
+        if std::env::var_os("SUIDOCK_FRAMES").is_none() {
+            return;
+        }
+        let gpu = crate::render::Gpu::new(false).unwrap();
+        let cfg = crate::config::Config::default();
+        let env = crate::widgets::focus::test_env(&crate::theme::DARK, &cfg);
+        let p = SunPanel::new(Kind::SunTimes);
+        crate::widgets::focus::shoot(&gpu, "sun-panel", &p, &env);
+        std::mem::forget(gpu);
     }
 
     #[test]
@@ -516,7 +542,11 @@ mod tests {
         let partial: SunCfg = serde_json::from_str(r#"{"set":true,"lat":48.85,"lon":2.35}"#).unwrap();
         assert!(partial.set && !partial.show_countdown);
 
-        let custom = SunCfg { set: true, lat: 48.85, lon: 2.35, show_countdown: true };
+        // New installs go automatic; saved coordinates stay as typed.
+        assert!(def.automatic() && !partial.automatic());
+
+        let custom = SunCfg { set: true, lat: 48.85, lon: 2.35, show_countdown: true, auto: Some(true), ..Default::default() };
+        assert!(custom.automatic());
         let back: SunCfg = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
         assert_eq!(back, custom);
     }

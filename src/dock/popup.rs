@@ -15,6 +15,9 @@ const PAD: f32 = 10.0;
 /// Distance to the dock, and the least distance to the monitor's edges, DIPs.
 const GAP: f32 = 6.0;
 const MAX_TEXT: f32 = 420.0;
+const HINT_SIZE: f32 = 11.0;
+/// Splits a tooltip into its text and a quieter second line.
+pub const HINT_SEP: char = '\u{1f}';
 
 /// Widest text, DIPs, whose card still fits on `monitor`.
 fn max_text_width(monitor: RECT, scale: f32) -> f32 {
@@ -92,8 +95,11 @@ impl Popup {
     #[allow(clippy::too_many_arguments)]
     pub fn show(&mut self, gpu: &Gpu, t: &Tokens, text: &str, x: i32, edge_y: i32, edge: Edge, monitor: RECT, scale: f32) {
         let size = 12.5;
-        let tw = canvas::measure(gpu, text, Font::Text, size, 400).min(max_text_width(monitor, scale));
-        let (wd, hd) = (tw + 2.0 * PAD, 28.0);
+        let (main, hint) = text.split_once(HINT_SEP).map_or((text, None), |(a, b)| (a, Some(b)));
+        let wide = canvas::measure(gpu, main, Font::Text, size, 400);
+        let wide = hint.map_or(wide, |h| wide.max(canvas::measure(gpu, h, Font::Text, HINT_SIZE, 400)));
+        let tw = wide.min(max_text_width(monitor, scale));
+        let (wd, hd) = (tw + 2.0 * PAD, if hint.is_some() { 44.0 } else { 28.0 });
         let (wp, hp) = ((wd * scale).ceil() as i32, (hd * scale).ceil() as i32);
         let (left, top) = place((x, edge_y), (wp, hp), edge, monitor, scale);
         let pack = |c: theme::C| u32::from_be_bytes([c.r, c.g, c.b, c.a].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
@@ -114,7 +120,10 @@ impl Popup {
         let r = Rect::new(0.5, 0.5, wd - 1.0, hd - 1.0);
         cv.fill_rrect(r, theme::RADIUS_SM, t.surface_solid);
         cv.stroke_rrect(r, theme::RADIUS_SM, t.line_strong, 1.0);
-        cv.text(text, Rect::new(PAD, 0.0, tw, hd), size, 400, t.text, Align::Leading);
+        cv.text(main, Rect::new(PAD, 0.0, tw, 28.0), size, 400, t.text, Align::Leading);
+        if let Some(hint) = hint {
+            cv.text(hint, Rect::new(PAD, 22.0, tw, 18.0), HINT_SIZE, 400, t.text3, Align::Leading);
+        }
         drop(cv);
         let _ = self.surface.end(gpu);
         self.last_key = Some(key);
@@ -178,6 +187,7 @@ impl Popup {
 
     pub fn rebuild_surface(&mut self, gpu: &Gpu) -> Result<()> {
         self.hide();
+        self.surface.detach();
         self.surface = Surface::new(gpu, self.hwnd, 10, 10, 96.0)?;
         Ok(())
     }

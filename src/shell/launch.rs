@@ -1,7 +1,9 @@
 //! Launching and activating apps. Callers run these through `app::defer`.
 
 use windows::core::{w, Interface, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION, ERROR_PATH_NOT_FOUND, HWND, WIN32_ERROR,
+};
 use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ};
 use windows::Win32::System::Threading::{
@@ -13,7 +15,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{
-    IShellLinkW, ShellExecuteExW, ShellLink, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
+    IShellLinkW, ShellExecuteExW, ShellLink, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -33,7 +35,20 @@ pub fn launch_target(path: &str, aumid: &str) -> String {
     }
 }
 
-/// Runs `file` with `args`; `admin` uses the "runas" verb. Failures (UAC cancel) are ignored.
+/// Why `file` did not start, for the user. None when the user said no to the admin prompt.
+fn launch_failure(file: &str, error: WIN32_ERROR) -> Option<String> {
+    let name = file.strip_prefix("shell:AppsFolder\\").unwrap_or(file);
+    let name = name.rsplit(['\\', '/']).next().filter(|n| !n.is_empty()).unwrap_or(name);
+    Some(match error {
+        ERROR_CANCELLED => return None,
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => format!("\"{name}\" was not found. It may have been moved, renamed or uninstalled."),
+        ERROR_ACCESS_DENIED => format!("Windows did not allow \"{name}\" to be opened."),
+        ERROR_NO_ASSOCIATION => format!("No app is set to open \"{name}\"."),
+        other => format!("\"{name}\" could not be opened. {}", windows::core::Error::from(other).message().trim()),
+    })
+}
+
+/// Runs `file` with `args`; `admin` uses the "runas" verb. A failure is shown to the user.
 pub fn launch(file: &str, args: &str, admin: bool) {
     if file.is_empty() {
         return;
@@ -59,8 +74,46 @@ pub fn launch(file: &str, args: &str, admin: bool) {
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
-        let _ = ShellExecuteExW(&mut info);
+        if ShellExecuteExW(&mut info).is_err() {
+            let error = GetLastError();
+            crate::log(&format!("launch failed: error {}", error.0));
+            if let Some(message) = launch_failure(&file.to_string_lossy(), error) {
+                crate::events::post(crate::events::Event::Alert { title: "Could not open", message, icon: "warning" });
+            }
+        }
     });
+}
+
+/// Runs a program, asking for elevation if it needs it, and waits for it to close: its exit
+/// code, or the Windows error that kept it from being run or read. Blocks; for workers.
+pub fn run_and_wait(file: &str, args: &str) -> Result<u32, u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let (file, args) = (HSTRING::from(file), HSTRING::from(args));
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: w!("open"),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: PCWSTR(args.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        if ShellExecuteExW(&mut info).is_err() {
+            return Err(GetLastError().0);
+        }
+        WaitForSingleObject(info.hProcess, INFINITE);
+        let mut code = 0;
+        let read = GetExitCodeProcess(info.hProcess, &mut code);
+        let result = match read {
+            Ok(()) => Ok(code),
+            Err(_) => Err(GetLastError().0),
+        };
+        let _ = CloseHandle(info.hProcess);
+        result
+    }
 }
 
 /// Runs a shell verb on `file` ("pintostartscreen", "properties"). Verbs a given file does
@@ -310,6 +363,15 @@ mod tests {
         assert_eq!(launch_target("C:\\a.exe", "Chrome"), "C:\\a.exe");
         assert_eq!(launch_target("", "Chrome"), "shell:AppsFolder\\Chrome");
         assert_eq!(launch_target("C:\\Frame.exe", "Pkg_x!App"), "shell:AppsFolder\\Pkg_x!App");
+    }
+
+    #[test]
+    fn a_failed_launch_says_why_unless_the_user_cancelled_it() {
+        let text = launch_failure("C:\\Apps\\gone.exe", ERROR_FILE_NOT_FOUND).unwrap();
+        assert!(text.starts_with("\"gone.exe\" was not found"));
+        assert!(launch_failure("shell:AppsFolder\\Pkg_x!App", ERROR_PATH_NOT_FOUND).unwrap().contains("Pkg_x!App"));
+        assert!(launch_failure("a.xyz", ERROR_NO_ASSOCIATION).unwrap().contains("No app"));
+        assert_eq!(launch_failure("C:\\a.exe", ERROR_CANCELLED), None);
     }
 
     #[test]

@@ -27,11 +27,14 @@ pub struct Pin {
     #[serde(default)]
     pub provider: String,
     pub action: Action,
+    /// The app it was pinned as from a menu outside the bar (see `app_pins`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub app: String,
 }
 
 impl Pin {
     pub fn of(h: &Item) -> Pin {
-        Pin { id: h.id.clone(), title: h.title.clone(), subtitle: h.subtitle.clone(), icon: h.icon.clone(), provider: h.provider.to_string(), action: h.action.clone() }
+        Pin { id: h.id.clone(), title: h.title.clone(), subtitle: h.subtitle.clone(), icon: h.icon.clone(), provider: h.provider.to_string(), action: h.action.clone(), app: String::new() }
     }
 }
 
@@ -163,8 +166,9 @@ pub fn load() -> BarStore {
     s.sanitize()
 }
 
-pub fn save(s: &BarStore) {
-    crate::store::save(FILE, s);
+/// True when it was written.
+pub fn save(s: &BarStore) -> bool {
+    crate::store::save(FILE, s)
 }
 
 #[cfg(test)]
@@ -172,7 +176,7 @@ mod tests {
     use super::*;
 
     fn pin(id: &str) -> Pin {
-        Pin { id: id.into(), title: id.into(), subtitle: String::new(), icon: Icon::sym("apps"), provider: "apps".into(), action: Action::Open(id.into()) }
+        Pin { id: id.into(), title: id.into(), subtitle: String::new(), icon: Icon::sym("apps"), provider: "apps".into(), action: Action::Open(id.into()), app: String::new() }
     }
 
     #[test]

@@ -39,6 +39,8 @@ pub struct Entry {
 pub struct Listed {
     pub dir: PathBuf,
     pub entries: Vec<Entry>,
+    /// The folder is not there (moved, or its drive is unplugged).
+    pub missing: bool,
 }
 
 /// Worker result: an icon or thumbnail for `path` (None when the shell had none).
@@ -172,7 +174,8 @@ pub fn scan(kind: Kind, dir: PathBuf) {
     let _ = std::thread::Builder::new().name("suidock-files".into()).spawn(move || {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let entries = if kind == Kind::Recent { list_recent(&dir, CAP) } else { list_dir(&dir, CAP) };
-        events::post_data(kind, Listed { dir, entries });
+        let missing = entries.is_empty() && !dir.is_dir();
+        events::post_data(kind, Listed { dir, entries, missing });
     });
 }
 

@@ -16,6 +16,7 @@ version = "0.61"
 features = [
     "ApplicationModel",
     "ApplicationModel_DataTransfer",
+    "Devices_Geolocation",
     "Foundation",
     "Foundation_Collections",
     "Media",
@@ -67,9 +68,12 @@ features = [
     "Win32_System_TaskScheduler",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Devices_Bluetooth",
+    "Devices_Enumeration",
     "Devices_Radios",
     "Networking_Connectivity",
     "Networking_NetworkOperators",
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Display",
     "Win32_Globalization",
     "Win32_NetworkManagement_IpHelper",
@@ -77,16 +81,23 @@ features = [
     "Win32_NetworkManagement_WiFi",
     "Win32_Networking_WinSock",
     "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Wdk_Graphics_Direct3D",
     "Win32_System_JobObjects",
     "Win32_System_StationsAndDesktops",
     "Win32_System_Time",
     "Win32_System_Wmi",
     "Win32_UI_TextServices",
     "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
     "Win32_Media_Audio_Endpoints",
     "Win32_Storage_FileSystem",
     "Win32_Security",
 ]
+
+# The list types of WinRT calls; already a dependency of `windows`.
+[dependencies.windows-collections]
+version = "0.2"
 
 [dependencies.windows-core]
 version = "0.61"

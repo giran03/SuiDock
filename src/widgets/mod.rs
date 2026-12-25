@@ -9,11 +9,14 @@
 mod app_fx;
 pub mod apps;
 pub mod battery;
+mod battery_popup;
+pub mod battery_watch;
 pub mod calendar;
 pub mod clips;
 pub mod clock;
 pub mod commands;
 pub mod controls;
+mod event_form;
 pub mod files;
 pub mod focus;
 pub mod launcher;
@@ -21,8 +24,11 @@ pub mod limits;
 pub mod limits_icons;
 pub mod limits_styles;
 pub mod media;
+pub mod mixer;
 pub mod monitors;
 pub mod notes;
+pub mod reading;
+pub mod reminders;
 pub mod screentime;
 pub mod start;
 pub mod start_icon;
@@ -451,6 +457,24 @@ pub trait Widget {
         false
     }
 
+    /// The item being dragged, as the key it is skipped by while picked up (`dock::sprite`).
+    fn drag_item(&self) -> Option<String> {
+        None
+    }
+
+    /// The dragged item, centred in `r`.
+    fn draw_item(&self, _cv: &mut Canvas, _r: Rect, _env: &Env) {}
+
+    /// Where the dragged item sits if let go over `target` now; None when it leaves this widget.
+    fn item_home(&self, _r: Rect, _env: &Env, _target: Option<(Kind, Pt, Rect)>) -> Option<Pt> {
+        None
+    }
+
+    /// The dragged item is off the dock: undo what the drag has rearranged so far.
+    fn drag_off(&mut self) -> bool {
+        false
+    }
+
     /// Ms until the widget's picture shows its next frame, or None while it holds still.
     /// The dock redraws then, without the tick every widget would get.
     fn frame_ms(&self, _env: &Env) -> Option<u32> {
@@ -573,6 +597,17 @@ impl Widget for Stub {
     fn tooltip(&self, _at: Pt, _r: Rect, _env: &Env) -> Option<String> {
         Some(format!("{} (not available yet)", self.0.name()))
     }
+}
+
+/// The widget's icon scale (*Customize → Style*): its icon size against the dock's.
+pub fn icon_zoom(env: &Env) -> f32 {
+    let dock = env.cfg.icon_size();
+    if dock > 0.0 { (env.icon / dock).clamp(0.6, 1.6) } else { 1.0 }
+}
+
+/// `icon_zoom` for a graphic `h` high, which grows no taller than the bar.
+pub fn graphic_zoom(env: &Env, h: f32) -> f32 {
+    icon_zoom(env).min(((env.bar - 8.0) / h).max(1.0))
 }
 
 /// Standard square icon-button width for a bar height.

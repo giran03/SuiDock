@@ -174,7 +174,7 @@ impl ConfirmDialog {
 
 impl crate::dock::panel::Panel for ConfirmDialog {
     fn size(&self, env: &Env) -> (f32, f32) {
-        let lines = (env.measure(&self.message, Font::Text, SMALL + 0.5, 400) / 270.0).ceil().clamp(1.0, 4.0);
+        let lines = (env.measure(&self.message, Font::Text, SMALL + 0.5, 400) / 245.0).ceil().clamp(1.0, 7.0);
         (360.0, 114.0 + lines * 18.0)
     }
 
@@ -258,6 +258,27 @@ pub fn icon_button(cv: &Canvas, r: Rect, icon: &str, active: bool, hovered: bool
         cv.fill_rrect(r, r.h.min(r.w) / 2.0, bg);
     }
     cv.icon(icon, r.cx(), r.cy(), (r.h * 0.55).min(20.0), if active { t.accent } else { t.text2 }, active);
+}
+
+/// Height of an icon button's hover label.
+pub const TIP_H: f32 = 22.0;
+
+/// Under the button and ending where it does; over it when there is no room below.
+pub fn tip_rect(button: Rect, width: f32, panel: Rect) -> Rect {
+    let x = (button.right() - width).max(panel.x + 4.0);
+    let below = button.bottom() + 4.0;
+    let y = if below + TIP_H <= panel.bottom() - 2.0 { below } else { button.y - 4.0 - TIP_H };
+    Rect::new(x, y, width, TIP_H)
+}
+
+/// Names the icon button under the pointer. Drawn last, so it lies over its neighbours.
+pub fn tip(cv: &mut Canvas, button: Rect, label: &str, panel: Rect, env: &Env) {
+    let t = env.t;
+    let width = cv.measure(label, Font::Text, SMALL, 500).ceil() + 18.0;
+    let at = tip_rect(button, width, panel);
+    cv.fill_rrect(at, TIP_H / 2.0, t.surface_solid);
+    cv.stroke_rrect(at.inset(0.5, 0.5), TIP_H / 2.0, t.line_strong, 1.0);
+    cv.text(label, at, SMALL, 500, t.text, Align::Center);
 }
 
 /// On/off switch (36×20) right-aligned in `r`; returns its rect for hit-testing.
@@ -1407,24 +1428,33 @@ pub fn paste_text() -> Option<String> {
     }
 }
 
-/// Puts `s` on the clipboard.
-pub fn copy_text(s: &str) {
+/// Puts `s` on the clipboard, waiting a moment for another app that has it open. False when
+/// it could not.
+pub fn copy_text(s: &str) -> bool {
     let wide: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        if OpenClipboard(None).is_err() {
-            return;
+    let open = (0..5).any(|i| {
+        if i > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        unsafe { OpenClipboard(None) }.is_ok()
+    });
+    if !open {
+        return false;
+    }
+    let mut done = false;
+    unsafe {
         let _ = EmptyClipboard();
         if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
             let p = GlobalLock(g) as *mut u16;
             if !p.is_null() {
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
                 let _ = GlobalUnlock(g);
-                let _ = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(windows::Win32::Foundation::HANDLE(g.0)));
+                done = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(windows::Win32::Foundation::HANDLE(g.0))).is_ok();
             }
         }
         let _ = CloseClipboard();
     }
+    done
 }
 
 #[cfg(test)]

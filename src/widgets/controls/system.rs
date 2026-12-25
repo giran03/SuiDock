@@ -3,12 +3,13 @@
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Registry::{RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE};
-use windows::Win32::UI::Shell::SHQueryUserNotificationState;
 use windows::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE};
 
 use super::{icon, open_settings};
 use crate::render::text::{Align, Font};
 use crate::render::{Canvas, Pt, Rect};
+use crate::events::{self, Event};
+use crate::sensors::dnd;
 use crate::sensors::input::{self, Layout};
 use crate::widgets::{icon_cell, Btn, Env, Kind, MenuItem, Mods, Note, Widget};
 use crate::{app, sys};
@@ -59,7 +60,7 @@ impl Widget for ThemeToggle {
     }
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
-        icon(cv, r, env, if self.dark { "dark_mode" } else { "light_mode" }, env.t.text, false);
+        icon(cv, r, env, if self.dark { "dark_mode" } else { "light_mode" }, env.t.icon(), false);
     }
 
     fn click(&mut self, _at: Pt, _r: Rect, btn: Btn, _mods: Mods, _env: &Env) -> bool {
@@ -89,12 +90,10 @@ impl Widget for ThemeToggle {
 
 // --- do not disturb ------------------------------------------------------------------
 
-/// QUNS_QUIET_TIME: Focus assist / Do not disturb is on.
-const QUNS_QUIET_TIME: i32 = 6;
+const DND_ID_SETTINGS: u32 = 99;
 
-pub fn is_quiet(state: i32) -> bool {
-    state == QUNS_QUIET_TIME
-}
+/// What a worker found, or what Windows reports after a switch.
+struct DndState(Option<bool>);
 
 pub struct Dnd {
     quiet: bool,
@@ -105,11 +104,9 @@ impl Dnd {
         Dnd { quiet: false }
     }
 
-    fn read(&mut self) -> bool {
-        let q = unsafe { SHQueryUserNotificationState() }.map(|s| is_quiet(s.0)).unwrap_or(false);
-        let changed = q != self.quiet;
-        self.quiet = q;
-        changed
+    /// Asks on a worker; the answer arrives as a `DndState`.
+    fn refresh() {
+        std::thread::spawn(|| events::post_data(Kind::Dnd, DndState(dnd::get())));
     }
 }
 
@@ -119,7 +116,7 @@ impl Widget for Dnd {
     }
 
     fn attach(&mut self, _env: &Env) {
-        self.read();
+        Self::refresh();
     }
 
     fn width(&self, env: &Env, _max: f32) -> f32 {
@@ -127,27 +124,57 @@ impl Widget for Dnd {
     }
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
-        let (name, color) = if self.quiet { ("do_not_disturb_on", env.t.accent) } else { ("notifications", env.t.text) };
-        icon(cv, r, env, name, color, self.quiet);
+        let color = if self.quiet { env.t.accent } else { env.t.icon() };
+        icon(cv, r, env, "notifications_paused", color, self.quiet);
     }
 
     fn click(&mut self, _at: Pt, _r: Rect, btn: Btn, _mods: Mods, _env: &Env) -> bool {
-        if btn == Btn::Left {
+        if btn != Btn::Left {
+            return false;
+        }
+        // Shown at once; the worker's answer corrects it if Windows did otherwise.
+        self.quiet = !self.quiet;
+        let on = self.quiet;
+        std::thread::spawn(move || match dnd::set(on) {
+            Some(now) => events::post_data(Kind::Dnd, DndState(Some(now))),
+            None => {
+                crate::log("do not disturb: Windows refused the switch; opening Settings");
+                events::post_data(Kind::Dnd, DndState(Some(!on)));
+                sys::open("ms-settings:notifications");
+            }
+        });
+        true
+    }
+
+    fn tooltip(&self, _at: Pt, _r: Rect, _env: &Env) -> Option<String> {
+        Some(if self.quiet { "Do not disturb · on · click to turn off" } else { "Do not disturb · off · click to turn on" }.into())
+    }
+
+    fn menu(&self, _env: &Env) -> Vec<MenuItem> {
+        vec![MenuItem::new(DND_ID_SETTINGS, "Notification settings", false)]
+    }
+
+    fn menu_pick(&mut self, id: u32, _env: &Env) -> bool {
+        if id == DND_ID_SETTINGS {
             open_settings("ms-settings:notifications");
         }
         false
     }
 
-    fn hover(&mut self, at: Option<Pt>, _r: Rect, _env: &Env) -> bool {
-        at.is_some() && self.read()
-    }
-
-    fn tooltip(&self, _at: Pt, _r: Rect, _env: &Env) -> Option<String> {
-        Some(if self.quiet { "Do not disturb · on" } else { "Do not disturb · off" }.into())
-    }
-
     fn notify(&mut self, n: &Note, _env: &Env) -> bool {
-        matches!(n, Note::Setting | Note::Power) && self.read()
+        match n {
+            Note::Event(Event::Data { kind: Kind::Dnd, data }) => {
+                let Some(DndState(Some(on))) = data.downcast_ref::<DndState>() else { return false };
+                let changed = *on != self.quiet;
+                self.quiet = *on;
+                changed
+            }
+            Note::Setting | Note::Power | Note::Tick => {
+                Self::refresh();
+                false
+            }
+            _ => false,
+        }
     }
 
     fn tick_ms(&self, _env: &Env) -> Option<u32> {
@@ -303,7 +330,7 @@ impl Widget for Keyboard {
     }
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
-        icon(cv, r, env, "keyboard", env.t.text, false);
+        icon(cv, r, env, "keyboard", env.t.icon(), false);
         let y = r.cy() + env.icon / 2.0 + 1.0;
         if self.caps {
             cv.fill_circle(r.cx() - 4.0, y, 1.8, env.t.accent);
@@ -351,12 +378,5 @@ mod tests {
     fn theme_flags() {
         assert_eq!(light_flag(true), 0);
         assert_eq!(light_flag(false), 1);
-    }
-
-    #[test]
-    fn quiet_state() {
-        assert!(is_quiet(6));
-        assert!(!is_quiet(5));
-        assert!(!is_quiet(2));
     }
 }

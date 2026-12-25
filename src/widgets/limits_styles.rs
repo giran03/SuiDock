@@ -107,6 +107,20 @@ pub fn color(pct: u8, t: &Tokens) -> C {
     }
 }
 
+/// The color of a quota showing `shown` percent. It warns by how much is used up, so in
+/// `remaining` mode it turns near 0% and not near 100%.
+fn ink_for(shown: u8, remaining: bool, t: &Tokens) -> C {
+    color(used_of(shown, remaining), t)
+}
+
+fn used_of(shown: u8, remaining: bool) -> u8 {
+    if remaining {
+        100 - shown.min(100)
+    } else {
+        shown
+    }
+}
+
 fn share(pct: u8) -> f32 {
     f32::from(pct.min(100)) / 100.0
 }
@@ -155,13 +169,14 @@ fn dashed_circle(cv: &Canvas, c: Pt, radius: f32, width: f32, t: &Tokens) {
 // ---------------------------------------------------------------- strips
 
 /// A usage strip in `r`.
-pub fn strip(cv: &Canvas, r: Rect, style: Style, pct: Option<u8>, time: f32, t: &Tokens) {
+pub fn strip(cv: &Canvas, r: Rect, style: Style, pct: Option<u8>, remaining: bool, time: f32, t: &Tokens) {
     let Some(p) = pct else { return broken(cv, r, t) };
+    let ink = ink_for(p, remaining, t);
     match style {
-        Style::Liquid => liquid(cv, r, p, time, t),
-        Style::Blocks => blocks(cv, r, p, t),
-        Style::Chomp => chomp(cv, r, p, time, t),
-        _ => plain(cv, r, p, t),
+        Style::Liquid => liquid(cv, r, p, time, ink, t),
+        Style::Blocks => blocks(cv, r, p, ink, t),
+        Style::Chomp => chomp(cv, r, p, time, ink, t),
+        _ => plain(cv, r, p, ink, t),
     }
 }
 
@@ -174,21 +189,20 @@ fn broken(cv: &Canvas, r: Rect, t: &Tokens) {
     }
 }
 
-fn plain(cv: &Canvas, r: Rect, p: u8, t: &Tokens) {
+fn plain(cv: &Canvas, r: Rect, p: u8, ink: C, t: &Tokens) {
     cv.fill_rrect(r, r.h / 2.0, t.surface3);
     if p > 0 {
         let w = (r.w * share(p)).max(r.h).min(r.w);
-        cv.fill_rrect(Rect { w, ..r }, r.h / 2.0, color(p, t));
+        cv.fill_rrect(Rect { w, ..r }, r.h / 2.0, ink);
     }
 }
 
 /// A glass tube; the liquid's front sloshes and bubbles drift through it.
-fn liquid(cv: &Canvas, r: Rect, p: u8, time: f32, t: &Tokens) {
+fn liquid(cv: &Canvas, r: Rect, p: u8, time: f32, ink: C, t: &Tokens) {
     cv.fill_rrect(r, r.h / 2.0, t.surface3);
     if p == 0 || !cv.clip_path(&capsule(r)) {
         return;
     }
-    let ink = color(p, t);
     // A full tube has no front left to slosh.
     let front = if p >= 100 { r.right() + r.h } else { r.x + (r.w * share(p)).max(3.0) };
     let wave = |shift: f32, amp: f32| {
@@ -217,13 +231,13 @@ fn liquid(cv: &Canvas, r: Rect, p: u8, time: f32, t: &Tokens) {
 }
 
 /// A row of cells, lit up to the share used.
-fn blocks(cv: &Canvas, r: Rect, p: u8, t: &Tokens) {
+fn blocks(cv: &Canvas, r: Rect, p: u8, ink: C, t: &Tokens) {
     let n = (r.w / 6.0).floor().clamp(5.0, 24.0) as u32;
     let lit = lit_blocks(p, n);
     let step = r.w / n as f32;
     for i in 0..n {
         let cell = Rect::new(r.x + i as f32 * step, r.y, (step - 1.5).max(1.0), r.h);
-        let fill = if i < lit { color(p, t).a(0.55 + 0.45 * (i + 1) as f32 / lit as f32) } else { t.surface3 };
+        let fill = if i < lit { ink.a(0.55 + 0.45 * (i + 1) as f32 / lit as f32) } else { t.surface3 };
         cv.fill_rrect(cell, 1.5, fill);
     }
 }
@@ -238,10 +252,10 @@ fn lit_blocks(p: u8, n: u32) -> u32 {
 }
 
 /// A muncher eating its way through the quota: the dots ahead of it are what is left.
-fn chomp(cv: &Canvas, r: Rect, p: u8, time: f32, t: &Tokens) {
+fn chomp(cv: &Canvas, r: Rect, p: u8, time: f32, ink: C, t: &Tokens) {
     let radius = r.h / 2.0;
     let at = r.x + radius + (r.w - 2.0 * radius) * share(p);
-    cv.fill_rrect(Rect::new(r.x, r.cy() - 0.75, (at - r.x).max(0.0), 1.5), 0.75, color(p, t).a(0.45));
+    cv.fill_rrect(Rect::new(r.x, r.cy() - 0.75, (at - r.x).max(0.0), 1.5), 0.75, ink.a(0.45));
     let spacing = 6.0;
     let mut x = r.right() - 2.0;
     while x > at + radius + 1.0 {
@@ -249,7 +263,7 @@ fn chomp(cv: &Canvas, r: Rect, p: u8, time: f32, t: &Tokens) {
         x -= spacing;
     }
     let c = Pt { x: at, y: r.cy() };
-    muncher(cv, c, radius, 0.25, time, color(p, t));
+    muncher(cv, c, radius, 0.25, time, ink);
     cv.fill_circle(c.x + radius * 0.05, c.y - radius * 0.5, radius * 0.16, t.surface_solid);
 }
 
@@ -265,13 +279,14 @@ fn muncher(cv: &Canvas, c: Pt, radius: f32, facing: f32, time: f32, ink: C) {
 // ---------------------------------------------------------------- columns
 
 /// A usage strip standing in `r`, filled from the bottom.
-pub fn column(cv: &Canvas, r: Rect, style: Style, pct: Option<u8>, time: f32, t: &Tokens) {
+pub fn column(cv: &Canvas, r: Rect, style: Style, pct: Option<u8>, remaining: bool, time: f32, t: &Tokens) {
     let Some(p) = pct else { return broken_column(cv, r, t) };
+    let ink = ink_for(p, remaining, t);
     match style {
-        Style::Liquid => standing_liquid(cv, r, p, time, t),
-        Style::Blocks => stacked_blocks(cv, r, p, t),
-        Style::Chomp => climbing_chomp(cv, r, p, time, t),
-        _ => plain_column(cv, r, p, t),
+        Style::Liquid => standing_liquid(cv, r, p, time, ink, t),
+        Style::Blocks => stacked_blocks(cv, r, p, ink, t),
+        Style::Chomp => climbing_chomp(cv, r, p, time, ink, t),
+        _ => plain_column(cv, r, p, ink, t),
     }
 }
 
@@ -284,22 +299,21 @@ fn broken_column(cv: &Canvas, r: Rect, t: &Tokens) {
     }
 }
 
-fn plain_column(cv: &Canvas, r: Rect, p: u8, t: &Tokens) {
+fn plain_column(cv: &Canvas, r: Rect, p: u8, ink: C, t: &Tokens) {
     let radius = r.w / 2.0;
     cv.fill_rrect(r, radius, t.surface3);
     if p > 0 {
         let h = (r.h * share(p)).max(r.w).min(r.h);
-        cv.fill_rrect(Rect::new(r.x, r.bottom() - h, r.w, h), radius, color(p, t));
+        cv.fill_rrect(Rect::new(r.x, r.bottom() - h, r.w, h), radius, ink);
     }
 }
 
 /// The tube stood on end; the surface sloshes and bubbles rise through it.
-fn standing_liquid(cv: &Canvas, r: Rect, p: u8, time: f32, t: &Tokens) {
+fn standing_liquid(cv: &Canvas, r: Rect, p: u8, time: f32, ink: C, t: &Tokens) {
     cv.fill_rrect(r, r.w / 2.0, t.surface3);
     if p == 0 || !cv.clip_path(&capsule(r)) {
         return;
     }
-    let ink = color(p, t);
     // The surface calms near the top, so the room left stays visible.
     let calm = ((1.0 - share(p)) * 4.0).min(1.0);
     let level = if p >= 100 { r.y - r.w } else { r.bottom() - (r.h * share(p)).max(3.0) };
@@ -329,23 +343,23 @@ fn standing_liquid(cv: &Canvas, r: Rect, p: u8, time: f32, t: &Tokens) {
 }
 
 /// Cells stacked up to the share used.
-fn stacked_blocks(cv: &Canvas, r: Rect, p: u8, t: &Tokens) {
+fn stacked_blocks(cv: &Canvas, r: Rect, p: u8, ink: C, t: &Tokens) {
     let n = (r.h / 4.0).floor().clamp(5.0, 12.0) as u32;
     let lit = lit_blocks(p, n);
     let step = r.h / n as f32;
     for i in 0..n {
         let h = (step - 1.2).max(1.0);
         let cell = Rect::new(r.x, r.bottom() - i as f32 * step - h, r.w, h);
-        let fill = if i < lit { color(p, t).a(0.55 + 0.45 * (i + 1) as f32 / lit as f32) } else { t.surface3 };
+        let fill = if i < lit { ink.a(0.55 + 0.45 * (i + 1) as f32 / lit as f32) } else { t.surface3 };
         cv.fill_rrect(cell, 1.0, fill);
     }
 }
 
 /// The muncher eating its way upwards.
-fn climbing_chomp(cv: &Canvas, r: Rect, p: u8, time: f32, t: &Tokens) {
+fn climbing_chomp(cv: &Canvas, r: Rect, p: u8, time: f32, ink: C, t: &Tokens) {
     let radius = r.w / 2.0;
     let at = r.bottom() - radius - (r.h - 2.0 * radius) * share(p);
-    cv.fill_rrect(Rect::new(r.cx() - 0.75, at, 1.5, (r.bottom() - at).max(0.0)), 0.75, color(p, t).a(0.45));
+    cv.fill_rrect(Rect::new(r.cx() - 0.75, at, 1.5, (r.bottom() - at).max(0.0)), 0.75, ink.a(0.45));
     let spacing = 5.0;
     let mut y = r.y + 1.5;
     while y < at - radius - 1.0 {
@@ -353,30 +367,31 @@ fn climbing_chomp(cv: &Canvas, r: Rect, p: u8, time: f32, t: &Tokens) {
         y += spacing;
     }
     let c = Pt { x: r.cx(), y: at };
-    muncher(cv, c, radius, 0.0, time, color(p, t));
+    muncher(cv, c, radius, 0.0, time, ink);
     cv.fill_circle(c.x - radius * 0.5, c.y + radius * 0.05, radius * 0.16, t.surface_solid);
 }
 
 // ---------------------------------------------------------------- dials
 
 /// One window as a dial in the square `r`.
-pub fn dial(cv: &Canvas, r: Rect, style: Style, pct: Option<u8>, time: f32, t: &Tokens) {
+pub fn dial(cv: &Canvas, r: Rect, style: Style, pct: Option<u8>, remaining: bool, time: f32, t: &Tokens) {
     if style == Style::Rings {
-        return rings(cv, r, &[pct], t);
+        return rings(cv, r, &[pct], remaining, t);
     }
     let c = Pt { x: r.cx(), y: r.cy() };
     let radius = r.w.min(r.h) / 2.0;
     let Some(p) = pct else { return dashed_circle(cv, c, radius - 1.5, 2.0, t) };
+    let ink = ink_for(p, remaining, t);
     match style {
-        Style::Orbs => orb(cv, c, radius, p, time, t),
-        Style::Gauge => gauge(cv, c, radius, p, t),
-        Style::Orbit => orbit(cv, c, radius, p, time, t),
-        _ => hourglass(cv, c, radius, p, time, t),
+        Style::Orbs => orb(cv, c, radius, p, time, ink, t),
+        Style::Gauge => gauge(cv, c, radius, p, remaining, ink, t),
+        Style::Orbit => orbit(cv, c, radius, p, time, ink, t),
+        _ => hourglass(cv, c, radius, p, time, ink, t),
     }
 }
 
 /// Nested rings, one per window; the last of `values` is outermost.
-pub fn rings(cv: &Canvas, r: Rect, values: &[Option<u8>], t: &Tokens) {
+pub fn rings(cv: &Canvas, r: Rect, values: &[Option<u8>], remaining: bool, t: &Tokens) {
     let c = Pt { x: r.cx(), y: r.cy() };
     let outer = r.w.min(r.h) / 2.0;
     let width = (outer * if values.len() > 1 { 0.27 } else { 0.32 }).max(2.0);
@@ -385,7 +400,7 @@ pub fn rings(cv: &Canvas, r: Rect, values: &[Option<u8>], t: &Tokens) {
         match pct {
             Some(p) => {
                 cv.stroke_circle(c.x, c.y, radius, t.surface3, width);
-                cv.arc(c.x, c.y, radius, 0.0, share(*p), color(*p, t), width);
+                cv.arc(c.x, c.y, radius, 0.0, share(*p), ink_for(*p, remaining, t), width);
             }
             None => dashed_circle(cv, c, radius, width, t),
         }
@@ -393,8 +408,7 @@ pub fn rings(cv: &Canvas, r: Rect, values: &[Option<u8>], t: &Tokens) {
 }
 
 /// A glass ball filling from the bottom.
-fn orb(cv: &Canvas, c: Pt, radius: f32, p: u8, time: f32, t: &Tokens) {
-    let ink = color(p, t);
+fn orb(cv: &Canvas, c: Pt, radius: f32, p: u8, time: f32, ink: C, t: &Tokens) {
     let inner = radius - 1.5;
     let area = Rect::new(c.x - inner, c.y - inner, 2.0 * inner, 2.0 * inner);
     cv.fill_circle(c.x, c.y, inner, t.surface3);
@@ -414,15 +428,16 @@ fn orb(cv: &Canvas, c: Pt, radius: f32, p: u8, time: f32, t: &Tokens) {
 }
 
 /// A speedometer over three quarters of a turn, with the red zone marked.
-fn gauge(cv: &Canvas, c: Pt, radius: f32, p: u8, t: &Tokens) {
+fn gauge(cv: &Canvas, c: Pt, radius: f32, p: u8, remaining: bool, ink: C, t: &Tokens) {
     const FROM: f32 = 0.625;
     const SWEEP: f32 = 0.75;
     let width = (radius * 0.2).max(2.0);
     let track = radius - width / 2.0;
     cv.arc(c.x, c.y, track, FROM, SWEEP, t.surface3, width);
-    cv.arc(c.x, c.y, track, FROM + SWEEP * 0.9, SWEEP * 0.1, t.danger.a(0.45), width);
+    let red = if remaining { 0.0 } else { 0.9 };
+    cv.arc(c.x, c.y, track, FROM + SWEEP * red, SWEEP * 0.1, t.danger.a(0.45), width);
     if p > 0 {
-        cv.arc(c.x, c.y, track, FROM, SWEEP * share(p), color(p, t), width);
+        cv.arc(c.x, c.y, track, FROM, SWEEP * share(p), ink, width);
     }
     let turn = FROM + SWEEP * share(p);
     cv.line(c, polar(c, track - width * 0.9, turn), t.text, (radius * 0.12).max(1.4));
@@ -430,8 +445,7 @@ fn gauge(cv: &Canvas, c: Pt, radius: f32, p: u8, t: &Tokens) {
 }
 
 /// A planet that has travelled as far round its sun as the quota is used.
-fn orbit(cv: &Canvas, c: Pt, radius: f32, p: u8, time: f32, t: &Tokens) {
-    let ink = color(p, t);
+fn orbit(cv: &Canvas, c: Pt, radius: f32, p: u8, time: f32, ink: C, t: &Tokens) {
     let planet = (radius * 0.2).max(2.0);
     let track = radius - planet;
     cv.stroke_circle(c.x, c.y, track, t.surface3, 1.2);
@@ -452,8 +466,7 @@ fn orbit(cv: &Canvas, c: Pt, radius: f32, p: u8, time: f32, t: &Tokens) {
 }
 
 /// Sand running down: what is still on top is what is left.
-fn hourglass(cv: &Canvas, c: Pt, radius: f32, p: u8, time: f32, t: &Tokens) {
-    let ink = color(p, t);
+fn hourglass(cv: &Canvas, c: Pt, radius: f32, p: u8, time: f32, ink: C, t: &Tokens) {
     let (w, h) = (radius * 0.68, radius * 0.88);
     let neck = Pt { x: c.x, y: c.y };
     let top = [Pt { x: c.x - w, y: c.y - h }, Pt { x: c.x + w, y: c.y - h }, neck];
@@ -485,9 +498,161 @@ fn hourglass(cv: &Canvas, c: Pt, radius: f32, p: u8, time: f32, t: &Tokens) {
     }
 }
 
+// ---------------------------------------------------------------- merged
+
+/// Two windows as one shape cut down the middle: the first on the left, the second on the
+/// right. `dial` styles fill a square; the others a lying strip or, `upright`, a column.
+#[allow(clippy::too_many_arguments)]
+pub fn merged(cv: &Canvas, r: Rect, style: Style, upright: bool, values: [Option<u8>; 2], remaining: bool, time: f32, t: &Tokens) {
+    if matches!(style, Style::Rings | Style::Gauge | Style::Orbit) {
+        for (side, pct) in values.into_iter().enumerate() {
+            half_ring(cv, r, style, side == 1, pct, remaining, time, t);
+        }
+        return;
+    }
+    if !upright && matches!(style, Style::Bars | Style::Liquid) {
+        return split_bar(cv, r, style, values, remaining, time, t);
+    }
+    // Room for what a half draws past its edges.
+    let spill = 3.0;
+    let half = Rect::new(r.x - spill, r.y - spill, r.w / 2.0 + spill, r.h + 2.0 * spill);
+    for (side, pct) in values.into_iter().enumerate() {
+        // A muncher cut in two does not read, so each half gets a strip of its own, as do
+        // the lying strips, whose fill would otherwise hide in the other half.
+        let own = !style.is_dial() && (style == Style::Chomp || !upright);
+        if own {
+            let w = (r.w - 2.0) / 2.0;
+            let part = Rect::new(r.x + side as f32 * (w + 2.0), r.y, w, r.h);
+            if upright {
+                column(cv, part, style, pct, remaining, time, t);
+            } else {
+                strip(cv, part, style, pct, remaining, time, t);
+            }
+            continue;
+        }
+        cv.clip(Rect { x: half.x + side as f32 * half.w, ..half });
+        if style.is_dial() {
+            dial(cv, r, style, pct, remaining, time, t);
+        } else {
+            column(cv, r, style, pct, remaining, time, t);
+        }
+        cv.unclip();
+    }
+    if style.is_dial() || (upright && style != Style::Chomp) {
+        // An orb's line stops at its rim, which sits inside the square.
+        let inset = match style {
+            Style::Orbs => 0.6,
+            // Its end caps stop short of the square.
+            Style::Hourglass => r.h * 0.05,
+            _ => 0.0,
+        };
+        separator(cv, Rect::new(r.cx(), r.y + inset, 0.0, r.h - 2.0 * inset), values, remaining, t);
+    }
+}
+
+/// The cut down the middle of `r`, each side of it a lighter shade of its own half's color, so it
+/// shows over that half's fill too.
+fn separator(cv: &Canvas, r: Rect, values: [Option<u8>; 2], remaining: bool, t: &Tokens) {
+    for (side, pct) in values.into_iter().enumerate() {
+        let color = pct.map_or(t.surface3, |p| ink_for(p, remaining, t).lerp(C::rgb(0xffffff), 0.55));
+        cv.fill_rect(Rect::new(r.cx() - 0.75 + side as f32 * 0.75, r.y, 0.75, r.h), color);
+    }
+}
+
+/// One lying capsule cut down the middle, each half filling rightwards from its own left edge.
+fn split_bar(cv: &Canvas, r: Rect, style: Style, values: [Option<u8>; 2], remaining: bool, time: f32, t: &Tokens) {
+    if !cv.clip_path(&capsule(r)) {
+        return;
+    }
+    cv.fill_rect(r, t.surface3);
+    let half = r.w / 2.0;
+    for (side, pct) in values.into_iter().enumerate() {
+        let x = r.x + side as f32 * half;
+        let area = Rect::new(x, r.y, half, r.h);
+        let Some(p) = pct else {
+            cv.clip(area);
+            broken(cv, area, t);
+            cv.unclip();
+            continue;
+        };
+        if p == 0 {
+            continue;
+        }
+        let ink = ink_for(p, remaining, t);
+        let w = (half * share(p)).max(2.0).min(half);
+        if style == Style::Liquid && p < 100 {
+            let wave: Vec<Pt> = (0..=10)
+                .map(|i| {
+                    let f = i as f32 / 10.0;
+                    Pt { x: x + w + 1.2 * (f * TAU + time * 4.0 + side as f32 * 2.0).sin(), y: r.y + r.h * f }
+                })
+                .chain([Pt { x, y: r.bottom() }, Pt { x, y: r.y }])
+                .collect();
+            cv.clip(area);
+            cv.fill_path(&wave, &Ink::Solid(ink), 1.0);
+            cv.unclip();
+        } else {
+            cv.fill_rect(Rect::new(x, r.y, w, r.h), ink);
+        }
+    }
+    if style == Style::Liquid {
+        cv.fill_rect(Rect::new(r.x + 2.0, r.y + 1.0, (r.w - 4.0).max(0.0), r.h * 0.22), C::rgb(0xffffff).a(0.22));
+    }
+    separator(cv, r, values, remaining, t);
+    cv.unclip_path();
+}
+
+/// One side of a split dial, filling from the bottom up to the top.
+#[allow(clippy::too_many_arguments)]
+fn half_ring(cv: &Canvas, r: Rect, style: Style, right: bool, pct: Option<u8>, remaining: bool, time: f32, t: &Tokens) {
+    let c = Pt { x: r.cx(), y: r.cy() };
+    let outer = r.w.min(r.h) / 2.0;
+    let width = (outer * if style == Style::Orbit { 0.14 } else { 0.3 }).max(2.0);
+    let radius = outer - width / 2.0 - if style == Style::Orbit { outer * 0.14 } else { 0.0 };
+    // Turns left clear at the top and bottom, so the two sides stay apart with round ends.
+    let gap = (width * 0.75 / (radius * TAU)).min(0.06);
+    let sweep = 0.5 - 2.0 * gap;
+    // From `a` to `b` of the way up this side.
+    let piece = |a: f32, b: f32, color: C, width: f32| {
+        let from = if right { 0.5 - gap - sweep * b } else { 0.5 + gap + sweep * a };
+        cv.arc(c.x, c.y, radius, from, sweep * (b - a), color, width);
+    };
+    let Some(p) = pct else {
+        for i in 0..4 {
+            piece(i as f32 / 4.0, i as f32 / 4.0 + 0.1, t.surface3, width);
+        }
+        return;
+    };
+    let ink = ink_for(p, remaining, t);
+    piece(0.0, 1.0, t.surface3, width);
+    if style == Style::Gauge && !remaining {
+        piece(0.9, 1.0, t.danger.a(0.45), width);
+    }
+    if p > 0 {
+        piece(0.0, share(p), ink, width);
+    }
+    let up = gap + sweep * share(p);
+    let at = polar(c, radius, if right { 0.5 - up } else { 0.5 + up });
+    if style == Style::Orbit {
+        let beat = 0.5 + 0.5 * (time * 2.0).sin();
+        cv.fill_circle(at.x, at.y, outer * (0.17 + 0.03 * beat), ink);
+    }
+    if style == Style::Gauge {
+        // A needle per side, short of the middle so the two never cross.
+        cv.line(polar(c, radius * 0.2, if right { 0.5 - up } else { 0.5 + up }), polar(c, radius - width, if right { 0.5 - up } else { 0.5 + up }), t.text, (outer * 0.1).max(1.2));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remaining_mode_warns_near_zero_and_not_near_full() {
+        let at = |shown| limits::level(f32::from(used_of(shown, true)));
+        assert_eq!([at(100), at(26), at(25), at(10), at(0)], [Level::Ok, Level::Ok, Level::Warn, Level::High, Level::High]);
+        assert_eq!(used_of(90, false), 90);
+    }
 
     #[test]
     fn blocks_never_round_use_away_or_up_to_full() {

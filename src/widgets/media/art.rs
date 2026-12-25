@@ -57,7 +57,7 @@ fn picture(cv: &mut Canvas, cover: &Cover, r: Rect, radius: f32, t: &Tokens) {
         Some((key, px)) => cv.image(&format!("art:{key}"), px, r, radius),
         None => {
             cv.fill_rrect(r, radius, t.surface3);
-            cv.icon("music_note", r.cx(), r.cy(), (r.h * 0.57).max(8.0), t.text2, false);
+            cv.icon("music_note", r.cx(), r.cy(), (r.h * 0.57).max(8.0), t.icon2(), false);
         }
     }
 }

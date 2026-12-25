@@ -124,9 +124,22 @@ pub struct TextShadow {
     pub offset_y: f32,
     pub softness: f32,
     pub icons: bool,
+    /// Drawn all around the text, and as strong behind faint text as behind strong.
+    pub edge: bool,
 }
 
 impl TextShadow {
+    /// Opacity behind text of opacity `a`. An edge does not fade with quiet text, only with
+    /// text that is itself fading out.
+    fn strength(&self, a: f32) -> f32 {
+        if self.edge { (a * 2.5).min(1.0) } else { a }
+    }
+
+    /// Where the soft copies go, around the shadow itself.
+    fn spread(&self) -> &'static [(f32, f32)] {
+        if self.edge { &[(-1.0, 1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)] } else { &[(-1.0, 1.0), (1.0, 1.0)] }
+    }
+
     pub fn from_config(cfg: &crate::config::TextShadowCfg) -> Option<Self> {
         if !cfg.enabled || cfg.opacity <= 0.0 {
             return None;
@@ -138,6 +151,7 @@ impl TextShadow {
             offset_y: cfg.offset_y,
             softness: cfg.softness,
             icons: cfg.icons,
+            edge: false,
         })
     }
 }
@@ -549,9 +563,9 @@ impl<'a> Canvas<'a> {
         let wide: Vec<u16> = s.encode_utf16().collect();
         if let Some(ts) = self.text_shadow.filter(|_| c.a > 0.05) {
             if ts.softness > 0.25 {
-                let halo = ts.color.a(c.a * 0.32);
+                let halo = ts.color.a(ts.strength(c.a) * 0.32);
                 if let Some(sb) = self.paint(halo) {
-                    for (dx, dy) in [(-ts.softness, ts.softness), (ts.softness, ts.softness)] {
+                    for (dx, dy) in ts.spread().iter().map(|(x, y)| (x * ts.softness, y * ts.softness)) {
                         let sr = Rect::new(r.x + ts.offset_x + dx, r.y + ts.offset_y + dy, r.w, r.h);
                         unsafe {
                             self.dc().DrawText(&wide, &fmt, &sr.d2d(), sb, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
@@ -559,7 +573,7 @@ impl<'a> Canvas<'a> {
                     }
                 }
             }
-            if let Some(sb) = self.paint(ts.color.a(c.a)) {
+            if let Some(sb) = self.paint(ts.color.a(ts.strength(c.a))) {
                 let sr = Rect::new(r.x + ts.offset_x, r.y + ts.offset_y, r.w, r.h);
                 unsafe {
                     self.dc().DrawText(&wide, &fmt, &sr.d2d(), sb, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
@@ -632,9 +646,9 @@ impl<'a> Canvas<'a> {
         let r = Rect::new(cx - size, cy - size, size * 2.0, size * 2.0);
         if let Some(ts) = self.text_shadow.filter(|ts| ts.icons && c.a > 0.05) {
             if ts.softness > 0.25 {
-                let halo = ts.color.a(c.a * 0.32);
+                let halo = ts.color.a(ts.strength(c.a) * 0.32);
                 if let Some(sb) = self.paint(halo) {
-                    for (dx, dy) in [(-ts.softness, ts.softness), (ts.softness, ts.softness)] {
+                    for (dx, dy) in ts.spread().iter().map(|(x, y)| (x * ts.softness, y * ts.softness)) {
                         let sr = Rect::new(r.x + ts.offset_x + dx, r.y + ts.offset_y + dy, r.w, r.h);
                         unsafe {
                             self.dc().DrawText(&wide, &fmt, &sr.d2d(), sb, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
@@ -642,7 +656,7 @@ impl<'a> Canvas<'a> {
                     }
                 }
             }
-            if let Some(sb) = self.paint(ts.color.a(c.a)) {
+            if let Some(sb) = self.paint(ts.color.a(ts.strength(c.a))) {
                 let sr = Rect::new(r.x + ts.offset_x, r.y + ts.offset_y, r.w, r.h);
                 unsafe {
                     self.dc().DrawText(&wide, &fmt, &sr.d2d(), sb, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);

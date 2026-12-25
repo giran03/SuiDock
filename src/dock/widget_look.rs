@@ -127,6 +127,7 @@ impl Look {
         self.accent = self.accent.filter(|s| theme::parse_hex(s).is_some());
         let clean_color = |c: Option<LookColor>| match c {
             Some(LookColor::Custom(s)) if theme::parse_hex(&s).is_none() => None,
+            Some(LookColor::Theme) => None,
             other => other,
         };
         self.backdrop_color = clean_color(self.backdrop_color);
@@ -146,6 +147,32 @@ impl Look {
         }
         self
     }
+
+    /// What the backdrop is drawn with: this look's own values, else its style's. `body_h` is
+    /// the backdrop's height.
+    pub fn backdrop_shape(&self, body_h: f32, t: &Tokens) -> BackdropShape {
+        let plain = matches!(self.backdrop_color, None | Some(LookColor::Theme));
+        let (opacity, radius, border) = match self.backdrop.unwrap_or_default() {
+            BackdropStyle::None => (0.0, 0.0, 0.0),
+            BackdropStyle::Pill => (if plain { t.surface2.a } else { 0.22 }, body_h * 0.5, 0.0),
+            BackdropStyle::Tile => (if plain { t.surface2.a } else { 0.22 }, theme::RADIUS_MD, 0.0),
+            BackdropStyle::Outline => (0.0, theme::RADIUS_MD, 1.0),
+            BackdropStyle::Underline => (1.0, 1.0, 2.0),
+            BackdropStyle::GlassChip => (if plain { t.surface3.a } else { 0.18 }, theme::RADIUS_MD, 1.0),
+        };
+        BackdropShape {
+            opacity: self.backdrop_opacity.unwrap_or(opacity),
+            radius: self.backdrop_radius.unwrap_or(radius),
+            border: self.backdrop_border.unwrap_or(border),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BackdropShape {
+    pub opacity: f32,
+    pub radius: f32,
+    pub border: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,18 +270,15 @@ pub fn effective_icon(base_icon: f32, look: &Look) -> f32 {
     }
 }
 
-fn resolve_color(c: &LookColor, base: &Tokens, min_contrast: f32, fallback: C) -> C {
+/// The picked color; None for the theme's own, or one that could not be read on the dock.
+fn resolve_color(c: &LookColor, base: &Tokens, min_contrast: f32) -> Option<C> {
     let picked = match c {
-        LookColor::Theme => return fallback,
+        LookColor::Theme => return None,
         LookColor::Accent => base.accent,
         LookColor::Muted => base.text2,
-        LookColor::Custom(hex) => theme::parse_hex(hex).unwrap_or(fallback),
+        LookColor::Custom(hex) => theme::parse_hex(hex)?,
     };
-    if theme::contrast(picked, base.surface_solid) >= min_contrast {
-        picked
-    } else {
-        fallback
-    }
+    (theme::contrast(picked, base.surface_solid) >= min_contrast).then_some(picked)
 }
 
 pub fn effective_tokens(base: &Tokens, look: &Look) -> Tokens {
@@ -271,19 +295,15 @@ pub fn effective_tokens(base: &Tokens, look: &Look) -> Tokens {
             }
         }
     }
-    if let Some(ic) = &look.icon_color {
-        let c = resolve_color(ic, &t, 2.5, t.text);
-        if *ic != LookColor::Theme {
-            // Widgets commonly draw icons with `t.text` or `t.text2`; override `t.text` only when
-            // `text_color` is unset, or let `text_color` take precedence below.
-            if look.text_color.is_none() {
-                t.text = c;
-            }
-        }
-    }
-    if let Some(tc) = &look.text_color {
-        if *tc != LookColor::Theme {
-            t.text = resolve_color(tc, &t, 3.0, base.text);
+    t.icon_ink = look.icon_color.as_ref().and_then(|c| resolve_color(c, &t, 2.5));
+    if let Some((picked, c)) = look.text_color.as_ref().and_then(|p| Some((p, resolve_color(p, &t, 3.0)?))) {
+        // Icons keep the theme's shades: they have a color of their own.
+        t.icon_base = Some([t.text, t.text2, t.text3]);
+        t.text = c;
+        // "Muted" is already the second shade.
+        if *picked != LookColor::Muted {
+            t.text2 = c.a(0.72);
+            t.text3 = c.a(0.48);
         }
     }
     t
@@ -337,45 +357,31 @@ pub fn draw_backdrop(cv: &mut Canvas, slot_rect: Rect, look: &Look, t: &Tokens) 
             LookColor::Custom(hex) => theme::parse_hex(hex).unwrap_or(t.surface2),
         };
         let is_theme = matches!(look.backdrop_color.as_ref().unwrap_or(&LookColor::Theme), LookColor::Theme);
-        let default_rad = match style {
-            BackdropStyle::Pill => body.h * 0.5,
-            BackdropStyle::Tile | BackdropStyle::Outline | BackdropStyle::GlassChip => theme::RADIUS_MD,
-            BackdropStyle::Underline | BackdropStyle::None => 2.0,
+        let shape = look.backdrop_shape(body.h, t);
+        let rad = shape.radius.min(body.h * 0.5);
+        let line_c = if is_theme { t.line_strong } else { base_c };
+        let fill = C { a: shape.opacity, ..if style == BackdropStyle::GlassChip && is_theme { t.surface3 } else { base_c } };
+        let stroke = |cv: &mut Canvas, c: C| {
+            if shape.border > 0.0 {
+                cv.stroke_rrect(body.inset(0.5, 0.5), rad, c, shape.border);
+            }
         };
-        let rad = look.backdrop_radius.unwrap_or(default_rad).min(body.h * 0.5);
-        let border_w = look.backdrop_border.unwrap_or(1.0);
         match style {
             BackdropStyle::None => {}
-            BackdropStyle::Pill | BackdropStyle::Tile => {
-                let fill = if is_theme && look.backdrop_opacity.is_none() {
-                    t.surface2
-                } else {
-                    let op = look.backdrop_opacity.unwrap_or(if is_theme { 0.12 } else { 0.22 });
-                    C { a: op, ..base_c }
-                };
-                cv.fill_rrect(body, rad, fill);
-            }
-            BackdropStyle::Outline => {
-                if let Some(op) = look.backdrop_opacity {
-                    cv.fill_rrect(body, rad, C { a: op, ..base_c });
+            BackdropStyle::Pill | BackdropStyle::Tile | BackdropStyle::Outline => {
+                if shape.opacity > 0.0 {
+                    cv.fill_rrect(body, rad, fill);
                 }
-                let stroke = if is_theme { t.line_strong } else { base_c };
-                cv.stroke_rrect(body.inset(0.5, 0.5), rad, stroke, border_w);
+                stroke(cv, line_c);
             }
             BackdropStyle::Underline => {
-                let line_c = if is_theme { t.accent } else { base_c };
-                let bar = Rect::new(body.x + 6.0, body.bottom() - 2.0, (body.w - 12.0).max(2.0), 2.0);
-                cv.fill_rrect(bar, 1.0, line_c);
+                let c = C { a: shape.opacity, ..if is_theme { t.accent } else { base_c } };
+                let h = shape.border;
+                cv.fill_rrect(Rect::new(body.x + 6.0, body.bottom() - h, (body.w - 12.0).max(2.0), h), h * 0.5, c);
             }
             BackdropStyle::GlassChip => {
-                let fill = if is_theme {
-                    t.surface3
-                } else {
-                    let op = look.backdrop_opacity.unwrap_or(0.18);
-                    C { a: op, ..base_c }
-                };
                 cv.fill_rrect(body, rad, fill);
-                cv.stroke_rrect(body.inset(0.5, 0.5), rad, t.line_strong, border_w);
+                stroke(cv, t.line_strong);
             }
         }
     }
@@ -432,6 +438,28 @@ mod tests {
             let look = p.apply();
             assert_eq!(StylePreset::matching(&look), Some(i), "preset {p:?}");
         }
+    }
+
+    #[test]
+    fn icon_and_text_colors_are_separate() {
+        let base = theme::DARK;
+        let (pink, green) = (C::rgb(0xff40ff), C::rgb(0x40ff40));
+        let custom = |s: &str| Some(LookColor::Custom(s.into()));
+        let t = effective_tokens(&base, &Look { icon_color: custom("#ff40ff"), ..Default::default() });
+        assert_eq!((t.icon(), t.icon2(), t.icon_off(), t.text, t.text2), (pink, pink, base.text3, base.text, base.text2));
+        let t = effective_tokens(&base, &Look { text_color: custom("#40ff40"), ..Default::default() });
+        assert_eq!((t.icon(), t.icon2(), t.icon3(), t.text, t.text2), (base.text, base.text2, base.text3, green, green.a(0.72)));
+        let t = effective_tokens(&base, &Look { icon_color: custom("#ff40ff"), text_color: custom("#40ff40"), ..Default::default() });
+        assert_eq!((t.icon(), t.text), (pink, green));
+        // Unstyled widgets draw icons in the text's shades.
+        assert_eq!((base.icon(), base.icon2(), base.icon3()), (base.text, base.text2, base.text3));
+    }
+
+    #[test]
+    fn choosing_the_theme_colors_is_still_plain() {
+        let look = Look { icon_color: Some(LookColor::Theme), text_color: Some(LookColor::Theme), ..Default::default() };
+        assert_eq!(StylePreset::matching(&look), Some(0));
+        assert!(look.sanitized().is_default());
     }
 
     #[test]

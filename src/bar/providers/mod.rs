@@ -20,7 +20,7 @@ mod dock;
 mod files;
 mod open;
 mod perf;
-mod productivity;
+pub mod productivity;
 mod rdp;
 mod registry;
 mod run;
@@ -104,6 +104,10 @@ pub trait Provider {
     fn act(&mut self, _op: &str, _cx: &Cx) -> Done {
         Done::Close
     }
+    /// The apps this provider lists, as far as they are loaded.
+    fn entries(&self) -> &[crate::shell::index::Entry] {
+        &[]
+    }
     /// Called each time the bar opens; start slow loading here.
     fn warm(&mut self) {}
     /// Any notification while the bar is open. True when this provider's items changed.
@@ -128,7 +132,7 @@ pub fn all() -> Vec<Box<dyn Provider>> {
         Box::new(system::System::default()),
         Box::new(dock::Dock::default()),
         Box::new(controls::Controls::default()),
-        Box::new(productivity::Productivity::default()),
+        Box::new(productivity::Productivity),
         Box::new(bookmarks::Bookmarks::default()),
         Box::new(scripts::Scripts::default()),
         Box::new(time::Time),
@@ -375,6 +379,7 @@ pub mod tests {
             icon: crate::bar::item::Icon::sym("apps"),
             provider: "apps".into(),
             action: crate::bar::item::Action::Open(r"shell:AppsFolder\Alpha".into()),
+            app: String::new(),
         });
         assert_eq!(titles(&mut ps, "", &store), ["Alpha", "Gamma", "Beta"]);
     }
@@ -403,7 +408,7 @@ pub mod tests {
 
     fn app_pin(name: &str) -> crate::bar::store::Pin {
         let target = format!(r"shell:AppsFolder\{name}");
-        crate::bar::store::Pin { id: target.clone(), title: name.into(), subtitle: "App".into(), icon: crate::bar::item::Icon::sym("apps"), provider: "apps".into(), action: crate::bar::item::Action::Open(target) }
+        crate::bar::store::Pin { id: target.clone(), title: name.into(), subtitle: "App".into(), icon: crate::bar::item::Icon::sym("apps"), provider: "apps".into(), action: crate::bar::item::Action::Open(target), app: String::new() }
     }
 
     #[test]
@@ -499,7 +504,7 @@ pub mod tests {
             Box::new(registry::Registry),
             Box::new(rdp::Rdp::default()),
             Box::new(scripts::Scripts::default()),
-            Box::new(productivity::Productivity::default()),
+            Box::new(productivity::Productivity),
             Box::new(settings::Settings::default()),
             Box::new(web::Web),
         ];

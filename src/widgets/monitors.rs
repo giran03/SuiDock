@@ -20,6 +20,8 @@ use crate::events::{self, Event};
 use crate::render::text::Align;
 use crate::render::{Canvas, Pt, Rect};
 use crate::sensors::perf::{self, Memory, SysTimes, TopProcs, Volume};
+use crate::sensors::temps;
+use crate::widgets::start_icon;
 use crate::sensors::wmi;
 use crate::theme::{Tokens, C};
 use crate::{app, sys};
@@ -30,6 +32,15 @@ const SPARK_W: f32 = 34.0;
 const SPARK_POINTS: usize = 24;
 const TEXT_SIZE: f32 = 12.5;
 const PANEL_W: f32 = 320.0;
+/// Vertical mode: the reading under the icon, in a smaller size.
+const SMALL_TEXT: f32 = 11.0;
+/// Least bar height for the vertical widget; lower bars stay horizontal.
+const VERTICAL_BAR: f32 = 40.0;
+/// A drive's column in the vertical pop-out.
+const DRIVE_COL: f32 = 64.0;
+const DRIVE_H: f32 = 150.0;
+/// Narrowest vertical pop-out.
+const DRIVES_MIN_W: f32 = 200.0;
 
 pub fn create(kind: Kind) -> Box<dyn Widget> {
     Box::new(Monitor::new(kind))
@@ -109,6 +120,17 @@ pub fn fmt_mbps(bps: u64) -> String {
     }
 }
 
+/// A speed as the tooltip and popup say it, in the unit the settings choose.
+fn speed_text(bytes_per_sec: u64, mbps: bool) -> String {
+    if mbps { fmt_mbps(bytes_per_sec) } else { format!("{}/s", fmt_rate(bytes_per_sec)) }
+}
+
+/// The popup's reading and its peak line, in the unit the settings choose.
+fn temp_texts(c: f32, peak: f32, fahrenheit: bool) -> (String, String) {
+    let (c, peak, unit) = if fahrenheit { (c_to_f(c), c_to_f(peak), "°F") } else { (c, peak, "°C") };
+    (format!("{c:.1}{unit}"), format!("Peak {peak:.0}{unit} since started"))
+}
+
 /// "340 MB", "9.8 GB" for sizes.
 pub fn fmt_bytes(b: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -127,6 +149,10 @@ pub fn kelvin_tenths_to_c(t: u32) -> f32 {
 
 pub fn c_to_f(c: f32) -> f32 {
     c * 9.0 / 5.0 + 32.0
+}
+
+fn plausible_zone(c: f32) -> bool {
+    c >= 20.0 && plausible_temp(c)
 }
 
 fn plausible_temp(c: f32) -> bool {
@@ -192,6 +218,24 @@ fn icon_name(kind: Kind) -> &'static str {
     }
 }
 
+/// Symbols offered for the temperature widget, besides following the hardware.
+pub const TEMP_ICONS: [&str; 10] = [
+    "thermostat", "device_thermostat", "local_fire_department", "developer_board", "memory",
+    "hard_drive", "ac_unit", "mode_fan", "speed", "bolt",
+];
+
+/// The chosen symbol, else the one for the hardware being read.
+fn temp_symbol(chosen: &str, hardware: &'static str) -> &'static str {
+    let fallback = if hardware.is_empty() { "thermostat" } else { hardware };
+    TEMP_ICONS.into_iter().find(|i| *i == chosen).unwrap_or(fallback)
+}
+
+/// Ms until the temperature widget's own picture shows its next frame.
+pub fn next_frame_ms(o: &Opts) -> Option<u32> {
+    let name = start_icon::picture_name(Kind::Temperature, &o.temp_image)?;
+    start_icon::frame_ms(Kind::Temperature, name)
+}
+
 fn interval_ms(kind: Kind, poll_secs: u32) -> u32 {
     match kind {
         Kind::Storage => 60_000,
@@ -213,13 +257,14 @@ pub enum Style {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MonitorView {
+    /// Configs that picked the removed graph-behind-value view read as this one.
     #[default]
+    #[serde(alias = "graph_value")]
     Value,
     Sparkline,
     Bar,
     Ring,
     TwoLine,
-    GraphValue,
     PerCore,
 }
 
@@ -243,8 +288,16 @@ pub struct Opts {
     pub net_mbps: bool,
     /// Storage: drive letter to show (empty = the system drive).
     pub drive: String,
+    /// Storage: stack the widget and stand the drives of the pop-out side by side.
+    pub vertical: bool,
     /// Network: which direction the bar shows.
     pub dir: Dir,
+    /// Temperature: a `sensors::temps` source key; empty picks the first there is.
+    pub temp_source: String,
+    /// Temperature: a name from `TEMP_ICONS`; empty follows the source's hardware.
+    pub temp_icon: String,
+    /// Temperature: the user's own picture in the icons folder; empty for a symbol.
+    pub temp_image: String,
 }
 
 impl Default for Opts {
@@ -257,7 +310,11 @@ impl Default for Opts {
             fahrenheit: false,
             net_mbps: false,
             drive: String::new(),
+            vertical: false,
             dir: Dir::Down,
+            temp_source: String::new(),
+            temp_icon: String::new(),
+            temp_image: String::new(),
         }
     }
 }
@@ -272,8 +329,7 @@ impl Opts {
             (_, MonitorView::Bar) => 2,
             (_, MonitorView::Ring) => 4,
             (_, MonitorView::TwoLine) => 5,
-            (_, MonitorView::GraphValue) => 6,
-            (_, MonitorView::PerCore) => 7,
+            (_, MonitorView::PerCore) => 6,
             _ => 0,
         }
     }
@@ -286,8 +342,7 @@ impl Opts {
             3 => (Style::Icon, MonitorView::Value),
             4 => (Style::Value, MonitorView::Ring),
             5 => (Style::Value, MonitorView::TwoLine),
-            6 => (Style::Value, MonitorView::GraphValue),
-            7 => (Style::Value, MonitorView::PerCore),
+            6 => (Style::Value, MonitorView::PerCore),
             _ => (Style::Value, MonitorView::Value),
         };
     }
@@ -308,6 +363,9 @@ struct Shared {
     up_bps: u64,
     volumes: Vec<Volume>,
     temp_c: Option<f32>,
+    /// What `temp_c` was read from, and that hardware's symbol.
+    temp_name: String,
+    temp_hardware: &'static str,
     procs: Option<TopProcs>,
     panel_open: bool,
     stop: Option<Arc<AtomicBool>>,
@@ -317,7 +375,12 @@ type Sh = Rc<RefCell<Shared>>;
 
 /// Worker results (every widget sees every `Data` event: they match on `kind` first).
 struct VolumesRead(Vec<Volume>);
-struct TempReading(Option<f32>);
+/// The source key asked for, and the source's name, symbol and reading.
+struct TempReading(String, Option<(String, &'static str, f32)>);
+/// No card or drive to read for this key: the thermal zone is left.
+struct ZoneWanted(String);
+
+const ZONE_NAME: &str = "System zone";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TempState {
@@ -373,12 +436,13 @@ impl Monitor {
 
     fn effective_view(&self) -> MonitorView {
         match self.opts.view_index() {
+            // A drive has no history: its old sparkline was the used-space bar.
+            1 if self.kind == Kind::Storage => MonitorView::Bar,
             1 => MonitorView::Sparkline,
             2 => MonitorView::Bar,
             4 => MonitorView::Ring,
             5 => MonitorView::TwoLine,
-            6 => MonitorView::GraphValue,
-            7 if self.kind == Kind::Cpu => MonitorView::PerCore,
+            6 if self.kind == Kind::Cpu => MonitorView::PerCore,
             _ => MonitorView::Value,
         }
     }
@@ -391,6 +455,52 @@ impl Monitor {
             Kind::Storage => "DSK",
             _ => "TMP",
         }
+    }
+
+    /// Whether this monitor offers the vertical layout.
+    fn has_layout(&self) -> bool {
+        matches!(self.kind, Kind::Storage | Kind::Temperature)
+    }
+
+    fn stacked(&self, env: &Env) -> bool {
+        self.has_layout() && self.opts.vertical && env.bar >= VERTICAL_BAR
+    }
+
+    /// Vertical mode: the reading below its icon, ring or bar.
+    fn draw_stacked(&self, cv: &mut Canvas, r: Rect, color: C, env: &Env) {
+        let t = env.t;
+        let view = self.effective_view();
+        let top = r.cy() - 17.0;
+        let frac = (self.level() / 100.0).clamp(0.0, 1.0);
+        let fill = threshold_bar_color(t, self.kind, self.level(), self.opts.warn_threshold);
+        match view {
+            MonitorView::Ring => {
+                cv.stroke_circle(r.cx(), top + 9.0, 8.0, t.surface3, 2.2);
+                if frac > 0.0 {
+                    cv.arc(r.cx(), top + 9.0, 8.0, 0.0, frac, fill, 2.2);
+                }
+            }
+            MonitorView::TwoLine => {
+                cv.text(self.short_tag(), Rect::new(r.x, top + 3.0, r.w, 14.0), 10.0, 600, t.text2, Align::Center);
+            }
+            MonitorView::Bar => {
+                self.draw_icon(cv, r.cx() - 5.0, top + 10.0, 18.0, t.icon2(), env);
+                let bar = Rect::new(r.cx() + 7.0, top + 1.0, 4.0, 18.0);
+                cv.fill_rrect(bar, 2.0, t.surface3);
+                if frac > 0.0 {
+                    let h = (bar.h * frac).max(3.0);
+                    cv.fill_rrect(Rect::new(bar.x, bar.bottom() - h, bar.w, h), 2.0, fill);
+                }
+            }
+            MonitorView::Sparkline => {
+                let w = (r.w - 8.0).clamp(12.0, SPARK_W);
+                let mut buf = [0.0; N];
+                let ring = self.sh.borrow().temp.clone();
+                ui::sparkline(cv, Rect::new(r.cx() - w / 2.0, top + 2.0, w, 16.0), ring.ordered(&mut buf), 100.0, fill);
+            }
+            _ => self.draw_icon(cv, r.cx(), top + 10.0, 18.0, t.icon2(), env),
+        }
+        cv.text(&self.text, Rect::new(r.x, top + 20.0, r.w, 14.0), SMALL_TEXT, 600, color, Align::Center);
     }
 
     fn shown_volume<'a>(&self, vols: &'a [Volume]) -> Option<&'a Volume> {
@@ -511,20 +621,41 @@ impl Monitor {
             return;
         }
         self.temp_inflight = true;
-        let session = self.wmi.get_or_insert_with(|| wmi::Session::new("root\\WMI"));
-        session.query("SELECT CurrentTemperature FROM MSAcpi_ThermalZoneTemperature", "CurrentTemperature", |r| {
-            let best = r.ok().and_then(|rows| rows.into_iter().map(kelvin_tenths_to_c).filter(|c| plausible_temp(*c)).reduce(f32::max));
-            events::post_data(Kind::Temperature, TempReading(best));
+        let key = self.opts.temp_source.clone();
+        std::thread::spawn(move || match temps::read(&key) {
+            Some(found) => events::post_data(Kind::Temperature, TempReading(key, Some(found))),
+            None => events::post_data(Kind::Temperature, ZoneWanted(key)),
         });
     }
 
-    fn on_temp(&mut self, t: Option<f32>) {
+    /// The ACPI zones as Windows' performance counters give them, which needs no admin
+    /// rights. Some PCs report a fixed room temperature or less: that is not a reading.
+    fn probe_zone(&mut self, key: String) {
+        let session = self.wmi.get_or_insert_with(|| wmi::Session::new("root\\cimv2"));
+        let wql = "SELECT HighPrecisionTemperature FROM Win32_PerfFormattedData_Counters_ThermalZoneInformation";
+        session.query(wql, "HighPrecisionTemperature", |r| {
+            let best = r.ok().and_then(|rows| rows.into_iter().map(kelvin_tenths_to_c).filter(|c| plausible_zone(*c)).reduce(f32::max));
+            events::post_data(Kind::Temperature, TempReading(key, best.map(|c| (ZONE_NAME.to_string(), "thermostat", c))));
+        });
+    }
+
+    fn on_temp(&mut self, key: &str, t: Option<(String, &'static str, f32)>) {
         self.temp_inflight = false;
+        // The source was changed while this was being read.
+        if key != self.opts.temp_source {
+            return;
+        }
         match t {
-            Some(c) => {
+            Some((name, hardware, c)) => {
                 self.temp_fails = 0;
                 self.temp_state = TempState::Ok;
                 let mut s = self.sh.borrow_mut();
+                // One source's history says nothing about another's.
+                if s.temp_name != name {
+                    s.temp = Ring::default();
+                    s.temp_name = name;
+                }
+                s.temp_hardware = hardware;
                 s.temp_c = Some(c);
                 s.temp.push(c);
             }
@@ -536,6 +667,22 @@ impl Monitor {
                 }
             }
         }
+    }
+
+    /// The widget's symbol, or the user's picture on the temperature widget, `size` across.
+    fn draw_icon(&self, cv: &mut Canvas, cx: f32, cy: f32, size: f32, ink: C, env: &Env) {
+        if self.kind != Kind::Temperature {
+            cv.icon(icon_name(self.kind), cx, cy, size, ink, false);
+            return;
+        }
+        if let Some(name) = start_icon::picture_name(self.kind, &self.opts.temp_image) {
+            let slot = Rect::new(cx - size / 2.0 - 2.0, cy - size / 2.0 - 4.0, size + 4.0, size + 8.0);
+            if start_icon::draw_picture(cv, slot, self.kind, name, true, env) {
+                return;
+            }
+        }
+        let symbol = temp_symbol(&self.opts.temp_icon, self.sh.borrow().temp_hardware);
+        cv.icon(symbol, cx, cy, size, ink, false);
     }
 
     fn read_volumes(&mut self) {
@@ -570,7 +717,7 @@ impl Monitor {
         if matches!(self.kind, Kind::Cpu | Kind::Ram) {
             start_procs(self.kind, &self.sh);
         }
-        panel::open(self.kind, Box::new(MonPanel { kind: self.kind, sh: self.sh.clone(), hover: None }));
+        panel::open(self.kind, Box::new(MonPanel { kind: self.kind, sh: self.sh.clone(), hover: None, vertical: self.has_layout() && self.opts.vertical }));
     }
 }
 
@@ -631,6 +778,10 @@ impl Widget for Monitor {
         if self.opts.style == Style::Icon {
             return icon_cell(env);
         }
+        if self.stacked(env) {
+            let text = env.measure(self.template(), crate::render::text::Font::Text, SMALL_TEXT, 600);
+            return (PAD * 2.0 + text.ceil()).min(max);
+        }
         let val_w = PAD * 2.0 + env.icon + 4.0 + env.measure(self.template(), crate::render::text::Font::Text, TEXT_SIZE, 600);
         match self.effective_view() {
             MonitorView::Sparkline | MonitorView::Bar => PAD * 2.0 + env.icon + 4.0 + SPARK_W,
@@ -641,12 +792,11 @@ impl Widget for Monitor {
             MonitorView::TwoLine if env.bar >= 40.0 => {
                 PAD * 2.0 + env.measure(self.template(), crate::render::text::Font::Text, TEXT_SIZE, 600).max(28.0)
             }
-            MonitorView::GraphValue if max >= 72.0 => val_w.max(84.0),
             MonitorView::PerCore if max >= 48.0 => {
                 let n = self.sh.borrow().core_pcts.len().clamp(4, 16);
                 (PAD * 2.0 + env.icon + 4.0 + n as f32 * 4.0).min(max)
             }
-            MonitorView::Value | MonitorView::TwoLine | MonitorView::GraphValue | MonitorView::PerCore => val_w,
+            MonitorView::Value | MonitorView::TwoLine | MonitorView::PerCore => val_w,
         }
     }
 
@@ -655,8 +805,12 @@ impl Widget for Monitor {
         let level = self.level();
         let color = threshold_color(t, self.kind, level, self.opts.warn_threshold);
         if self.opts.style == Style::Icon {
-            cv.icon(icon_name(self.kind), r.cx(), r.cy(), env.icon, color, false);
+            let ink = if color == t.text { t.icon() } else { color };
+            self.draw_icon(cv, r.cx(), r.cy(), env.icon, ink, env);
             return;
+        }
+        if self.stacked(env) {
+            return self.draw_stacked(cv, r, color, env);
         }
         let view = self.effective_view();
         if view == MonitorView::TwoLine && env.bar >= 40.0 {
@@ -691,7 +845,7 @@ impl Widget for Monitor {
             return;
         }
         let ix = r.x + PAD + env.icon / 2.0;
-        cv.icon(icon_name(self.kind), ix, r.cy(), env.icon, t.text2, false);
+        self.draw_icon(cv, ix, r.cy(), env.icon, t.icon2(), env);
         let x = r.x + PAD + env.icon + 4.0;
         match view {
             MonitorView::Value | MonitorView::TwoLine | MonitorView::Ring => {
@@ -719,15 +873,6 @@ impl Widget for Monitor {
             MonitorView::PerCore => {
                 cv.text(&self.text, Rect::new(x, r.y, r.right() - x - PAD, r.h), TEXT_SIZE, 600, color, Align::Leading);
             }
-            MonitorView::GraphValue => {
-                if r.w >= 72.0 {
-                    let g_rect = Rect::new(r.x + PAD, r.cy() - 9.0, (r.w - PAD * 2.0).max(16.0), 18.0);
-                    cv.push_opacity(0.45);
-                    self.draw_spark(cv, g_rect, t);
-                    cv.pop_opacity();
-                }
-                cv.text(&self.text, Rect::new(x, r.y, r.right() - x - PAD, r.h), TEXT_SIZE, 600, color, Align::Leading);
-            }
             MonitorView::Sparkline => {
                 self.draw_spark(cv, Rect::new(x, r.cy() - 8.0, SPARK_W, 16.0), t);
             }
@@ -749,23 +894,18 @@ impl Widget for Monitor {
         Some(match self.kind {
             Kind::Cpu => format!("CPU {:.0}%", s.cpu.last().unwrap_or(0.0)),
             Kind::Ram => format!("Memory {}%: {} of {}", s.mem.load, fmt_bytes(s.mem.used()), fmt_bytes(s.mem.total)),
-            Kind::Network => {
-                if self.opts.net_mbps {
-                    format!("Download {}, upload {}", fmt_mbps(s.down_bps), fmt_mbps(s.up_bps))
-                } else {
-                    format!("Download {}/s, upload {}/s", fmt_rate(s.down_bps), fmt_rate(s.up_bps))
-                }
-            }
+            Kind::Network => format!("Download {}, upload {}", speed_text(s.down_bps, self.opts.net_mbps), speed_text(s.up_bps, self.opts.net_mbps)),
             Kind::Storage => match self.shown_volume(&s.volumes) {
                 Some(v) => format!("{}: {}% used, {} free of {}", v.letter, v.used_pct(), fmt_bytes(v.free), fmt_bytes(v.total)),
                 None => "Storage".to_string(),
             },
             _ => {
                 let c = s.temp_c.unwrap_or(0.0);
+                let name = &s.temp_name;
                 if self.opts.fahrenheit {
-                    format!("Temperature {:.1} °F", c_to_f(c))
+                    format!("{name}: {:.1} °F", c_to_f(c))
                 } else {
-                    format!("Temperature {c:.1} °C")
+                    format!("{name}: {c:.1} °C")
                 }
             }
         })
@@ -788,6 +928,13 @@ impl Widget for Monitor {
             Note::Display | Note::Setting => {
                 let before = self.opts.clone();
                 self.reload_opts(env);
+                if self.kind == Kind::Temperature && before.temp_source != self.opts.temp_source {
+                    self.temp_fails = 0;
+                    if self.temp_state == TempState::Unsupported {
+                        self.temp_state = TempState::Probing;
+                    }
+                    self.sample();
+                }
                 if self.kind == Kind::Storage {
                     self.read_volumes();
                 } else if self.kind == Kind::Cpu && self.effective_view() == MonitorView::PerCore && self.core_prev.is_empty() {
@@ -799,6 +946,13 @@ impl Widget for Monitor {
         }
     }
 
+    fn frame_ms(&self, _env: &Env) -> Option<u32> {
+        if self.kind != Kind::Temperature || self.temp_state != TempState::Ok {
+            return None;
+        }
+        next_frame_ms(&self.opts)
+    }
+
     fn tick_ms(&self, _env: &Env) -> Option<u32> {
         if self.kind == Kind::Temperature && self.temp_state == TempState::Unsupported {
             return None;
@@ -808,12 +962,14 @@ impl Widget for Monitor {
 
     fn menu(&self, _env: &Env) -> Vec<MenuItem> {
         let view = self.opts.view_index();
-        vec![
-            MenuItem::new(0, "Show value", view == 0),
-            MenuItem::new(1, "Show sparkline", view == 1),
-            MenuItem::new(3, "Show bar", view == 2),
-            MenuItem::new(2, "Icon only", view == 3),
-        ]
+        let drive = self.kind == Kind::Storage;
+        let mut items = vec![MenuItem::new(0, "Show value", view == 0)];
+        if !drive {
+            items.push(MenuItem::new(1, "Show sparkline", view == 1));
+        }
+        items.push(MenuItem::new(3, "Show bar", view == 2 || (drive && view == 1)));
+        items.push(MenuItem::new(2, "Icon only", view == 3));
+        items
     }
 
     fn menu_pick(&mut self, id: u32, _env: &Env) -> bool {
@@ -837,9 +993,16 @@ impl Monitor {
             self.sh.borrow_mut().volumes = v.0.clone();
             return self.refresh_text(false);
         }
-        if let Some(t) = data.downcast_ref::<TempReading>() {
+        if data.downcast_ref::<start_icon::Decoded>().is_some() {
+            return true;
+        }
+        if let Some(ZoneWanted(key)) = data.downcast_ref::<ZoneWanted>() {
+            self.probe_zone(key.clone());
+            return false;
+        }
+        if let Some(TempReading(key, t)) = data.downcast_ref::<TempReading>() {
             let was = (self.temp_state, self.text.clone());
-            self.on_temp(t.0);
+            self.on_temp(key, t.clone());
             return self.refresh_text(true) || was.0 != self.temp_state;
         }
         if let Some(p) = data.downcast_ref::<TopProcs>() {
@@ -864,7 +1027,6 @@ impl Monitor {
             Kind::Ram => &s.ram,
             Kind::Network if self.opts.dir == Dir::Up => &s.up,
             Kind::Network => &s.down,
-            Kind::Storage => return self.draw_storage_bar(cv, r, t, &s),
             _ => &s.temp,
         };
         let mut buf = [0.0; N];
@@ -895,15 +1057,6 @@ impl Monitor {
         }
     }
 
-    /// Storage has no history: its "sparkline" is a used-space bar.
-    fn draw_storage_bar(&self, cv: &Canvas, r: Rect, t: &Tokens, s: &Shared) {
-        let frac = self.shown_volume(&s.volumes).map(|v| v.used_pct() as f32 / 100.0).unwrap_or(0.0);
-        let bar = Rect::new(r.x, r.cy() - 3.0, r.w, 6.0);
-        cv.fill_rrect(bar, 3.0, t.surface3);
-        if frac > 0.0 {
-            cv.fill_rrect(Rect { w: bar.w * frac, ..bar }, 3.0, bar_color(t, Kind::Storage, frac * 100.0));
-        }
-    }
 }
 
 // ---- panel -----------------------------------------------------------------------------
@@ -912,6 +1065,8 @@ struct MonPanel {
     kind: Kind,
     sh: Sh,
     hover: Option<usize>,
+    /// Storage: the drives stand side by side. Temperature: an upright gauge.
+    vertical: bool,
 }
 
 const HOVER_BTN: usize = 100;
@@ -928,8 +1083,10 @@ impl MonPanel {
             Kind::Cpu => 270.0,
             Kind::Ram => 236.0,
             Kind::Network => 172.0,
+            Kind::Storage if self.vertical => 32.0 + DRIVE_H,
             Kind::Storage => 32.0 + self.sh.borrow().volumes.len().clamp(1, 8) as f32 * VOL_ROW,
-            _ => 116.0,
+            _ if self.vertical => 32.0 + DRIVE_H + 62.0,
+            _ => 134.0,
         };
         ui::PAD * 2.0 + body
     }
@@ -946,7 +1103,38 @@ impl MonPanel {
 
     fn volume_rect(&self, r: Rect, i: usize) -> Rect {
         let (x, y, w) = origin(r);
-        Rect::new(x, y + 32.0 + i as f32 * VOL_ROW, w, VOL_ROW - 4.0)
+        if !self.vertical {
+            return Rect::new(x, y + 32.0 + i as f32 * VOL_ROW, w, VOL_ROW - 4.0);
+        }
+        // Columns, centered in the pop-out.
+        let n = self.sh.borrow().volumes.len().min(8) as f32;
+        Rect::new(x + (w - n * DRIVE_COL) / 2.0 + i as f32 * DRIVE_COL, y + 32.0, DRIVE_COL - 4.0, DRIVE_H)
+    }
+
+    fn width(&self) -> f32 {
+        if !self.vertical {
+            return PANEL_W;
+        }
+        if self.kind == Kind::Temperature {
+            return DRIVES_MIN_W;
+        }
+        let n = self.sh.borrow().volumes.len().clamp(1, 8) as f32;
+        (ui::PAD * 2.0 + n * DRIVE_COL).max(DRIVES_MIN_W)
+    }
+
+    fn draw_drive_column(&self, cv: &Canvas, rr: Rect, v: &Volume, env: &Env) {
+        let used = v.used_pct() as f32;
+        let line = |y: f32| Rect::new(rr.x, y, rr.w, 16.0);
+        cv.text(&format!("{}:", v.letter), line(rr.y + 6.0), ui::BODY, 600, env.t.text, Align::Center);
+        let bar = Rect::new(rr.cx() - 5.0, rr.y + 28.0, 10.0, 70.0);
+        cv.fill_rrect(bar, 5.0, env.t.surface3);
+        if used > 0.0 {
+            let h = (bar.h * used / 100.0).clamp(bar.w, bar.h);
+            cv.fill_rrect(Rect::new(bar.x, bar.bottom() - h, bar.w, h), 5.0, bar_color(env.t, Kind::Storage, used));
+        }
+        cv.text(&format!("{}%", v.used_pct()), line(rr.y + 104.0), ui::BODY, 600, env.t.text, Align::Center);
+        cv.text(&fmt_bytes(v.free), line(rr.y + 120.0), ui::SMALL, 400, env.t.text3, Align::Center);
+        cv.text("free", line(rr.y + 133.0), ui::SMALL, 400, env.t.text3, Align::Center);
     }
 
     fn hit(&self, at: Pt, r: Rect) -> Option<usize> {
@@ -1020,11 +1208,12 @@ impl MonPanel {
             (s.down.clone(), s.up.clone(), s.down_bps, s.up_bps)
         };
         self.head(cv, r, "Network", "", env.t.text, env);
+        let mbps = env.cfg.opt::<Opts>(self.kind.id()).net_mbps;
         for (i, (label, icon, ring, bps)) in [("Download", "arrow_downward", &down, d), ("Upload", "arrow_upward", &up, u)].into_iter().enumerate() {
             let top = y + 32.0 + i as f32 * 74.0;
             cv.icon(icon, x + 8.0, top + 10.0, 15.0, env.t.text2, false);
             cv.text(label, Rect::new(x + 22.0, top, w * 0.5, 20.0), ui::BODY, 400, env.t.text, Align::Leading);
-            cv.text(&format!("{}/s", fmt_rate(bps)), Rect::new(x + w * 0.4, top, w * 0.6, 20.0), ui::BODY, 600, env.t.text, Align::Trailing);
+            cv.text(&speed_text(bps, mbps), Rect::new(x + w * 0.4, top, w * 0.6, 20.0), ui::BODY, 600, env.t.text, Align::Trailing);
             self.graph(cv, Rect::new(x, top + 22.0, w, 44.0), ring, ring.max().max(1024.0), env.t.accent, env);
         }
     }
@@ -1038,6 +1227,10 @@ impl MonPanel {
         for (i, v) in s.volumes.iter().take(8).enumerate() {
             let rr = self.volume_rect(r, i);
             ui::hover_fill(cv, rr, self.hover == Some(i), env);
+            if self.vertical {
+                self.draw_drive_column(cv, rr, v, env);
+                continue;
+            }
             let inner = rr.inset(10.0, 6.0);
             cv.text(&format!("{}:", v.letter), Rect { h: 18.0, w: 40.0, ..inner }, ui::BODY, 600, env.t.text, Align::Leading);
             let detail = format!("{} free of {}", fmt_bytes(v.free), fmt_bytes(v.total));
@@ -1046,21 +1239,47 @@ impl MonPanel {
         }
     }
 
+    /// The vertical pop-out: an upright gauge to 100 °C with a mark at the peak.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_temp_gauge(&self, cv: &Canvas, r: Rect, c: f32, peak: f32, now: &str, peak_text: &str, env: &Env) {
+        let (x, y, w) = origin(r);
+        let t = env.t;
+        cv.text("Temperature", Rect::new(x, y, w, 24.0), ui::TITLE, 600, t.text, Align::Center);
+        let tube = Rect::new(r.cx() - 7.0, y + 34.0, 14.0, DRIVE_H - 4.0);
+        cv.fill_rrect(tube, 7.0, t.surface3);
+        let h = (tube.h * (c / 100.0).clamp(0.0, 1.0)).max(tube.w);
+        cv.fill_rrect(Rect::new(tube.x, tube.bottom() - h, tube.w, h), 7.0, bar_color(t, Kind::Temperature, c));
+        let mark = tube.bottom() - tube.h * (peak / 100.0).clamp(0.0, 1.0);
+        cv.fill_rect(Rect::new(tube.x - 5.0, mark, tube.w + 10.0, 1.5), t.text3);
+        let below = tube.bottom() + 8.0;
+        cv.text(now, Rect::new(x, below, w, 26.0), 20.0, 600, load_color(t, Kind::Temperature, c), Align::Center);
+        cv.text(peak_text, Rect::new(x, below + 28.0, w, 18.0), ui::SMALL, 500, t.text3, Align::Center);
+        let name = self.sh.borrow().temp_name.clone();
+        cv.text(&name, Rect::new(x, below + 46.0, w, 18.0), ui::SMALL, 500, t.text3, Align::Center);
+    }
+
     fn draw_temp(&self, cv: &Canvas, r: Rect, env: &Env) {
         let (x, y, w) = origin(r);
         let (c, ring) = {
             let s = self.sh.borrow();
             (s.temp_c.unwrap_or(0.0), s.temp.clone())
         };
-        self.head(cv, r, "Temperature", &format!("{c:.1}°C"), load_color(env.t, Kind::Temperature, c), env);
+        let (now, peak) = temp_texts(c, ring.max(), env.cfg.opt::<Opts>(self.kind.id()).fahrenheit);
+        if self.vertical {
+            return self.draw_temp_gauge(cv, r, c, ring.max(), &now, &peak, env);
+        }
+        // Colours and the graph stay in Celsius: the unit only changes what is written.
+        self.head(cv, r, "Temperature", &now, load_color(env.t, Kind::Temperature, c), env);
         self.graph(cv, Rect::new(x, y + 32.0, w, 60.0), &ring, 100.0, env.t.accent, env);
-        ui::caption(cv, Rect::new(x, y + 98.0, w, 18.0), &format!("Peak {:.0}°C since started", ring.max()), env);
+        ui::caption(cv, Rect::new(x, y + 98.0, w, 18.0), &peak, env);
+        let name = self.sh.borrow().temp_name.clone();
+        ui::caption(cv, Rect::new(x, y + 116.0, w, 18.0), &name, env);
     }
 }
 
 impl Panel for MonPanel {
     fn size(&self, _env: &Env) -> (f32, f32) {
-        (PANEL_W, self.height())
+        (self.width(), self.height())
     }
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
@@ -1138,6 +1357,7 @@ mod tests {
         assert!((kelvin_tenths_to_c(2731) + 0.05).abs() < 0.01);
         assert!(!plausible_temp(kelvin_tenths_to_c(0)));
         assert!(plausible_temp(54.0));
+        assert!(plausible_zone(54.0) && !plausible_zone(16.9));
     }
 
     #[test]
@@ -1199,6 +1419,9 @@ mod tests {
     #[test]
     fn opts_serde_round_trip() {
         let o = Opts {
+            temp_source: "drive:SSD".into(),
+            temp_icon: "bolt".into(),
+            temp_image: String::new(),
             style: Style::Value,
             view: MonitorView::Bar,
             poll_secs: 5,
@@ -1206,6 +1429,7 @@ mod tests {
             fahrenheit: true,
             net_mbps: true,
             drive: "D".into(),
+            vertical: true,
             dir: Dir::Both,
         };
         let json = serde_json::to_string(&o).unwrap();
@@ -1224,30 +1448,41 @@ mod tests {
     }
 
     #[test]
-    fn graph_value_falls_back_when_crowded() {
-        let mut cfg = crate::config::Config::default();
-        let mut o = Opts::default();
-        o.set_view_index(6);
-        cfg.set_opt(Kind::Cpu.id(), &o);
-        let env = Env {
-            t: &crate::theme::DARK,
-            cfg: &cfg,
-            now: chrono::Local::now(),
-            hwnd: windows::Win32::Foundation::HWND(std::ptr::null_mut()),
-            scale: 1.0,
-            bar: 52.0,
-            icon: 24.0,
-            edge: crate::config::Edge::Bottom,
-            monitor: windows::Win32::Foundation::RECT::default(),
-            window: windows::Win32::Foundation::RECT::default(),
-            primary: true,
-            multi: false,
-            dock: None,
-        };
-        let mut m = Monitor::new(Kind::Cpu);
-        m.reload_opts(&env);
-        assert!(m.width(&env, 200.0) >= 84.0);
-        assert!(m.width(&env, 68.0) < 84.0);
+    fn popup_speed_follows_the_unit() {
+        assert_eq!(speed_text(125_000, false), "122 K/s");
+        assert_eq!(speed_text(125_000, true), "1.0 Mbps");
+        assert_eq!(speed_text(0, true), "0 Mbps");
+    }
+
+    #[test]
+    fn popup_temperature_follows_the_unit() {
+        assert_eq!(temp_texts(50.0, 100.0, false), ("50.0°C".into(), "Peak 100°C since started".into()));
+        assert_eq!(temp_texts(50.0, 100.0, true), ("122.0°F".into(), "Peak 212°F since started".into()));
+    }
+
+    #[test]
+    fn the_removed_graph_view_reads_as_the_value() {
+        let o: Opts = serde_json::from_str(r#"{"view":"graph_value","poll_secs":5}"#).unwrap();
+        assert_eq!((o.view_index(), o.poll_secs), (0, 5));
+    }
+
+    #[test]
+    fn a_drive_has_no_sparkline() {
+        let mut m = Monitor::new(Kind::Storage);
+        m.opts.set_view_index(1);
+        assert_eq!(m.effective_view(), MonitorView::Bar);
+    }
+
+    #[test]
+    fn vertical_drives_stand_side_by_side_inside_the_popout() {
+        let sh = Sh::default();
+        sh.borrow_mut().volumes = ['C', 'D', 'E'].map(|letter| Volume { letter, total: 100, free: 26 }).into();
+        let p = MonPanel { kind: Kind::Storage, sh, hover: None, vertical: true };
+        let r = Rect::new(0.0, 0.0, p.width(), p.height());
+        let cols: Vec<Rect> = (0..3).map(|i| p.volume_rect(r, i)).collect();
+        assert!(cols.windows(2).all(|c| c[0].right() <= c[1].x && c[0].y == c[1].y));
+        assert!(cols.iter().all(|c| c.x >= r.x && c.right() <= r.right() && c.bottom() <= r.bottom()));
+        assert_eq!(p.hit(Pt { x: cols[2].cx(), y: cols[2].cy() }, r), Some(2));
     }
 
     #[test]
@@ -1260,5 +1495,90 @@ mod tests {
                 assert!(avg.is_finite() && avg >= 0.0, "n={n}, i={i}, avg={avg}");
             }
         }
+    }
+
+    /// `SUIDOCK_FRAMES=<dir> cargo test temperature_icon_snapshots -- --ignored`
+    #[test]
+    #[ignore]
+    fn temperature_icon_snapshots() {
+        let Some(dir) = std::env::var_os("SUIDOCK_FRAMES") else { return };
+        let gpu = crate::render::Gpu::new(false).unwrap();
+        let cfg = crate::config::Config::default();
+        let env = crate::widgets::focus::test_env(&crate::theme::DARK, &cfg);
+        let target = crate::dock::pulse::render_check::Target::new(&gpu, 1200, 128, 2.0);
+        target.paint(&gpu, None, &|_| {
+            let mut cv = Canvas::new(&gpu, 2.0);
+            cv.fill_rect(Rect::new(0.0, 0.0, 600.0, 64.0), env.t.surface_solid);
+            let mut x = 10.0;
+            for (hardware, chosen) in [("developer_board", ""), ("hard_drive", ""), ("thermostat", ""), ("hard_drive", "local_fire_department"), ("", "mode_fan"), ("", "device_thermostat")] {
+                let mut m = Monitor::new(Kind::Temperature);
+                m.opts.temp_icon = chosen.into();
+                m.temp_state = TempState::Ok;
+                {
+                    let mut s = m.sh.borrow_mut();
+                    s.temp_c = Some(52.0);
+                    s.temp_hardware = hardware;
+                }
+                m.text = m.display();
+                let r = Rect::new(x, 8.0, m.width(&env, 300.0), env.bar - 8.0);
+                cv.stroke_rrect(r, 8.0, env.t.line, 1.0);
+                m.draw(&mut cv, r, &env);
+                x = r.right() + 12.0;
+            }
+        });
+        std::fs::write(std::path::Path::new(&dir).join("temp_1200x128.bgra"), target.pixels(&gpu)).unwrap();
+        std::mem::forget(gpu);
+    }
+
+    /// `SUIDOCK_FRAMES=<dir> cargo test vertical_temperature_snapshots -- --ignored`
+    #[test]
+    #[ignore]
+    fn vertical_temperature_snapshots() {
+        let Some(dir) = std::env::var_os("SUIDOCK_FRAMES") else { return };
+        let gpu = crate::render::Gpu::new(false).unwrap();
+        let cfg = crate::config::Config::default();
+        let env = crate::widgets::focus::test_env(&crate::theme::DARK, &cfg);
+        let sample = |view: usize| {
+            let mut m = Monitor::new(Kind::Temperature);
+            m.opts.vertical = true;
+            m.opts.set_view_index(view);
+            m.temp_state = TempState::Ok;
+            {
+                let mut s = m.sh.borrow_mut();
+                for c in [44.0, 51.0, 47.0, 63.0, 52.0] {
+                    s.temp.push(c);
+                }
+                s.temp_c = Some(52.0);
+                s.temp_hardware = "developer_board";
+                s.temp_name = "NVIDIA GeForce RTX 4070".into();
+            }
+            m.text = m.display();
+            m
+        };
+        let target = crate::dock::pulse::render_check::Target::new(&gpu, 800, 128, 2.0);
+        target.paint(&gpu, None, &|_| {
+            let mut cv = Canvas::new(&gpu, 2.0);
+            cv.fill_rect(Rect::new(0.0, 0.0, 400.0, 64.0), env.t.surface_solid);
+            let mut x = 10.0;
+            // Value, sparkline, bar, ring, two-line.
+            for view in [0, 1, 2, 4, 5] {
+                let m = sample(view);
+                let r = Rect::new(x, 8.0, m.width(&env, 300.0), env.bar - 8.0);
+                cv.stroke_rrect(r, 8.0, env.t.line, 1.0);
+                m.draw(&mut cv, r, &env);
+                x = r.right() + 12.0;
+            }
+        });
+        std::fs::write(std::path::Path::new(&dir).join("vtemp_800x128.bgra"), target.pixels(&gpu)).unwrap();
+        let p = MonPanel { kind: Kind::Temperature, sh: sample(0).sh.clone(), hover: None, vertical: true };
+        crate::widgets::focus::shoot(&gpu, "vtemp-panel", &p, &env);
+        std::mem::forget(gpu);
+    }
+
+    #[test]
+    fn the_temperature_icon_follows_the_hardware_unless_chosen() {
+        assert_eq!(temp_symbol("", "hard_drive"), "hard_drive");
+        assert_eq!(temp_symbol("bolt", "hard_drive"), "bolt");
+        assert_eq!((temp_symbol("nope", ""), temp_symbol("", "developer_board")), ("thermostat", "developer_board"));
     }
 }

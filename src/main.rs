@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod alerts;
 mod anim;
 mod app;
 mod bar;
@@ -11,6 +12,7 @@ mod limits;
 mod media;
 mod pulse_config;
 mod render;
+mod schedule;
 mod sensors;
 mod settings_io;
 mod shell;
@@ -64,6 +66,15 @@ pub fn log(msg: &str) {
     }
 }
 
+/// Starts a new log once the old one is big; one older file is kept.
+fn roll_log() {
+    const MAX_LOG: u64 = 1024 * 1024;
+    let log = config::data_dir().join("suidock.log");
+    if std::fs::metadata(&log).is_ok_and(|m| m.len() > MAX_LOG) {
+        let _ = std::fs::rename(&log, log.with_file_name("suidock.old.log"));
+    }
+}
+
 fn main() {
     // First, so `--restore` and the watchdog also see monitors in physical pixels.
     unsafe {
@@ -98,6 +109,7 @@ fn main() {
     if !sys::single_instance() {
         return;
     }
+    roll_log();
     // Boost priority during cold-start so GPU/window init wins CPU contention at logon.
     unsafe {
         let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
@@ -118,6 +130,8 @@ fn main() {
 fn run() -> windows::core::Result<()> {
     let cfg = config::load();
     app::start(cfg)?;
+    schedule::poke();
+    app::run_deferred();
     unsafe {
         let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
     }

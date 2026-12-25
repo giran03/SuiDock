@@ -8,7 +8,7 @@
 //! of the menu and its margin; moving it alone changes nothing in the Start view.
 
 use std::cell::Cell;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::{w, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
@@ -18,12 +18,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, SetWindowPos,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WM_APP,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_LWIN;
 
 use crate::config::Edge;
+use crate::widgets::system::send_keys;
 
 /// Posted to the primary dock when Start comes to the front; wParam is its window.
 pub const WM_APP_START_MENU: u32 = WM_APP + 25;
 
+/// The longest a press waits for Start to close.
+const DISMISS_WAIT: Duration = Duration::from_millis(300);
 /// The process that draws the Start menu.
 const MENU_HOST: &str = "startmenuexperiencehost.exe";
 /// The processes of the search window in front: Windows 11, then Windows 10.
@@ -34,6 +38,34 @@ thread_local! {
     static CLICKED: Cell<Option<(isize, Instant)>> = const { Cell::new(None) };
     /// The menu window and where Windows had put it before it was first moved.
     static MOVED: Cell<Option<(isize, i32, i32)>> = const { Cell::new(None) };
+    /// Whether the mouse press being handled closed Start.
+    static DISMISSED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Closes Start or Search if it is in front, and waits for it to leave so that what the
+/// press does next is not undone by Windows handing the focus back.
+pub fn dismiss() {
+    let open = || is_start_window(unsafe { GetForegroundWindow() });
+    clear_dismissed();
+    if !open() {
+        return;
+    }
+    DISMISSED.with(|d| d.set(true));
+    send_keys(&[VK_LWIN]);
+    let started = Instant::now();
+    while open() && started.elapsed() < DISMISS_WAIT {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// True while handling a press that closed Start.
+pub fn dismissed() -> bool {
+    DISMISSED.with(Cell::get)
+}
+
+/// The press is over.
+pub fn clear_dismissed() {
+    DISMISSED.with(|d| d.set(false));
 }
 
 /// A dock's Start button was pressed: the menu about to open belongs there.

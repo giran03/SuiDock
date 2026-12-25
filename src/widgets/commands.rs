@@ -108,7 +108,7 @@ impl Widget for Commands {
 
     fn draw(&self, cv: &mut Canvas, r: Rect, env: &Env) {
         let cell = icon_cell(env);
-        cv.icon("terminal", r.x + cell * 0.5, r.cy(), env.icon, env.t.text, false);
+        cv.icon("terminal", r.x + cell * 0.5, r.cy(), env.icon, env.t.icon(), false);
         let pinned: Vec<Command> = configured(env.cfg).into_iter().filter(|c| c.pinned).collect();
         for (i, c) in pinned.iter().enumerate() {
             let x = r.x + (i + 1) as f32 * cell;
@@ -116,7 +116,7 @@ impl Widget for Commands {
                 break;
             }
             let ic = if c.icon.is_empty() { "play_circle" } else { c.icon.as_str() };
-            cv.icon(ic, x + cell * 0.5, r.cy(), env.icon, env.t.accent, false);
+            cv.icon(ic, x + cell * 0.5, r.cy(), env.icon, env.t.icon_or(env.t.accent), false);
         }
     }
 
@@ -169,6 +169,7 @@ enum Hit {
     Field(usize),
     Admin,
     Add,
+    Undo,
 }
 
 struct CmdPanel {
@@ -178,20 +179,41 @@ struct CmdPanel {
     admin: bool,
     scroll: ui::Scroll,
     hover: Option<Hit>,
+    /// Why the last Add did nothing.
+    refused: Option<&'static str>,
+    /// The command deleted last and its place, until the panel closes.
+    removed: Option<(usize, Command)>,
 }
 
-const LABELS: [&str; 3] = ["Name", "Program (e.g. wt.exe)", "Arguments"];
+const PROGRAM: usize = 0;
+const ARGS: usize = 1;
+const NAME: usize = 2;
+const LABELS: [&str; 3] = ["Program (e.g. wt.exe)", "Arguments (optional)", "Name (optional)"];
 
 impl CmdPanel {
     fn new(list: Vec<Command>) -> Self {
         CmdPanel {
             list,
             fields: [ui::TextField::new(false), ui::TextField::new(false), ui::TextField::new(false)],
-            focus: None,
+            focus: Some(PROGRAM),
             admin: false,
             scroll: ui::Scroll::default(),
             hover: None,
+            refused: None,
+            removed: None,
         }
+    }
+
+    fn undo_rect(r: Rect) -> Rect {
+        Rect::new(r.right() - ui::PAD - 26.0, r.y + ui::PAD - 2.0, 26.0, 26.0)
+    }
+
+    fn undo(&mut self) -> Reply {
+        let Some((i, c)) = self.removed.take() else { return Reply::None };
+        self.list.insert(i.min(self.list.len()), c);
+        self.hover = None;
+        self.persist();
+        Reply::Redraw
     }
 
     fn view_h(&self) -> f32 {
@@ -219,6 +241,9 @@ impl CmdPanel {
     }
 
     fn hit(&self, r: Rect, at: Pt) -> Option<Hit> {
+        if self.removed.is_some() && Self::undo_rect(r).contains(at) {
+            return Some(Hit::Undo);
+        }
         let lr = self.list_rect(r);
         if lr.contains(at) {
             let i = ((at.y - lr.y + self.scroll.offset) / ui::ROW).floor();
@@ -254,18 +279,25 @@ impl CmdPanel {
         app::update_config(move |c| c.set_opt(Kind::Commands.id(), &Opts { list }));
     }
 
-    fn add(&mut self) -> bool {
+    /// Adds what the form says, or notes what is missing.
+    fn add(&mut self) {
         if self.list.len() >= MAX_COMMANDS {
-            return false;
+            self.refused = Some("The list is full (30). Delete one first");
+            return;
         }
-        let Some(c) = from_form(&self.fields[0].text, &self.fields[1].text, &self.fields[2].text, self.admin) else { return false };
+        let Some(c) = from_form(&self.fields[NAME].text, &self.fields[PROGRAM].text, &self.fields[ARGS].text, self.admin) else {
+            self.refused = Some("Enter a program to run");
+            self.focus = Some(PROGRAM);
+            return;
+        };
+        self.refused = None;
         self.list.push(c);
         for f in &mut self.fields {
             f.set("");
         }
         self.admin = false;
+        self.focus = Some(PROGRAM);
         self.persist();
-        true
     }
 }
 
@@ -308,13 +340,30 @@ impl Panel for CmdPanel {
         cv.unclip();
         let (f, admin, add, div) = self.form(r);
         ui::divider(cv, r.x + ui::PAD, div, r.w - 2.0 * ui::PAD, env);
-        ui::caption(cv, Rect::new(r.x + ui::PAD, div + 4.0, r.w, 16.0), "Add a command", env);
+        let heading = Rect::new(r.x + ui::PAD, div + 4.0, r.w - 2.0 * ui::PAD, 16.0);
+        match self.refused {
+            Some(why) => cv.text(why, heading, ui::SMALL, 500, env.t.danger, Align::Leading),
+            None => ui::caption(cv, heading, "Add a command", env),
+        }
+        if self.removed.is_some() {
+            ui::icon_button(cv, Self::undo_rect(r), "undo", false, self.hover == Some(Hit::Undo), env);
+        }
         for (i, rect) in f.iter().enumerate() {
             self.fields[i].draw(cv, *rect, LABELS[i], self.focus == Some(i), env);
         }
         cv.text("Run as administrator", Rect::new(admin.x + 2.0, admin.y, admin.w - 44.0, admin.h), ui::BODY, 400, env.t.text, Align::Leading);
         ui::toggle(cv, admin, self.admin, env);
         ui::button(cv, add, "Add", Some("add"), true, self.hover == Some(Hit::Add), env);
+        // Last, so it lies over the list.
+        let tip = match self.hover {
+            Some(Hit::Pin(i)) => self.list.get(i).map(|c| (pin_rect(self.row_rect(lr, i)), if c.pinned { "Unpin" } else { "Pin to dock" })),
+            Some(Hit::Delete(i)) => Some((del_rect(self.row_rect(lr, i)), "Delete")),
+            Some(Hit::Undo) => Some((Self::undo_rect(r), "Undo (Ctrl+Z)")),
+            _ => None,
+        };
+        if let Some((button, label)) = tip {
+            ui::tip(cv, button, label, r, env);
+        }
     }
 
     fn hover(&mut self, at: Option<Pt>, r: Rect, _env: &Env) -> Reply {
@@ -364,7 +413,7 @@ impl Panel for CmdPanel {
                 Reply::Redraw
             }
             Some(Hit::Delete(i)) => {
-                self.list.remove(i);
+                self.removed = Some((i, self.list.remove(i)));
                 self.hover = None;
                 self.scroll.clamp(self.list.len() as f32 * ui::ROW, self.view_h());
                 self.persist();
@@ -378,7 +427,11 @@ impl Panel for CmdPanel {
                 self.admin = !self.admin;
                 Reply::Redraw
             }
-            Some(Hit::Add) => Reply::redraw(self.add()),
+            Some(Hit::Add) => {
+                self.add();
+                Reply::Redraw
+            }
+            Some(Hit::Undo) => self.undo(),
             None => {
                 self.focus = None;
                 Reply::Redraw
@@ -409,16 +462,23 @@ impl Panel for CmdPanel {
             self.focus = Some(next);
             return Reply::Redraw;
         }
+        if mods.ctrl && vk == u16::from(b'Z') && self.removed.is_some() {
+            return self.undo();
+        }
         let Some(i) = self.focus else { return Reply::None };
         if vk == VK_RETURN.0 {
-            return Reply::redraw(self.add());
+            self.add();
+            return Reply::Redraw;
         }
         Reply::redraw(self.fields[i].key(vk, mods))
     }
 
     fn char(&mut self, c: char, _env: &Env) -> Reply {
         match self.focus {
-            Some(i) => Reply::redraw(self.fields[i].char(c)),
+            Some(i) => {
+                self.refused = None;
+                Reply::redraw(self.fields[i].char(c))
+            }
             None => Reply::None,
         }
     }

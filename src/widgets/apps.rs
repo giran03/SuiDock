@@ -16,8 +16,10 @@ use super::app_fx::{Anim, Fx, Mark, Pose, MAX_BURST};
 use super::{icon_cell, Btn, Env, Kind, MenuItem, Mods, Note, Widget};
 use crate::anim::Spring;
 use crate::app;
+use crate::bar::app_pins::{self, AppRef};
 use crate::dock::menu;
 use crate::dock::panel;
+use crate::dock::sprite;
 use crate::config::Pin;
 use crate::events::Event;
 use crate::render::image::Pixels;
@@ -793,8 +795,15 @@ fn primary_action(c: &Cell, fg: isize) {
         app::defer(move || launch::launch(&file, &args, false));
     } else if c.wins.len() == 1 {
         let w = c.wins[0];
-        app::defer(move || launch::toggle(w));
+        // A click that closed Start is after the window, not asking to minimize it.
+        if crate::shell::startmenu::dismissed() {
+            app::defer(move || launch::activate(w));
+        } else {
+            app::defer(move || launch::toggle(w));
+        }
     } else if let Some(w) = cycle(&c.wins, fg, 1) {
+        // Closing Start goes back to the window in use, not on to the group's next one.
+        let w = if crate::shell::startmenu::dismissed() && c.wins.contains(&fg) { fg } else { w };
         app::defer(move || launch::activate(w));
     }
 }
@@ -975,9 +984,9 @@ struct State {
 #[derive(Clone, Debug)]
 struct AppDrag {
     id: String,
-    start_x: f32,
-    cur_x: f32,
-    grab_dx: f32,
+    start: Pt,
+    /// Its place when picked up, for a drag that ends off the dock.
+    origin: usize,
     active: bool,
 }
 
@@ -1194,7 +1203,9 @@ impl Apps {
         let st = self.st.borrow();
         let Some(c) = st.cells.get(i) else { return };
         let (file, args) = c.launch_spec();
+        let aumid = c.pin.as_ref().map_or(&c.aumid, |p| &p.aumid);
         let m = MenuData {
+            bar_app: AppRef::new(&c.name, aumid, &file, &args),
             file,
             args,
             pinned: c.pin.clone(),
@@ -1348,7 +1359,7 @@ impl Widget for Apps {
             // Nothing below would advance the last app's way out, and unfinished
             // animations ask for frames.
             self.fx.borrow_mut().clear();
-            cv.icon("apps", r.cx(), r.cy(), env.icon, t.text, false);
+            cv.icon("apps", r.cx(), r.cy(), env.icon, t.icon(), false);
             return;
         }
         let opts = env.cfg.opt::<Opts>(Kind::Apps.id());
@@ -1370,17 +1381,6 @@ impl Widget for Apps {
         let mut placed = self.placed.borrow_mut();
         placed.clear();
         let active_drag = self.drag.borrow().clone().filter(|d| d.active);
-        let pinned = pinned_count(&st.cells);
-        let mut unpinned_left = r.x;
-        let mut x_acc = r.x;
-        for (i, &cw) in widths.iter().enumerate() {
-            if i < pinned {
-                unpinned_left += cw * mag.scale(i);
-            }
-            x_acc += cw * mag.scale(i);
-        }
-        let _ = x_acc;
-        let mut dragged_slot: Option<(Rect, &Cell, usize, f32)> = None;
 
         /// The accent, or the app's own icon color when asked for and known.
         fn app_color(mode: IndicatorColor, c: &Cell, icons: &HashMap<String, Option<Pixels>>, hues: &mut HashMap<String, Option<theme::C>>, fallback: theme::C) -> theme::C {
@@ -1420,7 +1420,6 @@ impl Widget for Apps {
             primed: bool,
             motion: bool,
             placed: Option<&mut Vec<(f32, f32, f32)>>,
-            floating: bool,
         ) {
             let t = env.t;
             let on = env.cfg.effects;
@@ -1441,7 +1440,7 @@ impl Widget for Apps {
                     cv.fill_rrect(pill_r, pill_rad, gc);
                 }
             }
-            if !floating && ((hover == Some(i) && on.hover_pill && !on.sliding_pill) || hot == Some(i)) {
+            if (hover == Some(i) && on.hover_pill && !on.sliding_pill) || hot == Some(i) {
                 cv.fill_rrect(pill_r, pill_rad, t.surface3);
             }
             let has_label = show_label(c, opts.labels) && cr.w > base + 14.0;
@@ -1460,52 +1459,44 @@ impl Widget for Apps {
                     pose.sy *= taper;
                 }
             }
-            if floating {
-                if motion {
-                    pose.dy -= 2.0;
-                    pose.sx *= 1.06;
-                    pose.sy *= 1.06;
+            let flags = mag.flags;
+            let h_opts = env.cfg.hover;
+            let dir = if env.edge == crate::config::Edge::Bottom { -1.0 } else { 1.0 };
+            let room_fn = |want: f32| if flags.pop_out { want } else { headroom(env.bar, env.icon, want) };
+            if flags.pop_out && k > 1.001 {
+                let base_icon = env.icon.min(base - 6.0);
+                let pop = (size - base_icon).max(0.0) * 0.48;
+                pose.dy += dir * pop;
+            }
+            let lift_amt = mag.lift_amount(i);
+            if lift_amt > 0.001 {
+                pose.dy += dir * lift_amt * room_fn(h_opts.lift_rise);
+                if lift_amt > 0.01 && h_opts.lift_shadow > 0.0 {
+                    let w = size * (0.8 - 0.2 * lift_amt);
+                    cv.fill_rrect(
+                        Rect::new(cx - w / 2.0, cy + size / 2.0 - 2.0, w, 3.0),
+                        1.5,
+                        theme::C::rgb(0x000000).a(h_opts.lift_shadow * lift_amt.clamp(0.0, 1.0)),
+                    );
                 }
-            } else {
-                let flags = mag.flags;
-                let h_opts = env.cfg.hover;
-                let dir = if env.edge == crate::config::Edge::Bottom { -1.0 } else { 1.0 };
-                let room_fn = |want: f32| if flags.pop_out { want } else { headroom(env.bar, env.icon, want) };
-                if flags.pop_out && k > 1.001 {
-                    let base_icon = env.icon.min(base - 6.0);
-                    let pop = (size - base_icon).max(0.0) * 0.48;
-                    pose.dy += dir * pop;
-                }
-                let lift_amt = mag.lift_amount(i);
-                if lift_amt > 0.001 {
-                    pose.dy += dir * lift_amt * room_fn(h_opts.lift_rise);
-                    if lift_amt > 0.01 && h_opts.lift_shadow > 0.0 {
-                        let w = size * (0.8 - 0.2 * lift_amt);
-                        cv.fill_rrect(
-                            Rect::new(cx - w / 2.0, cy + size / 2.0 - 2.0, w, 3.0),
-                            1.5,
-                            theme::C::rgb(0x000000).a(h_opts.lift_shadow * lift_amt.clamp(0.0, 1.0)),
-                        );
-                    }
-                }
-                let wave_amt = mag.wave_amount(i);
-                if wave_amt.abs() > 0.001 {
-                    pose.dy += dir * wave_amt * room_fn(h_opts.wave_rise);
-                }
-                let tilt_amt = mag.tilt_amount(i);
-                if tilt_amt.abs() > 0.001 {
-                    pose.deg += tilt_amt * h_opts.tilt_deg;
-                }
-                if motion {
-                    pose.dy += dir * mag.bounce_offset(i, h_opts.bounce_height, now);
-                    pose.dy += dir * mag.float_offset(hover == Some(i), h_opts.float_amp, now);
-                }
+            }
+            let wave_amt = mag.wave_amount(i);
+            if wave_amt.abs() > 0.001 {
+                pose.dy += dir * wave_amt * room_fn(h_opts.wave_rise);
+            }
+            let tilt_amt = mag.tilt_amount(i);
+            if tilt_amt.abs() > 0.001 {
+                pose.deg += tilt_amt * h_opts.tilt_deg;
+            }
+            if motion {
+                pose.dy += dir * mag.bounce_offset(i, h_opts.bounce_height, now);
+                pose.dy += dir * mag.float_offset(hover == Some(i), h_opts.float_amp, now);
             }
             let dim_min = c.minimized && hover != Some(i) && !c.active && !c.flashing;
             if dim_min {
                 cv.push_opacity(0.58);
             }
-            draw_icon(cv, &c.key, icons.get(&c.key).and_then(Option::as_ref), (cx, cy, size), pose, if c.running() { t.text } else { t.text2 });
+            draw_icon(cv, &c.key, icons.get(&c.key).and_then(Option::as_ref), (cx, cy, size), pose, if c.running() { t.icon() } else { t.icon2() });
             if dim_min {
                 cv.pop_opacity();
             }
@@ -1578,22 +1569,16 @@ impl Widget for Apps {
                 placed.push((cr.x, cr.cy(), 0.0));
                 continue;
             }
-            if active_drag.as_ref().is_some_and(|d| d.id == c.id) {
+            // The one picked up leaves its place marked; its picture is under the pointer.
+            if active_drag.as_ref().is_some_and(|d| d.id == c.id) || sprite::carries(env.hwnd, 'a', &c.id) {
                 placed.push((cr.cx(), cr.cy() - 2.0, (env.icon * k).min(cr.w - 6.0).min(cap).max(12.0)));
                 cv.fill_rrect(cr.inset(2.0, 4.0), theme::RADIUS_MD, t.surface2.a(0.3));
-                dragged_slot = Some((cr, c, i, k));
                 continue;
             }
-            render_cell(cv, c, cr, i, k, st.fg, base, cap, &opts, env, &icons, &mut hues, hover, hot, &mag, &mut fx, now, hop, primed, motion, Some(&mut placed), false);
-        }
-        if let (Some(d), Some((orig_cr, c, i, k))) = (active_drag, dragged_slot) {
-            let max_x = (r.right() - orig_cr.w).max(unpinned_left);
-            let dx = (d.cur_x - d.grab_dx).clamp(unpinned_left, max_x);
-            let drag_cr = Rect::new(dx, orig_cr.y, orig_cr.w, orig_cr.h);
-            render_cell(cv, c, drag_cr, i, k, st.fg, base, cap, &opts, env, &icons, &mut hues, hover, hot, &mag, &mut fx, now, hop, primed, motion, None, true);
+            render_cell(cv, c, cr, i, k, st.fg, base, cap, &opts, env, &icons, &mut hues, hover, hot, &mag, &mut fx, now, hop, primed, motion, Some(&mut placed));
         }
         for (g, pose) in fx.ghosts(now) {
-            draw_icon(cv, &g.icon, icons.get(&g.icon).and_then(Option::as_ref), (g.cx, g.cy, g.size), pose, t.text2);
+            draw_icon(cv, &g.icon, icons.get(&g.icon).and_then(Option::as_ref), (g.cx, g.cy, g.size), pose, t.icon2());
         }
     }
 
@@ -1610,16 +1595,7 @@ impl Widget for Apps {
         // Only unpinned running app cells can be dragged to re-arrange; pinned apps stay fixed.
         let unpinned = st.cells.len().saturating_sub(pinned_count(&st.cells));
         if c.pin.is_none() && unpinned >= 2 {
-            let widths = self.widths_for(&st, r, env);
-            let mag = self.mag.borrow();
-            let cell_x = r.x + widths.iter().take(i).enumerate().map(|(j, &w)| w * mag.scale(j)).sum::<f32>();
-            *self.drag.borrow_mut() = Some(AppDrag {
-                id: c.id.clone(),
-                start_x: at.x,
-                cur_x: at.x,
-                grab_dx: (at.x - cell_x).max(0.0),
-                active: false,
-            });
+            *self.drag.borrow_mut() = Some(AppDrag { id: c.id.clone(), start: at, origin: i, active: false });
             started_drag = true;
         }
         let squish = if env.cfg.effects.press_squish && self.motion.get() {
@@ -1634,9 +1610,8 @@ impl Widget for Apps {
     fn drag_move(&mut self, at: Pt, r: Rect, env: &Env) -> bool {
         let mut drag_ref = self.drag.borrow_mut();
         let Some(d) = drag_ref.as_mut() else { return false };
-        d.cur_x = at.x;
         if !d.active {
-            if (at.x - d.start_x).abs() <= 6.0 {
+            if (at.x - d.start.x).hypot(at.y - d.start.y) <= 6.0 {
                 return false;
             }
             d.active = true;
@@ -1668,6 +1643,41 @@ impl Widget for Apps {
 
     fn dragging(&self) -> bool {
         self.drag.borrow().as_ref().is_some_and(|d| d.active)
+    }
+
+    fn drag_item(&self) -> Option<String> {
+        self.drag.borrow().as_ref().filter(|d| d.active).map(|d| d.id.clone())
+    }
+
+    fn draw_item(&self, cv: &mut Canvas, r: Rect, env: &Env) {
+        let Some(id) = self.drag_item() else { return };
+        let st = self.st.borrow();
+        let Some(c) = st.cells.iter().find(|c| c.id == id) else { return };
+        let icons = self.icons.borrow();
+        let fg = if c.running() { env.t.icon() } else { env.t.icon2() };
+        draw_icon(cv, &c.key, icons.get(&c.key).and_then(Option::as_ref), (r.cx(), r.cy(), env.icon * 1.15), Pose::default(), fg);
+    }
+
+    fn item_home(&self, r: Rect, env: &Env, _target: Option<(Kind, Pt, Rect)>) -> Option<Pt> {
+        let id = self.drag_item()?;
+        let st = self.st.borrow();
+        let i = st.cells.iter().position(|c| c.id == id)?;
+        let widths = self.widths_for(&st, r, env);
+        let x = r.x + widths.iter().take(i).sum::<f32>() + widths.get(i)? / 2.0;
+        Some(Pt { x, y: r.cy() - 2.0 })
+    }
+
+    fn drag_off(&mut self) -> bool {
+        let Some((id, origin)) = self.drag.borrow().as_ref().filter(|d| d.active).map(|d| (d.id.clone(), d.origin)) else { return false };
+        let mut st = self.st.borrow_mut();
+        let Some(cur) = st.cells.iter().position(|c| c.id == id) else { return false };
+        let to = origin.min(st.cells.len() - 1);
+        let State { cells, order, generation, .. } = &mut *st;
+        let moved = cur != to && move_unpinned_cell(cells, order, cur, to);
+        if moved {
+            *generation = generation.wrapping_add(1);
+        }
+        moved
     }
 
     fn press_whole(&self) -> bool {
@@ -1946,6 +1956,8 @@ const M_END_PROCESS: u32 = 6;
 const M_START: u32 = 7;
 const M_FOLDER: u32 = 8;
 const M_COPY_PATH: u32 = 9;
+const M_BAR_PIN: u32 = 10;
+const M_BAR_UNPIN: u32 = 11;
 const M_PROPERTIES: u32 = 14;
 const M_MINIMIZE: u32 = 15;
 const M_MAXIMIZE: u32 = 16;
@@ -1959,6 +1971,8 @@ struct MenuData {
     args: String,
     pinned: Option<Pin>,
     new_pin: Pin,
+    /// The app for the Command Bar's pins.
+    bar_app: Option<AppRef>,
     wins: Vec<isize>,
     recent: Vec<jumplist::Item>,
 }
@@ -2000,6 +2014,11 @@ fn show_menu(m: MenuData, name: &str, screen: (i32, i32)) {
         menu.item(M_PIN, "keep", "Pin to dock");
     }
     menu.item(M_START, "push_pin", "Pin to Start");
+    match &m.bar_app {
+        Some(a) if app_pins::is_pinned(a) => menu.item(M_BAR_UNPIN, "keep_off", "Unpin from Command Bar"),
+        Some(_) => menu.item(M_BAR_PIN, "search", "Pin to Command Bar"),
+        None => {}
+    }
     if m.real_file().is_some() {
         menu.sep();
         menu.item(M_FOLDER, "folder_open", "Open file location");
@@ -2037,6 +2056,16 @@ fn run_menu(m: MenuData, cmd: u32) {
         M_UNPIN => {
             if let Some(p) = m.pinned {
                 app::update_config(move |cfg| cfg.pins.retain(|x| *x != p));
+            }
+        }
+        M_BAR_PIN => {
+            if let Some(a) = &m.bar_app {
+                app_pins::pin(a);
+            }
+        }
+        M_BAR_UNPIN => {
+            if let Some(a) = &m.bar_app {
+                app_pins::unpin(a);
             }
         }
         M_START => launch::shell_verb(&m.file, "pintostartscreen"),

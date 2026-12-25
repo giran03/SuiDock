@@ -30,15 +30,9 @@ use opts::{ArtStyle, Background, ButtonStyle, Paint, Progress, Transition, Visua
 const PAD: f32 = 6.0;
 const BTN: f32 = 26.0;
 
-/// The widget's icon scale (*Customize → Style*): its icon size against the dock's base.
-fn scale(env: &Env) -> f32 {
-    let dock = env.cfg.icon_size();
-    if dock > 0.0 { (env.icon / dock).clamp(0.6, 1.6) } else { 1.0 }
-}
-
 /// Transport button cell, kept inside the bar.
 fn btn(env: &Env) -> f32 {
-    (BTN * scale(env)).round().min((env.bar - 4.0).max(BTN * 0.6))
+    (BTN * super::icon_zoom(env)).round().min((env.bar - 4.0).max(BTN * 0.6))
 }
 const ART_GAP: f32 = 8.0;
 const TEXT_GAP: f32 = 6.0;
@@ -261,7 +255,9 @@ impl NowPlaying {
         let text = Rect::new(x, r.y, room, r.h);
         let beside = Self::viz_beside(opts).then(|| {
             let h = side.min(22.0);
-            Rect::new(text.right() + TEXT_GAP, r.cy() - h / 2.0, viz::WIDTH, h)
+            // With no words it follows the art directly.
+            let left = if room > 0.0 { text.right() + TEXT_GAP } else { x };
+            Rect::new(left, r.cy() - h / 2.0, viz::WIDTH, h)
         });
         let b = btn(env);
         let first = r.right() - 4.0 - b * ids.len() as f32;
@@ -340,7 +336,7 @@ impl NowPlaying {
                 NEXT => "skip_next",
                 _ => "swap_horiz",
             };
-            let mut ink = t.text;
+            let mut ink = t.icon();
             if id == PLAY {
                 match opts.buttons {
                     ButtonStyle::Plain => {}
@@ -381,9 +377,17 @@ impl Widget for NowPlaying {
         let wider = (art::width(opts.art_shown(), side) - side).max(0.0);
         let beside = if Self::viz_beside(&opts) { TEXT_GAP + viz::WIDTH } else { 0.0 };
         let cap = max.min(chosen + wider + beside);
-        let fixed = Self::fixed(&opts, side, Self::button_ids(&opts, info.sources).len(), btn(env));
+        let buttons = Self::button_ids(&opts, info.sources).len();
+        let fixed = Self::fixed(&opts, side, buttons, btn(env));
         let compact = opts.layout == MediaLayout::Compact;
         let (first, second) = text::lines(&opts, info, self.position(info, Instant::now()));
+        // Nothing but the art and the visualizer: the same gap on both sides.
+        if first.is_none() && buttons == 0 {
+            let art = art::width(opts.art_shown(), side);
+            let gap = if art > 0.0 && Self::viz_beside(&opts) { ART_GAP } else { 0.0 };
+            let viz = if Self::viz_beside(&opts) { viz::WIDTH } else { 0.0 };
+            return (PAD * 2.0 + art + gap + viz).min(cap);
+        }
         let widest = [first, second.filter(|_| !compact)]
             .into_iter()
             .zip(text::faces(&opts, compact))

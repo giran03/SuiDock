@@ -63,8 +63,14 @@ pub enum Event {
     /// A worker result for one widget module; the widget downcasts `data` to its own type.
     /// Every live widget (and the open panel) sees it, so match on `kind` first.
     Data { kind: crate::widgets::Kind, data: Box<dyn std::any::Any + Send> },
+    /// What came of something the user asked for, from a worker: shown as a dialog.
+    Alert { title: &'static str, message: String, icon: &'static str },
+    /// A card beside the dock (`alerts::show`).
+    Card(crate::alerts::Alert),
     /// Background auto-updater state transition.
     Update(crate::update::Status),
+    /// SuiNotch's download finished; `update::companion` says how.
+    Companion,
 }
 
 /// Posts a widget's worker result (any thread).

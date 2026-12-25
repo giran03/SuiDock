@@ -73,6 +73,36 @@ pub struct Tokens {
     pub danger: C,
     pub ok: C,
     pub warn: C,
+    /// The color picked for a widget's icons (*Customize → Style*); None follows the text.
+    pub icon_ink: Option<C>,
+    /// The plain, second and third shades for icons when only the text was recolored.
+    pub icon_base: Option<[C; 3]>,
+}
+
+impl Tokens {
+    fn icon_shades(&self) -> [C; 3] {
+        self.icon_base.unwrap_or([self.text, self.text2, self.text3])
+    }
+    /// The main color of an icon.
+    pub fn icon(&self) -> C {
+        self.icon_or(self.icon_shades()[0])
+    }
+    /// An icon drawn quieter than the text beside it.
+    pub fn icon2(&self) -> C {
+        self.icon_or(self.icon_shades()[1])
+    }
+    /// The quietest icon, when the shade does not stand for a state.
+    pub fn icon3(&self) -> C {
+        self.icon_or(self.icon_shades()[2])
+    }
+    /// An icon for something switched off or missing: stays grey whatever color is picked.
+    pub fn icon_off(&self) -> C {
+        self.icon_shades()[2]
+    }
+    /// The picked icon color, else `plain`.
+    pub fn icon_or(&self, plain: C) -> C {
+        self.icon_ink.unwrap_or(plain)
+    }
 }
 
 pub const DARK: Tokens = Tokens {
@@ -94,6 +124,8 @@ pub const DARK: Tokens = Tokens {
     danger: C::rgb(0xff453a),
     ok: C::rgb(0x30d158),
     warn: C::rgb(0xffb340),
+    icon_ink: None,
+    icon_base: None,
 };
 
 pub const LIGHT: Tokens = Tokens {
@@ -115,6 +147,8 @@ pub const LIGHT: Tokens = Tokens {
     danger: C::rgb(0xe5362b),
     ok: C::rgb(0x1f9d46),
     warn: C::rgb(0xb45309),
+    icon_ink: None,
+    icon_base: None,
 };
 
 pub const RADIUS: f32 = 14.0;
@@ -321,6 +355,11 @@ pub fn resolve_with_contrast(
             },
         },
     };
+    content(dark, accent)
+}
+
+/// The dark or light tokens with the picked accent.
+pub fn content(dark: bool, accent: Option<C>) -> Tokens {
     let mut t = if dark { DARK } else { LIGHT };
     if let Some(a) = accent {
         t.accent = a;

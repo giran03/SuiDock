@@ -67,7 +67,16 @@ impl Entry {
     }
 }
 
+/// The monitor of the dock a menu was opened on.
+#[derive(Clone, Debug)]
+pub struct Monitor {
+    pub device: String,
+    pub primary: bool,
+}
+
 pub struct Menu {
+    /// Set for the dock's own menu; a widget's `Context` menu needs none.
+    monitor: Option<Monitor>,
     entries: Vec<Entry>,
     /// Widget items carry their own checked flag; re-read live for the dock's toggles.
     widget_checks: Vec<(u32, bool)>,
@@ -134,7 +143,7 @@ impl Context {
     /// (it runs deferred, so it may pump messages). Call from a dock or panel callback, not
     /// from `app::defer`, so the same dock shows it.
     pub fn open(self, at: (i32, i32), on_pick: impl FnOnce(u32) + 'static) {
-        present(self.entries, Vec::new(), None, Some(Box::new(on_pick)), at);
+        present(self.entries, Vec::new(), None, None, Some(Box::new(on_pick)), at);
     }
 }
 
@@ -144,7 +153,7 @@ fn customize_entry() -> Entry {
 
 /// Builds the menu for the widget `on` (None = empty dock space) and opens it at `screen`.
 /// `own` holds the widget's own items. Call from the dock's message handler.
-pub fn show(on: Option<Kind>, own: Vec<MenuItem>, zone: usize, align_target: Option<AlignTarget>, screen: (i32, i32)) {
+pub fn show(on: Option<Kind>, own: Vec<MenuItem>, zone: usize, align_target: Option<AlignTarget>, monitor: Monitor, screen: (i32, i32)) {
     let mut entries = Vec::new();
     let mut checks = Vec::new();
     let item = |icon, label: &str, act| Entry::Item { icon, label: label.to_string(), act, danger: false };
@@ -180,13 +189,14 @@ pub fn show(on: Option<Kind>, own: Vec<MenuItem>, zone: usize, align_target: Opt
     entries.push(item("monitor_heart", "Task Manager", Act::TaskManager));
 
     customize::set_zone(zone);
-    present(entries, checks, align_target, None, screen);
+    present(entries, checks, align_target, Some(monitor), None, screen);
 }
 
 fn present(
     entries: Vec<Entry>,
     widget_checks: Vec<(u32, bool)>,
     align_target: Option<AlignTarget>,
+    monitor: Option<Monitor>,
     on_pick: Option<Box<dyn FnOnce(u32)>>,
     screen: (i32, i32),
 ) {
@@ -210,7 +220,7 @@ fn present(
         .fold(MIN_W, f32::max)
         .min(360.0);
     LIVE.with(|c| c.set(c.get() + 1));
-    let menu = Menu { entries, widget_checks, align_target, hover: None, width, on_pick };
+    let menu = Menu { monitor, entries, widget_checks, align_target, hover: None, width, on_pick };
     panel::open_at(screen, Box::new(menu));
 }
 
@@ -286,7 +296,10 @@ impl Menu {
                     app::defer(move || cycle_align(target));
                 }
             }
-            act => app::defer(move || run(act)),
+            act => {
+                let monitor = self.monitor.clone();
+                app::defer(move || run(act, monitor));
+            }
         }
         Reply::Close
     }
@@ -299,7 +312,15 @@ fn toggle_mode(cfg: &mut Config, mode: DockMode) {
     cfg.minimal = false;
 }
 
-fn run(act: Act) {
+/// Changes where and how the dock sits, on the monitor the menu was opened on.
+fn change_dock(monitor: Option<Monitor>, change: impl FnOnce(&mut Config) + 'static) {
+    app::update_config(move |cfg| match monitor {
+        Some(m) => cfg.change_dock_on(&m.device, m.primary, change),
+        None => change(cfg),
+    });
+}
+
+fn run(act: Act, monitor: Option<Monitor>) {
     match act {
         Act::Customize(tab) => customize::open(tab),
         Act::CustomizeWidget(k) => customize::open_widget(k),
@@ -307,12 +328,16 @@ fn run(act: Act) {
             crate::dock::customize::remove_widget(cfg, k);
         }),
         Act::Widget(k, id) => {
-            app::with(|a| a.dock.widget_menu_pick(k, id, &a.cfg));
+            app::with(|a| {
+                let device = monitor.as_ref().map(|m| m.device.as_str());
+                let dock = a.extra.iter_mut().find(|d| Some(d.monitor_device()) == device).unwrap_or(&mut a.dock);
+                dock.widget_menu_pick(k, id, &a.cfg);
+            });
         }
-        Act::Edge => app::update_config(|cfg| cfg.edge = if cfg.edge == Edge::Bottom { Edge::Top } else { Edge::Bottom }),
-        Act::Minimal => app::update_config(|cfg| cfg.minimal = !cfg.minimal),
-        Act::AutoHide => app::update_config(|cfg| toggle_mode(cfg, DockMode::AutoHide)),
-        Act::Floating => app::update_config(|cfg| toggle_mode(cfg, DockMode::Floating)),
+        Act::Edge => change_dock(monitor, |cfg| cfg.edge = if cfg.edge == Edge::Bottom { Edge::Top } else { Edge::Bottom }),
+        Act::Minimal => change_dock(monitor, |cfg| cfg.minimal = !cfg.minimal),
+        Act::AutoHide => change_dock(monitor, |cfg| toggle_mode(cfg, DockMode::AutoHide)),
+        Act::Floating => change_dock(monitor, |cfg| toggle_mode(cfg, DockMode::Floating)),
         Act::CycleAlign => {}
         Act::LiveCapture => app::update_config(|cfg| {
             let on = cfg.effective_live_mode() == crate::config::LiveMode::Off;

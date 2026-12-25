@@ -3,11 +3,17 @@
 
 pub mod activity;
 pub mod audio;
+pub mod battery;
 pub mod spectrum;
 pub mod display;
+pub mod dnd;
 pub mod input;
+pub mod location;
+pub mod mixer;
 pub mod perf;
 pub mod power;
+pub mod bluetooth;
 pub mod radios;
+pub mod temps;
 pub mod wlan;
 pub mod wmi;

@@ -97,6 +97,10 @@ impl Provider for Apps {
         out.extend(apps.into_iter().take(limit).map(|(f, e)| item(e, f)));
     }
 
+    fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
     fn warm(&mut self) {
         self.take_ready();
         if self.building || !self.due() {
