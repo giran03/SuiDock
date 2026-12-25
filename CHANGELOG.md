@@ -1,5 +1,7 @@
 # Changelog
 
+## 0.1.7 (in development)
+
 ## 0.1.6 (2026-12-25)
 
 ### Added
